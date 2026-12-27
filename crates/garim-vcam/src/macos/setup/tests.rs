@@ -467,7 +467,7 @@ fn no_entry_is_not_requested() {
 fn no_switched_on_copy_never_submits() {
     for entries in [vec![], vec![OFF], vec![GOING], vec![OFF, GOING]] {
         assert_eq!(
-            launch_decision(&Read::Entries(entries)),
+            launch_decision(&Read::Entries(entries), true),
             Launch::Skip(Skip::NoSwitchedOnCopy)
         );
     }
@@ -476,15 +476,38 @@ fn no_switched_on_copy_never_submits() {
 #[test]
 fn a_failed_or_pending_read_never_submits() {
     for read in [Read::Failed, Read::Pending] {
-        assert_eq!(launch_decision(&read), Launch::Skip(Skip::ReadFailed));
+        assert_eq!(launch_decision(&read, true), Launch::Skip(Skip::ReadFailed));
     }
 }
 
 #[test]
 fn a_switched_on_copy_submits() {
     for entries in [vec![ON], vec![GOING, ON], vec![OFF, ON]] {
-        assert_eq!(launch_decision(&Read::Entries(entries)), Launch::Submit);
+        assert_eq!(
+            launch_decision(&Read::Entries(entries), true),
+            Launch::Submit
+        );
     }
+}
+
+/// A start without a window (a camera reader's, ADR-0012 item 2) never
+/// submits at launch; its other answers are the window start's.
+#[test]
+fn a_start_without_a_window_never_submits_at_launch() {
+    for entries in [vec![ON], vec![OLD_ON], vec![GOING, ON], vec![OFF, ON]] {
+        assert_eq!(
+            launch_decision(&Read::Entries(entries), false),
+            Launch::Skip(Skip::ReadingOnly)
+        );
+    }
+    assert_eq!(
+        launch_decision(&Read::Entries(vec![OFF]), false),
+        Launch::Skip(Skip::NoSwitchedOnCopy)
+    );
+    assert_eq!(
+        launch_decision(&Read::Failed, false),
+        Launch::Skip(Skip::ReadFailed)
+    );
 }
 
 // --- replacement and error mapping -----------------------------------------
@@ -700,7 +723,7 @@ fn one(ids: Vec<u64>) -> u64 {
 
 /// A machine whose `Start` (installed) has run; the launch read's id.
 fn started() -> (Machine, u64) {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     let read = one(reads_in(&machine.step(Event::Start(installed()))));
     (machine, read)
 }
@@ -758,7 +781,7 @@ fn unlisted(machine: &mut Machine) -> (u64, u64) {
 
 #[test]
 fn the_step_submits_one_read_bounded_at_five_seconds() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     assert_eq!(
         machine.step(Event::Start(installed())),
         [
@@ -771,7 +794,7 @@ fn the_step_submits_one_read_bounded_at_five_seconds() {
 
 #[test]
 fn outside_an_installed_bundle_the_step_ends_at_once() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     assert_eq!(
         machine.step(Event::Start(not_installed())),
         [Effect::LaunchEnded]
@@ -780,7 +803,7 @@ fn outside_an_installed_bundle_the_step_ends_at_once() {
 
 #[test]
 fn outside_an_installed_bundle_nothing_is_ever_submitted() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     for event in [
         Event::Start(not_installed()),
         Event::Refresh,
@@ -800,6 +823,72 @@ fn outside_an_installed_bundle_nothing_is_ever_submitted() {
         machine.face().0,
         DriverSetup::Failed(SetupFailure::NotInstalledBundle)
     );
+}
+
+/// A machine of a start without a window whose `Start` (installed) has
+/// run; the launch read's id.
+fn started_reading_only() -> (Machine, u64) {
+    let mut machine = Machine::new(Bounds::PRODUCT, false);
+    let read = one(reads_in(&machine.step(Event::Start(installed()))));
+    (machine, read)
+}
+
+const READING_ONLY_WORDS: &str = "a start for a camera reader: nothing is submitted at launch";
+
+#[test]
+fn a_reading_only_driver_reads_and_never_submits_at_launch() {
+    let (mut machine, read) = started_reading_only();
+    let mut effects = Vec::new();
+    let lines = log_record::logged(|| effects = machine.step(found(read, &[OLD_ON])));
+    assert_eq!(activations_in(&effects), [] as [u64; 0]);
+    assert_eq!(reads_in(&effects), [] as [u64; 0], "the launch read only");
+    assert!(
+        effects.contains(&Effect::LaunchEnded),
+        "the step ends with the read's answer: {effects:?}"
+    );
+    assert_eq!(count_of(&lines, READING_ONLY_WORDS), 1, "{lines:?}");
+    assert!(!machine.snapshot().replacing);
+    assert_eq!(machine.phase, Phase::Ended);
+}
+
+#[test]
+fn a_reading_only_driver_reports_the_extension_in_place() {
+    let (mut machine, read) = started_reading_only();
+    machine.step(found(read, &[OLD_ON]));
+    machine.step(Event::Listed(true));
+    let snapshot = machine.snapshot();
+    assert_eq!(snapshot.state, DriverSetup::Approved);
+    assert!(snapshot.in_place && snapshot.may_open, "{snapshot:?}");
+}
+
+#[test]
+fn a_press_after_a_reading_only_launch_submits_one_activation() {
+    let (system, submits) = fake(false);
+    let driver = Driver::new_with(system, NEVER, installed, false);
+    barrier(&driver);
+    send(&driver, found(1, &[OLD_ON]));
+    assert_eq!(
+        lock(&submits)
+            .iter()
+            .filter(|s| s.0 == Kind::Activation)
+            .count(),
+        0,
+        "nothing at launch"
+    );
+    assert!(driver.snapshot().requests_at_rest);
+    driver.request();
+    barrier(&driver);
+    let activations: Vec<u64> = lock(&submits)
+        .iter()
+        .filter(|s| s.0 == Kind::Activation)
+        .map(|s| s.1)
+        .collect();
+    let activation = one(activations);
+    assert!(!driver.snapshot().requests_at_rest, "the press is alive");
+    send(&driver, completed(activation));
+    let reread = lock(&submits).last().map_or(0, |&(_, id)| id);
+    send(&driver, found(reread, &[ON]));
+    assert!(driver.snapshot().requests_at_rest, "at rest again");
 }
 
 #[test]
@@ -1211,7 +1300,7 @@ fn a_second_request_while_one_is_in_flight_submits_nothing() {
 fn request_before_the_step_ended_or_outside_a_bundle_submits_nothing() {
     let (mut machine, _) = started();
     assert_eq!(machine.step(Event::Request), []);
-    let mut outside = Machine::new(Bounds::PRODUCT);
+    let mut outside = Machine::new(Bounds::PRODUCT, true);
     outside.step(Event::Start(not_installed()));
     assert_eq!(outside.step(Event::Request), []);
 }
@@ -1291,9 +1380,9 @@ fn a_refresh_during_the_launch_read_is_read_again_after_it() {
 fn a_refresh_outside_an_installed_bundle_says_nothing_to_read() {
     // The machine alone: in the driver `Start` is the queue's first block,
     // so no `Refresh` is stepped before it.
-    let mut before_start = Machine::new(Bounds::PRODUCT);
+    let mut before_start = Machine::new(Bounds::PRODUCT, true);
     assert_eq!(before_start.step(Event::Refresh), [Effect::NothingToRead]);
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     machine.step(Event::Start(not_installed()));
     assert_eq!(machine.step(Event::Refresh), [Effect::NothingToRead]);
     assert_eq!(machine.snapshot().last_read, LastRead::NothingRead);
@@ -1416,7 +1505,7 @@ fn may_open_needs_the_launch_step_and_in_place_and_latches() {
 
 #[test]
 fn a_host_that_is_not_installed_may_open_at_once() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     machine.step(Event::Start(not_installed()));
     assert_eq!(
         facts(&machine),
@@ -2160,7 +2249,10 @@ fn rests(machine: &Machine) -> bool {
 
 #[test]
 fn requests_are_not_at_rest_before_the_launch_step_has_ended() {
-    assert!(!rests(&Machine::new(Bounds::PRODUCT)), "a new machine");
+    assert!(
+        !rests(&Machine::new(Bounds::PRODUCT, true)),
+        "a new machine"
+    );
     let (machine, _) = started();
     assert!(!rests(&machine), "the launch read is pending");
 }
@@ -2180,7 +2272,7 @@ fn requests_are_at_rest_when_the_launch_submits_nothing() {
 
 #[test]
 fn requests_are_at_rest_outside_an_installed_bundle_once_started() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     assert!(!rests(&machine));
     machine.step(Event::Start(not_installed()));
     assert!(rests(&machine));
@@ -2495,7 +2587,7 @@ fn wait_launch_step_returns_false_when_the_step_never_ends() {
 #[test]
 fn a_timer_that_cannot_be_scheduled_is_stepped_at_once() {
     let (system, submits) = fake(false);
-    let driver = Driver::with_schedule(system, NEVER, installed, |_, _, _| false);
+    let driver = Driver::with_schedule(system, NEVER, installed, true, |_, _, _| false);
     barrier(&driver);
     assert!(driver.launch_step_ended());
     // Every bound ends at once, the retries' too: three reads, counted in
@@ -6133,7 +6225,7 @@ fn a_later_completed_request_does_not_bring_listed_stays_back_after_a_restart() 
 
 #[test]
 fn listed_stays_is_false_when_the_bundled_versions_could_not_be_read() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     let unread = Here {
         installed: true,
         ours: None,
@@ -6561,7 +6653,7 @@ type Built = (Machine, Vec<Vec<Effect>>);
 /// A new machine with each of `events` stepped in turn; the effects of
 /// each step.
 fn stepped(events: Vec<Event>) -> Built {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     let steps = events
         .into_iter()
         .map(|event| machine.step(event))
@@ -7222,7 +7314,7 @@ fn feed_stays(pool: &mut Vec<Event>, effects: &[Effect]) {
 /// every step, "requests at rest" and the last read are also checked
 /// against `RestRecord`.
 fn walk_stays(picks: &[(bool, proptest::sample::Index)]) -> bool {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     let mut record = StaysRecord::default();
     let mut rest = RestRecord::default();
     let mut pool = vec![
@@ -7276,7 +7368,7 @@ proptest::proptest! {
 /// checker passes at every step.
 #[test]
 fn the_walk_reaches_listed_stays_true_on_a_fixed_path() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     let mut record = StaysRecord::default();
     // Ids: read 1, activation 2, read 3, refresh 4, the button's 5, read
     // 6, refresh 7; no timer fires.
@@ -7373,7 +7465,7 @@ struct Run {
 impl Run {
     fn new(script: impl FnMut(usize, Duration) -> (Duration, Vec<Entry>) + 'static) -> Run {
         Run {
-            machine: Machine::new(Bounds::PRODUCT),
+            machine: Machine::new(Bounds::PRODUCT, true),
             now: Duration::ZERO,
             queue: Vec::new(),
             seq: 0,
