@@ -188,7 +188,10 @@
 //! returning, never for a reader's demand or the window's first return
 //! after it died while the window was not shown. A standing count re-arms
 //! nothing. A running loop that is wanted and whose status shows a capture
-//! error standing (`Status::capture_standing`) gets a retry that fits
+//! error standing (`Status::capture_standing`), or whose camera has been
+//! silent for long with none standing (`Status::capture_silent_run` at
+//! [`pipeline::SILENT_RUN`], met as a standing timeout, which only the
+//! user's retry fits), gets a retry that fits
 //! that error as one call of [`Started::reopen`]
 //! (the user's fits any error, a permission answer a permission error, a
 //! camera that arrived a "not found" only): the turn compares the counts copied in its look with those the loop last
@@ -276,7 +279,7 @@ use garim_core::{CaptureErrorKind, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::{ReaderCount, SessionState};
 
 use crate::pipeline::{
-    self, InferenceState, Pipeline, PreviewReader, PreviewStop, Status, StatusHandle,
+    self, InferenceState, Pipeline, PreviewReader, PreviewStop, SILENT_RUN, Status, StatusHandle,
 };
 
 /// How long one full (drawn) user interface pass keeps the window counting
@@ -1922,7 +1925,9 @@ impl Keeper {
     /// the keeper: a failed start is re-armed, and a running loop on another
     /// choice that stands on a capture error is replaced once the window is
     /// shown (the module doc). A healthy loop keeps running on the camera it
-    /// has; the choice reaches the next start. An equal choice does nothing.
+    /// has (a loop whose camera has been silent for long is met as one
+    /// standing on an error); the choice reaches the next start. An equal
+    /// choice does nothing.
     /// Opens nothing by itself and makes no demand; never waits behind a
     /// start, a stop or a join (a short lock).
     pub fn set_camera(&self, camera: CameraChoice) {
@@ -2787,10 +2792,16 @@ fn known_no_reader(shared: &Shared, running: &Current, count: Option<ReaderCount
 
 /// Gives a wanted loop what this turn's retries mean for it: a healthy one
 /// uses up the user's press (events are kept); one standing on a capture
-/// error gets what `on_standing_error` says. False when it is to be
-/// replaced.
+/// error, or silent for long ([`pipeline::SILENT_RUN`]), gets what
+/// `on_standing_error` says. False when it is to be replaced.
 fn meet_retries(shared: &Shared, running: &mut Current, status: &Status, look: &Look) -> bool {
-    match status.capture_standing {
+    // A camera silent for long, with no error standing, is met as one
+    // standing on a timeout: a kind only the user's retry fits.
+    let silent = status.capture_silent_run >= SILENT_RUN;
+    let standing = status
+        .capture_standing
+        .or(silent.then_some(CaptureErrorKind::Timeout));
+    match standing {
         Some(kind) => match on_standing_error(look, running.reopen_seen) {
             OnError::Forward => forward_retry(shared, running, kind, look.retries),
             OnError::Leave => {}

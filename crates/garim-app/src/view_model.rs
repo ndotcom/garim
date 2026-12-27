@@ -680,13 +680,16 @@ pub struct Facts {
     pub stopped_on_detector: bool,
     /// The running loop's standing capture error is one the camera row
     /// names: busy, not found, or no usable picture
-    /// ([`Facts::camera_silent`]).
+    /// ([`Facts::camera_silent`]); or no error stands and its camera has
+    /// answered only timeouts for [`crate::pipeline::SILENT_RUN`] waits.
     pub camera_unavailable: bool,
     /// The running loop's standing capture error is of kind `Other` or
     /// `FormatNotOffered`: the camera gives no picture Garim can use (it
     /// reported a fault, its stream stopped, its buffers cannot be read, or
-    /// its pictures are of a size with no centred crop to the output). It
-    /// is the standing kind only; the strip of [`Row::CameraCannotOpen`]
+    /// its pictures are of a size with no centred crop to the output); or
+    /// no error stands and its camera has answered only timeouts for
+    /// [`crate::pipeline::SILENT_RUN`] waits. A standing kind decides
+    /// whatever that run; the strip of [`Row::CameraCannotOpen`]
     /// reads it on a live loop with no failed start, and picks its own
     /// sentence then. True only where `camera_unavailable` is.
     pub camera_silent: bool,
@@ -1300,7 +1303,8 @@ impl StateView {
 ///     the keeper still waits for ([`Facts::reader_lately`]).
 /// 14. A live loop's picture on screen, or its last composed frame when
 ///     none is, is nothing or the neutral frame while its camera is busy,
-///     gone, or gives no usable picture ([`Facts::camera_unavailable`]; the
+///     gone, or gives no usable picture, a long run of timeouts with no
+///     error standing included ([`Facts::camera_unavailable`]; the
 ///     last has its own strip, [`Facts::camera_silent`]): [`Row::Starting`]
 ///     while a reopen of that camera is unanswered ([`Facts::reopening`]), else
 ///     [`Row::ChosenCameraAbsent`] when the standing error is "not found"
@@ -1910,9 +1914,11 @@ fn update_sentence(facts: &Facts, no_reader: bool) -> Option<Message> {
 
 /// The action `row` offers under `facts`. [`Action::TryAgain`] after a
 /// failed start (or a loop that ended by itself) with no live loop, on the
-/// six rows that say so; a stopping or silent loop is excluded by that
-/// condition, since it has no failed start. It is also on a live loop's
-/// camera row when that loop can reopen its camera ([`Facts::can_reopen`]);
+/// six rows that say so; a stopping loop, or one whose output has handed
+/// nothing on for long ([`Liveness::Stopped`]), is excluded by that
+/// condition, since it has no failed start. It
+/// is also on a live loop's camera row, a camera silent for long included,
+/// when that loop can reopen its camera ([`Facts::can_reopen`]);
 /// a loop that cannot has no button there, since a press would do nothing.
 /// While a reopen is unanswered the row is [`Row::Starting`], which offers
 /// nothing. The camera-format row has no 다시 시도 (a retry fails the same
@@ -3646,6 +3652,7 @@ mod tests {
                 refused_in_run: 0,
                 dropped_pairs: 0,
                 capture_timeouts: 0,
+                capture_silent_run: 0,
                 late: 0,
                 composed: COVERED,
                 composed_frames: 3,
@@ -3867,6 +3874,7 @@ mod tests {
                 refused_in_run: 0,
                 dropped_pairs: 0,
                 capture_timeouts: 0,
+                capture_silent_run: 0,
                 late: 0,
                 composed,
                 composed_frames: u64::from(composed.is_some()),
@@ -7057,6 +7065,7 @@ mod tests {
             refused_in_run: 0,
             dropped_pairs: 0,
             capture_timeouts: 0,
+            capture_silent_run: 0,
             late: 0,
             composed,
             composed_frames: 0,

@@ -4778,6 +4778,7 @@ mod tests {
             refused_in_run: 0,
             dropped_pairs: 0,
             capture_timeouts: 0,
+            capture_silent_run: 0,
             late: 0,
             composed: None,
             composed_frames: 0,

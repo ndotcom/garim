@@ -11205,6 +11205,103 @@ fn unseen_facts_carry_a_camera_whose_pictures_have_no_crop() {
     assert_eq!(shown.sentence.id(), "state-badge-check-camera");
 }
 
+// A camera that answers only timeouts, with no error standing.
+
+/// A shown [`Scripted`] app whose loop can reopen its camera and has sent
+/// frames; then its camera answers `timeouts` capture timeouts in a row,
+/// published one at a time and each awaited (the rig's own capture timeout
+/// is 30 s, so none comes but these), and, when there is one, until the
+/// last composed frame is the neutral one.
+fn silent_camera(timeouts: u64) -> Reopenable {
+    let (sender, causes) = std::sync::mpsc::channel();
+    let reopening = Arc::new(AtomicBool::new(false));
+    let reopens = Reopens {
+        causes: sender,
+        reopening: Arc::clone(&reopening),
+    };
+    let (mut run, steps, starts) = scripted_with(System::Macos, settings(), Some(reopens));
+    steps.send(Step::Start).expect("sent");
+    show(&mut run);
+    await_running(&run);
+    let millis = deliver_until(&run, 300, |published| {
+        published.is_some_and(|policy| policy != PolicyOutput::Neutral)
+    });
+    for next in 1..=timeouts {
+        run.fail_capture(CaptureErrorKind::Timeout);
+        await_view(&run, |view| {
+            view.status
+                .is_some_and(|status| status.capture_silent_run == next)
+        });
+    }
+    if timeouts > 0 {
+        await_view(&run, |view| {
+            view.status
+                .is_some_and(|status| matches!(status.composed, None | Some(PolicyOutput::Neutral)))
+        });
+    }
+    Reopenable {
+        run,
+        _steps: steps,
+        starts,
+        causes,
+        reopening,
+        millis,
+    }
+}
+
+#[test]
+fn a_silent_camera_offers_try_again_and_a_press_asks_one_reopen() {
+    let mut rig = silent_camera(crate::pipeline::SILENT_RUN);
+    let tree = pass_run(&mut rig.run);
+    let strip = rig.run.app.strings.label("state-strip-camera-silent");
+    assert!(badge_is(&rig.run, &tree, "state-badge-check-camera"));
+    assert!(tree.texts().contains(&strip), "not the silent sentence");
+    click_try_again(&mut rig.run);
+    rig.await_user_reopen();
+    assert!(rig.run.app.keeper.wait_for_turn(GUARD));
+    assert!(rig.causes.try_recv().is_err(), "one click, a second reopen");
+    let view = rig.run.app.keeper.view();
+    assert_eq!(view.phase, crate::keeper::Phase::Running);
+    assert_eq!(rig.starts.load(Ordering::SeqCst), 1);
+    // Frames come: the run ends and the row leaves.
+    rig.deliver_until_answered();
+    let tree = rig.pictured();
+    assert!(try_again_at(&tree, &rig.run.app.strings).is_none());
+    assert!(!badge_is(&rig.run, &tree, "state-badge-check-camera"));
+}
+
+/// The hidden-window path, with the scripted source's one known reader.
+#[test]
+fn a_silent_camera_under_a_reader_gives_the_tray_its_dot_while_hidden() {
+    let mut rig = silent_camera(crate::pipeline::SILENT_RUN);
+    assert_eq!(rig.run.app.keeper.view().readers, ReaderCount::Known(1));
+    let facts = rig
+        .run
+        .app
+        .preview
+        .unseen_facts(&rig.run.app.keeper, rig_now());
+    assert!(facts.camera_unavailable && facts.camera_silent, "{facts:?}");
+    let shown = crate::view_model::tray::tray_view(&facts, false, None);
+    assert_eq!(shown.glyph, Glyph::MaskWithDot);
+    assert_eq!(shown.sentence.id(), "state-badge-check-camera");
+}
+
+/// Today's rule beside the new one: a loop whose camera sends frames draws
+/// no button, and a press that reaches it all the same is used up.
+#[test]
+fn a_press_on_a_loop_with_frames_coming_asks_no_reopen() {
+    let mut rig = silent_camera(0);
+    let tree = pass_run(&mut rig.run);
+    assert!(try_again_at(&tree, &rig.run.app.strings).is_none());
+    rig.run.app.keeper.retry(RetryCause::User);
+    assert!(rig.run.app.keeper.wait_for_turn(GUARD));
+    assert!(rig.run.app.keeper.wait_for_turn(GUARD));
+    assert!(
+        rig.causes.try_recv().is_err(),
+        "a healthy loop was reopened"
+    );
+}
+
 // 준비 중 while the system's camera-access prompt is up.
 
 /// A shown [`Scripted`] app on macOS whose first start was left pending by

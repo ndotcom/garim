@@ -24,7 +24,7 @@ use garim_core::{CaptureErrorKind, PolicyOutput, Stage, StageError};
 use garim_vcam::ReaderCount;
 
 use crate::keeper::{Keeper, LoopView, Phase, StartError};
-use crate::pipeline::{InferenceState, MaskHint, PreviewReader, Status};
+use crate::pipeline::{InferenceState, MaskHint, PreviewReader, SILENT_RUN, Status};
 use crate::view_model::{
     self, BackgroundNote, BackgroundNoteClock, Dismissed, Facts, HeldClock, Liveness, MaskNote,
     MaskNoteClock, NoMatteOutput, OwnNote, Picture, Readers, RefusedClock, Row, STALE_AFTER,
@@ -80,6 +80,8 @@ pub fn facts(
 ) -> Facts {
     let status = view.status.as_ref();
     let standing = status.and_then(|status| status.capture_standing);
+    let silent_long =
+        standing.is_none() && status.is_some_and(|status| status.capture_silent_run >= SILENT_RUN);
     Facts {
         liveness,
         picture: picture.map(|picture| picture.policy),
@@ -114,7 +116,10 @@ pub fn facts(
         // through `camera_silent`). `NoCamera` is a failed start's kind
         // (only `Source::start` makes it); it stands here beside `NotFound`
         // as a guard: a running loop that ever got it had its camera go
-        // away, which the camera row says.
+        // away, which the camera row says. A camera that has answered only
+        // timeouts for `SILENT_RUN` waits, with no error standing, is the
+        // same to the user: the camera row with the sentence that no usable
+        // picture comes.
         camera_unavailable: matches!(
             standing,
             Some(
@@ -124,11 +129,11 @@ pub fn facts(
                     | CaptureErrorKind::Other
                     | CaptureErrorKind::FormatNotOffered
             )
-        ),
+        ) || silent_long,
         camera_silent: matches!(
             standing,
             Some(CaptureErrorKind::Other | CaptureErrorKind::FormatNotOffered)
-        ),
+        ) || silent_long,
         can_reopen: view.can_reopen,
         reopening: view.reopening,
         access: view.access,
@@ -901,6 +906,7 @@ mod tests {
             refused_in_run: 0,
             dropped_pairs: 0,
             capture_timeouts: 0,
+            capture_silent_run: 0,
             late: 0,
             composed: Some(PolicyOutput::Covered),
             composed_frames: 3,
@@ -2668,21 +2674,38 @@ mod tests {
             assert_eq!(shown.strip().map(|message| message.id()), strip, "{kind:?}");
         }
         assert!(!facts(&running(), Liveness::Live, None, false).camera_unavailable);
+        assert!(facts(&silent_for(SILENT_RUN), Liveness::Live, None, false).camera_unavailable);
     }
 
-    /// The fact is the standing kind only, set with `camera_unavailable`.
+    /// The fact is the standing kind, or a long silent run with no error
+    /// standing, set with `camera_unavailable`. A standing kind decides
+    /// whatever the run.
     #[test]
-    fn only_other_and_an_unusable_picture_size_read_as_camera_silent() {
-        for kind in KINDS {
-            let read = facts(&standing(kind), Liveness::Live, None, false);
-            let silent = matches!(
-                kind,
-                CaptureErrorKind::Other | CaptureErrorKind::FormatNotOffered
-            );
-            assert_eq!(read.camera_silent, silent, "{kind:?}");
-            assert!(!read.camera_silent || read.camera_unavailable, "{kind:?}");
+    fn only_other_an_unusable_picture_size_or_a_long_silent_run_read_as_camera_silent() {
+        for run in [0, SILENT_RUN] {
+            for kind in KINDS {
+                let view = standing(kind);
+                let view = LoopView {
+                    status: view.status.map(|status| Status {
+                        capture_silent_run: run,
+                        ..status
+                    }),
+                    ..view
+                };
+                let read = facts(&view, Liveness::Live, None, false);
+                let silent = matches!(
+                    kind,
+                    CaptureErrorKind::Other | CaptureErrorKind::FormatNotOffered
+                );
+                assert_eq!(read.camera_silent, silent, "{kind:?} {run}");
+                assert!(!read.camera_silent || read.camera_unavailable, "{kind:?}");
+            }
         }
         assert!(!facts(&running(), Liveness::Live, None, false).camera_silent);
+        let short = facts(&silent_for(SILENT_RUN - 1), Liveness::Live, None, false);
+        assert!(!short.camera_silent);
+        let long = facts(&silent_for(SILENT_RUN), Liveness::Live, None, false);
+        assert!(long.camera_silent && long.camera_unavailable);
     }
 
     #[test]
@@ -2720,6 +2743,89 @@ mod tests {
             ..both
         };
         assert_eq!(row_of(&inference_only), Row::InferenceUnavailable);
+    }
+
+    // A camera that answers only timeouts, with no error standing.
+
+    /// A live loop composing the neutral frame after `run` capture timeouts
+    /// in a row, with no error standing.
+    fn silent_for(run: u64) -> LoopView {
+        LoopView {
+            status: Some(Status {
+                capture: Some(StageError::capture(CaptureErrorKind::Timeout)),
+                capture_standing: None,
+                capture_silent_run: run,
+                composed: Some(PolicyOutput::Neutral),
+                ..status()
+            }),
+            ..running()
+        }
+    }
+
+    #[test]
+    fn a_long_silent_run_is_the_camera_row_with_the_silent_sentence() {
+        let short = facts(&silent_for(SILENT_RUN - 1), Liveness::Live, None, false);
+        assert!(
+            !short.camera_unavailable && !short.camera_silent,
+            "{short:?}"
+        );
+        assert_eq!(view_model::window_view(&short, false).row, Row::Preparing);
+        let long = facts(&silent_for(SILENT_RUN), Liveness::Live, None, false);
+        assert!(long.camera_unavailable && long.camera_silent, "{long:?}");
+        let shown = view_model::window_view(&long, false);
+        assert_eq!(shown.row, Row::CameraCannotOpen);
+        assert_eq!(
+            shown.strip().map(|message| message.id()),
+            Some("state-strip-camera-silent")
+        );
+    }
+
+    #[test]
+    fn a_standing_error_keeps_its_own_facts_whatever_the_silent_run() {
+        let view = standing(CaptureErrorKind::Busy);
+        let view = LoopView {
+            status: view.status.map(|status| Status {
+                capture_silent_run: SILENT_RUN * 2,
+                ..status
+            }),
+            ..view
+        };
+        let read = facts(&view, Liveness::Live, None, false);
+        assert!(read.camera_unavailable && !read.camera_silent, "{read:?}");
+        let shown = view_model::window_view(&read, false);
+        assert_eq!(
+            shown.strip().map(|message| message.id()),
+            Some("state-strip-cannot-open-camera")
+        );
+    }
+
+    /// Rule 14 reads the picture on screen first, whatever made the fact.
+    #[test]
+    fn a_long_silent_run_over_a_covered_picture_still_drawn_is_the_pictures_row() {
+        let picture = Some(PictureFacts::live(PolicyOutput::Covered));
+        let read = facts(&silent_for(SILENT_RUN), Liveness::Live, picture, false);
+        assert!(read.camera_unavailable, "{read:?}");
+        assert_eq!(view_model::window_view(&read, false).row, Row::FaceCovered);
+    }
+
+    /// A reopen of a camera that is still silent does not break the run,
+    /// so the row and its button are back once the reopen is answered.
+    #[test]
+    fn while_reopening_a_long_silent_run_reads_starting_and_the_camera_row_is_back_after_it() {
+        let reopening = LoopView {
+            can_reopen: true,
+            reopening: true,
+            ..silent_for(SILENT_RUN + 5)
+        };
+        assert_eq!(row_of(&reopening), Row::Starting);
+        let answered = LoopView {
+            reopening: false,
+            ..reopening
+        };
+        let read = facts(&answered, Liveness::Live, None, false);
+        let shown = view_model::window_view(&read, true);
+        assert_eq!(shown.row, Row::CameraCannotOpen);
+        assert_eq!(shown.action, Some(view_model::Action::TryAgain));
     }
 
     // The chosen camera.
