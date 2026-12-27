@@ -1448,6 +1448,34 @@ fn a_source_without_a_name_has_an_empty_name() {
     assert_eq!(device_of(&listed), Some(device("\\\\?\\usb#test", "")));
 }
 
+/// The name is read strictly: one that is not valid UTF-16 is empty, and
+/// the device is kept (its id is the link). A valid unit stands before
+/// the lone surrogate, so a conversion that drops or replaces the bad
+/// unit would leave a name that is not empty. Whether such a name should
+/// be shown with replacement characters is open:
+/// <https://github.com/ndotcom/garim/issues/189>.
+#[test]
+fn a_source_whose_name_is_not_valid_utf16_has_an_empty_name() {
+    let _mf = MediaFoundationForTest::start();
+    let name: [u16; 3] = [u16::from(b'A'), 0xD800, 0];
+    let listed = source(Some(w!("\\\\?\\usb#test")), Some(PCWSTR(name.as_ptr())));
+    assert_eq!(device_of(&listed), Some(device("\\\\?\\usb#test", "")));
+}
+
+#[test]
+fn a_source_whose_name_is_not_a_string_has_an_empty_name() {
+    let _mf = MediaFoundationForTest::start();
+    let listed = source(Some(w!("\\\\?\\usb#test")), None);
+    // SAFETY: the fixture started Media Foundation; a live store; the key
+    // and the value are static GUIDs.
+    unsafe {
+        listed
+            .SetGUID(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &MFVideoFormat_NV12)
+            .unwrap();
+    }
+    assert_eq!(device_of(&listed), Some(device("\\\\?\\usb#test", "")));
+}
+
 #[test]
 fn a_name_with_non_ascii_text_is_kept() {
     let _mf = MediaFoundationForTest::start();
