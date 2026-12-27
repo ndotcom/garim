@@ -46,12 +46,27 @@ final class FramePolicyTests: XCTestCase {
 
     func test_a_fed_tick_falls_back_to_the_placeholder() {
         XCTAssertEqual(
-            FramePolicy.attempts(for: .fed), [.fed, .pooledPlaceholder, .sparePlaceholder])
+            FramePolicy.attempts(for: nil), [.fed, .pooledPlaceholder, .sparePlaceholder])
     }
 
     func test_a_placeholder_tick_never_tries_the_fed_frame() {
         XCTAssertEqual(
-            FramePolicy.attempts(for: .placeholder), [.pooledPlaceholder, .sparePlaceholder])
+            FramePolicy.attempts(for: .neutral), [.pooledPlaceholder, .sparePlaceholder])
+        XCTAssertFalse(FramePolicy.attempts(for: .notRunning).contains(.fed))
+    }
+
+    func test_a_not_running_tick_tries_the_picture_then_the_neutral_frames() {
+        XCTAssertEqual(
+            FramePolicy.attempts(for: .notRunning),
+            [.notRunningPicture, .pooledPlaceholder, .sparePlaceholder])
+    }
+
+    func test_a_neutral_tick_never_tries_the_picture() {
+        XCTAssertFalse(FramePolicy.attempts(for: .neutral).contains(.notRunningPicture))
+    }
+
+    func test_a_fed_tick_never_tries_the_picture() {
+        XCTAssertFalse(FramePolicy.attempts(for: nil).contains(.notRunningPicture))
     }
 
     func test_buffer_check_accepts_only_1280x720_bgra_iosurface() {
@@ -119,6 +134,107 @@ final class BufferMatchTests: XCTestCase {
             makeDataReadyCallback: nil, refcon: nil, formatDescription: format,
             sampleTiming: &timing, sampleBufferOut: &sample)
         XCTAssertNotEqual(status, noErr)
+    }
+}
+
+final class HostSignsTests: XCTestCase {
+    private let second: UInt64 = 1_000_000_000
+    private let allowance = FramePolicy.startAllowance
+
+    /// One tick of `signs` that is neither fed nor after a wake.
+    private func placeholder(_ signs: inout HostSigns, at now: UInt64) -> Placeholder? {
+        signs.tick(now: now, fed: false, slept: false, allowance: allowance)
+    }
+
+    func test_the_start_allowance_is_ten_seconds() {
+        XCTAssertEqual(FramePolicy.startAllowance, 10 * second)
+    }
+
+    func test_no_sign_yet_is_not_running() {
+        var signs = HostSigns()
+        XCTAssertNil(signs.latest)
+        XCTAssertEqual(placeholder(&signs, at: 50 * second), .notRunning)
+        XCTAssertEqual(placeholder(&signs, at: 0), .notRunning)
+    }
+
+    func test_within_the_allowance_of_a_reader_start_is_neutral() {
+        var signs = HostSigns()
+        signs.readerStarted(at: 50 * second)
+        XCTAssertEqual(signs.latest, 50 * second)
+        XCTAssertEqual(placeholder(&signs, at: 50 * second), .neutral)
+        XCTAssertEqual(placeholder(&signs, at: 55 * second), .neutral)
+    }
+
+    func test_at_exactly_the_allowance_is_neutral() {
+        var signs = HostSigns()
+        signs.readerStarted(at: 50 * second)
+        XCTAssertEqual(placeholder(&signs, at: 50 * second + allowance), .neutral)
+    }
+
+    func test_past_the_allowance_is_not_running() {
+        var signs = HostSigns()
+        signs.readerStarted(at: 50 * second)
+        XCTAssertEqual(placeholder(&signs, at: 50 * second + allowance + 1), .notRunning)
+    }
+
+    func test_a_sign_in_the_future_counts_as_now() {
+        var signs = HostSigns()
+        signs.readerStarted(at: 50 * second)
+        // Would underflow if `now - latest` were computed unchecked.
+        XCTAssertEqual(placeholder(&signs, at: 40 * second), .neutral)
+        XCTAssertEqual(placeholder(&signs, at: 0), .neutral)
+    }
+
+    func test_a_fed_tick_answers_no_placeholder_and_renews_the_signs() {
+        var signs = HostSigns()
+        signs.readerStarted(at: 0)
+        XCTAssertNil(signs.tick(now: 30 * second, fed: true, slept: false, allowance: allowance))
+        XCTAssertEqual(signs.latest, 30 * second)
+        XCTAssertEqual(placeholder(&signs, at: 30 * second + allowance), .neutral)
+        XCTAssertEqual(placeholder(&signs, at: 30 * second + allowance + 1), .notRunning)
+        // Fed and woken in one tick: noted, and no placeholder.
+        XCTAssertNil(signs.tick(now: 90 * second, fed: true, slept: true, allowance: allowance))
+        XCTAssertEqual(signs.latest, 90 * second)
+    }
+
+    func test_a_placeholder_tick_does_not_renew_the_signs() {
+        var signs = HostSigns()
+        signs.readerStarted(at: 0)
+        var answer: Placeholder?
+        for now in stride(from: UInt64(0), through: 11 * second, by: 33_000_000) {
+            answer = placeholder(&signs, at: now)
+        }
+        XCTAssertEqual(signs.latest, 0)
+        XCTAssertEqual(answer, .notRunning)
+    }
+
+    func test_a_wake_is_noted_before_the_placeholder_is_chosen() {
+        var woken = HostSigns()
+        woken.readerStarted(at: 0)
+        XCTAssertEqual(
+            woken.tick(now: 20 * second, fed: false, slept: true, allowance: allowance), .neutral)
+        var not = HostSigns()
+        not.readerStarted(at: 0)
+        XCTAssertEqual(placeholder(&not, at: 20 * second), .notRunning)
+    }
+
+    func test_a_wake_renews_the_allowance() {
+        var signs = HostSigns()
+        signs.readerStarted(at: 0)
+        XCTAssertEqual(
+            signs.tick(now: 20 * second, fed: false, slept: true, allowance: allowance), .neutral)
+        XCTAssertEqual(placeholder(&signs, at: 25 * second), .neutral)
+        XCTAssertEqual(placeholder(&signs, at: 30 * second + 1), .notRunning)
+    }
+
+    func test_an_earlier_sign_does_not_lower_the_latest() {
+        var signs = HostSigns()
+        signs.readerStarted(at: 10 * second)
+        XCTAssertNil(signs.tick(now: 5 * second, fed: true, slept: false, allowance: allowance))
+        XCTAssertEqual(signs.latest, 10 * second)
+        XCTAssertEqual(placeholder(&signs, at: 19 * second), .neutral)
+        signs.readerStarted(at: 1 * second)
+        XCTAssertEqual(signs.latest, 10 * second)
     }
 }
 

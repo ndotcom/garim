@@ -5,8 +5,11 @@
 # the CameraExtension target) name nothing the spike left behind (the
 # counters property, feeder identities, the delay statistics, the block
 # code, the fed or the test picture, a process identifier), and the source
-# stream fills its placeholder with the neutral picture and posts the host's
-# start request only inside its `case .start:` block (check_start_post).
+# stream fills its placeholder with the neutral picture, loads the "not
+# running" picture once, decides each tick's placeholder in one call, and
+# posts the host's start request and notes a reader's start only inside its
+# `case .start:` block (check_start_post). No extension file but
+# NotRunningPicture.swift decodes an image (check_image_decoding).
 #
 # Only the target's own list (`add_executable(CameraExtension`) is read,
 # not the TestPicture library the extension links: the library still holds
@@ -158,7 +161,37 @@ check_target() {
         echo "$file: 'fillNeutral(into: ' on $calls lines, wanted 2 (the spare and the pool)"
         failed=1
     fi
+    count_lines "$root/$file" 'NotRunningPicture.load(' 'the picture, loaded once at start' ||
+        failed=1
+    count_lines "$root/$file" 'signs.tick(' "the tick's one decision" || failed=1
     check_start_post "$root" "$file" "$sources" || failed=1
+    check_image_decoding "$root" || failed=1
+    return "$failed"
+}
+
+# count_lines <file> <text> <what>: <text> on exactly one line of <file>.
+count_lines() {
+    local count
+    count=$(grep_lines "$1" -cF "$2") || return 2
+    if [[ $count -ne 1 ]]; then
+        echo "${1#"$root/"}: '$2' on $count lines, wanted 1 ($3)"
+        return 1
+    fi
+}
+
+# check_image_decoding <root>: ImageIO's decoder (`CGImageSource`) appears
+# in no file under CameraExtension/ but NotRunningPicture.swift, the one
+# place that decodes a picture, once, at start.
+check_image_decoding() {
+    local root=$1 path name hits failed=0
+    for path in "$root"/CameraExtension/*.swift; do
+        [[ -f $path ]] || continue
+        name=CameraExtension/${path##*/}
+        [[ $name != CameraExtension/NotRunningPicture.swift ]] || continue
+        hits=$(grep_lines "$path" -nF CGImageSource) || return 2
+        [[ -z $hits ]] || failed=1
+        print_hits "$name" "$hits"
+    done
     return "$failed"
 }
 
@@ -176,13 +209,19 @@ check_target() {
 # indented with spaces); a stream file indented with a tab is refused.
 # Lines are compared with their surrounding blanks removed, and the post's
 # line must be one of the two whole forms below, so it holds no second call.
+# The reader's start (`signs.readerStarted(`, the start-up allowance's
+# sign) is held to the same: one line, in that block's body, at its level,
+# in the one whole form below. A second reader does not renew the
+# allowance: only the count leaving zero takes that branch.
 # Limit: the check reads line text, not Swift, and assumes indentation
 # follows structure.
 check_start_post() {
     local post_statement='^(_ = )?notify_post[(]StartSignal[.]name[)]$'
     local post_condition='^if notify_post[(]StartSignal[.]name[)] != 0 [{]$'
+    local noted_statement='^signs[.]readerStarted[(]at: Self[.]staleClockNow[(][)][)]$'
     local root=$1 file=$2 sources=$3 line text lead n=0 starts=0 start=0 next=0
     local case_indent=0 body_indent=-1 posts=0 post=0 post_text='' post_indent=0
+    local notes=0 noted=0 noted_text='' noted_indent=0
     local other hits failed=0
     while IFS= read -r line; do
         n=$((n + 1))
@@ -210,6 +249,12 @@ check_start_post() {
             post_text=$text
             post_indent=${#lead}
         fi
+        if [[ $text == *'signs.readerStarted('* ]]; then
+            notes=$((notes + 1))
+            noted=$n
+            noted_text=$text
+            noted_indent=${#lead}
+        fi
     done < <(lines_of "$root/$file")
     ((!start || next)) || next=$((n + 1))
     if [[ $starts -ne 1 ]]; then
@@ -228,6 +273,16 @@ check_start_post() {
     elif ((post_indent != body_indent)) ||
         ! [[ $post_text =~ $post_statement || $post_text =~ $post_condition ]]; then
         echo "$file:$post: the post is not a statement of its own at the 'case .start:' body's level"
+        failed=1
+    fi
+    if [[ $notes -ne 1 ]]; then
+        echo "$file: 'signs.readerStarted(' on $notes lines, wanted 1 (the reader's start)"
+        failed=1
+    elif ((starts == 1 && !(start < noted && noted < next))); then
+        echo "$file:$noted: the reader's start is not noted inside the 'case .start:' block"
+        failed=1
+    elif ((noted_indent != body_indent)) || ! [[ $noted_text =~ $noted_statement ]]; then
+        echo "$file:$noted: the reader's start is not a statement of its own at the 'case .start:' body's level"
         failed=1
     fi
     while IFS= read -r other; do
@@ -293,6 +348,7 @@ func followReaderList() {
         if notify_post(StartSignal.name) != 0 {
             logger.error("the start request could not be posted")
         }
+        signs.readerStarted(at: Self.staleClockNow())
     case .stop:
         timer = nil
     case nil: break
@@ -308,6 +364,8 @@ private static func fillNeutral(into buffer: CVPixelBuffer) -> Bool {
     return NeutralPicture.fill(
         into: base)
 }
+let notRunning = NotRunningPicture.load(from: url)
+let placeholder = signs.tick(now: now, fed: fed, slept: slept, allowance: allowance)
 EOF
     echo 'let counters = Counters()' >"$target/CameraExtension/Library.swift"
 }
@@ -315,7 +373,8 @@ EOF
 # splice <file> <first> <last> [text]: lines <first> to <last> of the file
 # replaced by <text> (none: deleted); <last> = <first> - 1 inserts <text>
 # before line <first>. In the fixture's StreamSource.swift line 3 is
-# `case .start:`, lines 5 to 7 the post and line 8 `case .stop:`.
+# `case .start:`, lines 5 to 7 the post, line 8 the reader's start and
+# line 9 `case .stop:`.
 splice() {
     local file=$1 first=$2 last=$3 text=${4:-} n=0 line
     while IFS= read -r line; do
@@ -454,7 +513,7 @@ fresh a_target_that_still_draws_the_test_picture_fails
 echo '    _ = TestPicture.draw(into: base)' >>"$target/CameraExtension/StreamSource.swift"
 run_check "$target"
 verdict a_target_that_still_draws_the_test_picture_fails 1 \
-    'CameraExtension/StreamSource.swift:23:     _ = TestPicture.draw(into: base)'
+    'CameraExtension/StreamSource.swift:26:     _ = TestPicture.draw(into: base)'
 
 fresh a_target_without_the_stream_source_fails
 printf 'add_executable(CameraExtension\n  CameraExtension/main.swift)\n' >"$target/CMakeLists.txt"
@@ -475,9 +534,9 @@ verdict a_post_before_the_switch_fails 1 "$stream_swift:2: the post is not insid
 
 fresh a_post_after_the_switch_fails
 splice "$target/$stream_swift" 5 7
-splice "$target/$stream_swift" 9 8 "$one_line_post"
+splice "$target/$stream_swift" 10 9 "$one_line_post"
 run_check "$target"
-verdict a_post_after_the_switch_fails 1 "$stream_swift:9: the post is not inside the 'case .start:' block"
+verdict a_post_after_the_switch_fails 1 "$stream_swift:10: the post is not inside the 'case .start:' block"
 
 fresh a_post_in_the_stop_case_fails
 splice "$target/$stream_swift" 5 7
@@ -514,12 +573,12 @@ verdict a_post_in_another_extension_file_fails 1 \
 # `case .start:` as the switch's last arm, the post after the switch's `}`,
 # and a later `case` line elsewhere in the file: the block ends at the `}`.
 fresh a_post_after_a_last_start_case_fails
-splice "$target/$stream_swift" 8 10
+splice "$target/$stream_swift" 9 11
 splice "$target/$stream_swift" 5 7
-splice "$target/$stream_swift" 6 5 "$one_line_post"
+splice "$target/$stream_swift" 7 6 "$one_line_post"
 printf 'func other() {\n    switch x {\n    case .a: break\n    }\n}\n' >>"$target/$stream_swift"
 run_check "$target"
-verdict a_post_after_a_last_start_case_fails 1 "$stream_swift:6: the post is not inside the 'case .start:' block"
+verdict a_post_after_a_last_start_case_fails 1 "$stream_swift:7: the post is not inside the 'case .start:' block"
 
 fresh a_post_in_a_closure_in_the_start_case_fails
 splice "$target/$stream_swift" 5 7 '        timer.setEventHandler { notify_post(StartSignal.name) }'
@@ -557,6 +616,100 @@ fresh a_crlf_post_inside_the_start_case_passes
 to_crlf "$target/$stream_swift"
 run_check "$target"
 verdict a_crlf_post_inside_the_start_case_passes 0
+
+# The "not running" picture is loaded once, at start; each tick's
+# placeholder is decided by one call (the order of its notes is the type's);
+# a reader's start is noted only where the count leaves zero.
+fresh a_missing_picture_load_fails
+lines_of "$target/$stream_swift" | grep -vF 'NotRunningPicture.load(' >"$target/stream.swift"
+mv "$target/stream.swift" "$target/$stream_swift"
+run_check "$target"
+verdict a_missing_picture_load_fails 1 "$stream_swift: 'NotRunningPicture.load(' on 0 lines, wanted 1"
+
+fresh a_second_picture_load_fails
+echo '    let again = NotRunningPicture.load(from: url)' >>"$target/$stream_swift"
+run_check "$target"
+verdict a_second_picture_load_fails 1 "$stream_swift: 'NotRunningPicture.load(' on 2 lines, wanted 1"
+
+fresh a_missing_tick_decision_fails
+lines_of "$target/$stream_swift" | grep -vF 'signs.tick(' >"$target/stream.swift"
+mv "$target/stream.swift" "$target/$stream_swift"
+run_check "$target"
+verdict a_missing_tick_decision_fails 1 "$stream_swift: 'signs.tick(' on 0 lines, wanted 1"
+
+fresh a_second_tick_decision_fails
+echo '    _ = signs.tick(now: now, fed: true, slept: false, allowance: allowance)' >>"$target/$stream_swift"
+run_check "$target"
+verdict a_second_tick_decision_fails 1 "$stream_swift: 'signs.tick(' on 2 lines, wanted 1"
+
+fresh a_missing_reader_start_fails
+splice "$target/$stream_swift" 8 8
+run_check "$target"
+verdict a_missing_reader_start_fails 1 "$stream_swift: 'signs.readerStarted(' on 0 lines, wanted 1"
+
+fresh a_second_reader_start_fails
+splice "$target/$stream_swift" 2 1 '    signs.readerStarted(at: Self.staleClockNow())'
+run_check "$target"
+verdict a_second_reader_start_fails 1 "$stream_swift: 'signs.readerStarted(' on 2 lines, wanted 1"
+
+fresh a_reader_start_before_the_switch_fails
+splice "$target/$stream_swift" 8 8
+splice "$target/$stream_swift" 2 1 '    signs.readerStarted(at: Self.staleClockNow())'
+run_check "$target"
+verdict a_reader_start_before_the_switch_fails 1 \
+    "$stream_swift:2: the reader's start is not noted inside the 'case .start:' block"
+
+fresh a_reader_start_in_the_stop_case_fails
+splice "$target/$stream_swift" 8 8
+splice "$target/$stream_swift" 9 8 '        signs.readerStarted(at: Self.staleClockNow())'
+run_check "$target"
+verdict a_reader_start_in_the_stop_case_fails 1 \
+    "$stream_swift:9: the reader's start is not noted inside the 'case .start:' block"
+
+fresh a_reader_start_in_a_closure_in_the_start_case_fails
+splice "$target/$stream_swift" 8 8 '        queue.async { signs.readerStarted(at: Self.staleClockNow()) }'
+run_check "$target"
+verdict a_reader_start_in_a_closure_in_the_start_case_fails 1 \
+    "$stream_swift:8: the reader's start is not a statement of its own at the 'case .start:' body's level"
+
+fresh a_reader_start_in_a_loop_in_the_start_case_fails
+splice "$target/$stream_swift" 8 8 \
+    $'        for _ in 0..<2 {\n            signs.readerStarted(at: Self.staleClockNow())\n        }'
+run_check "$target"
+verdict a_reader_start_in_a_loop_in_the_start_case_fails 1 \
+    "$stream_swift:9: the reader's start is not a statement of its own at the 'case .start:' body's level"
+
+fresh a_reader_start_at_another_time_fails
+splice "$target/$stream_swift" 8 8 '        signs.readerStarted(at: 0)'
+run_check "$target"
+verdict a_reader_start_at_another_time_fails 1 \
+    "$stream_swift:8: the reader's start is not a statement of its own at the 'case .start:' body's level"
+
+fresh image_decoding_in_the_stream_source_fails
+echo '    let source = CGImageSourceCreateWithURL(url, nil)' >>"$target/$stream_swift"
+run_check "$target"
+verdict image_decoding_in_the_stream_source_fails 1 \
+    "$stream_swift:26:     let source = CGImageSourceCreateWithURL(url, nil)"
+
+fresh image_decoding_in_a_library_file_fails
+echo 'let image = CGImageSourceCreateImageAtIndex(source, 0, nil)' >"$target/CameraExtension/Library.swift"
+run_check "$target"
+verdict image_decoding_in_a_library_file_fails 1 \
+    "CameraExtension/Library.swift:1: let image = CGImageSourceCreateImageAtIndex(source, 0, nil)"
+
+fresh image_decoding_in_the_picture_loader_passes
+echo 'let source = CGImageSourceCreateWithURL(url, nil)' >"$target/CameraExtension/NotRunningPicture.swift"
+run_check "$target"
+verdict image_decoding_in_the_picture_loader_passes 0
+
+fresh a_crlf_reader_start_and_crlf_decoding_are_read
+echo 'let source = CGImageSourceCreateWithURL(url, nil)' >>"$target/CameraExtension/Library.swift"
+to_crlf "$target/CameraExtension/Library.swift"
+to_crlf "$target/$stream_swift"
+run_check "$target"
+verdict a_crlf_reader_start_and_crlf_decoding_are_read 1 \
+    "CameraExtension/Library.swift:2: let source = CGImageSourceCreateWithURL(url, nil)" \
+    "!signs.readerStarted(" "!$(printf '\r')"
 
 # ---- the real check -------------------------------------------------------
 

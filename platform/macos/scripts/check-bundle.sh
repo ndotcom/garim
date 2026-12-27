@@ -93,11 +93,21 @@
 #                 included) carries com.apple.quarantine or
 #                 com.apple.metadata:kMDItemWhereFroms (a downloaded file's
 #                 marks); only names are read, never a value
+#   not-running   each extension holds Contents/Resources/not-running.png,
+#                 the "Garim is not running" picture (ADR-0012 rule 1), a
+#                 regular file (not a link) whose first 26 bytes are the PNG
+#                 signature and a header of width 1280, height 720, bit
+#                 depth 8 and colour type 2 or 6 (8-bit RGB or RGBA); with
+#                 --not-running, byte-equal to that file (the repository's
+#                 assets/not-running/not-running.png); and, while an
+#                 extension holds the picture, Contents/Resources/licenses/
+#                 assets/icons/LICENSE (Lucide's, for the picture's
+#                 camera-off glyph) and THIRD_PARTY.md, not empty
 #
 # usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml>
 #            [--workspace-manifest <Cargo.toml>] [--extension-version <CameraExtension/VERSION>]
 #            [--i18n <the repository's i18n>] [--release] [--minimum report]
-#            [--developer-team required]
+#            [--developer-team required] [--not-running <png>]
 # --release requires --workspace-manifest and --extension-version.
 # A model's NOTICE is required when the manifest's directory holds <model>/NOTICE.
 #
@@ -172,11 +182,12 @@ BUILD_NUMBER='^[0-9]+(\.[0-9]+){0,2}$'
 scripts=$(cd "$(dirname "$0")" && pwd)
 
 usage() {
-    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--workspace-manifest <Cargo.toml>] [--extension-version <CameraExtension/VERSION>] [--i18n <dir>] [--release] [--minimum report] [--developer-team required]" >&2
+    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--workspace-manifest <Cargo.toml>] [--extension-version <CameraExtension/VERSION>] [--i18n <dir>] [--release] [--minimum report] [--developer-team required] [--not-running <png>]" >&2
     exit 64
 }
 
 app="" manifest="" workspace_manifest="" extension_file="" i18n="" release=0 minimum_mode=enforce developer_team_required=0
+not_running=""
 while [[ $# -gt 0 ]]; do
     case $1 in
     --manifest)
@@ -223,6 +234,13 @@ while [[ $# -gt 0 ]]; do
         developer_team_required=1
         shift 2
         ;;
+    # The picture the extension must carry byte for byte: the repository's
+    # assets/not-running/not-running.png.
+    --not-running)
+        [[ $# -ge 2 ]] || usage
+        not_running=$2
+        shift 2
+        ;;
     -*) usage ;;
     *)
         [[ -z $app ]] || usage
@@ -237,6 +255,7 @@ done
 [[ -z $workspace_manifest || -f $workspace_manifest ]] || usage
 [[ -z $extension_file || -f $extension_file ]] || usage
 [[ -z $i18n || -d $i18n ]] || usage
+[[ -z $not_running || -f $not_running ]] || usage
 # A release check compares with the workspace version and reports nothing
 # it would otherwise fail on.
 ((release == 0)) || [[ -n $workspace_manifest && -n $extension_file && $minimum_mode == enforce ]] || usage
@@ -972,6 +991,41 @@ rule_attributes() {
     done <<<"$listing"
 }
 
+# The "Garim is not running" picture of each extension. The header is read
+# byte by byte (od), so no image tool is needed and nothing is decoded: the
+# signature, IHDR, the size (big-endian), the bit depth and the colour type.
+# A palette, grey-scale or 16-bit file is refused: the extension draws the
+# picture into an 8-bit RGB buffer, and only for 8-bit RGB is every value
+# known to arrive unchanged.
+PNG_HEADER='137 80 78 71 13 10 26 10 [0-9]+ [0-9]+ [0-9]+ [0-9]+ 73 72 68 82 0 0 5 0 0 0 2 208 8 (2|6)'
+rule_not_running() {
+    local path picture header f carried=0
+    for path in ${EXTENSIONS[@]+"${EXTENSIONS[@]}"}; do
+        picture=$path/Contents/Resources/not-running.png
+        if [[ ! -e $picture && ! -L $picture ]]; then
+            fail not-running "$(rel "$picture") is missing"
+            continue
+        fi
+        if [[ -L $picture || ! -f $picture ]]; then
+            fail not-running "$(rel "$picture") is not a regular file"
+            continue
+        fi
+        carried=1
+        header=$(od -An -tu1 -N26 "$picture" 2>/dev/null | tr -s ' \n' '  ' || true)
+        header=${header# }
+        header=${header% }
+        [[ $header =~ ^$PNG_HEADER$ ]] ||
+            fail not-running "$(rel "$picture") is not a PNG of 1280x720, 8-bit RGB or RGBA (colour type 2 or 6)"
+        [[ -z $not_running ]] || cmp -s "$not_running" "$picture" ||
+            fail not-running "$(rel "$picture") is not the file --not-running names"
+    done
+    ((carried)) || return 0
+    for f in assets/icons/LICENSE THIRD_PARTY.md; do
+        [[ -f $contents/Resources/licenses/$f && -s $contents/Resources/licenses/$f ]] ||
+            fail not-running "the extension carries the not-running picture, so Contents/Resources/licenses/$f must be there and not empty"
+    done
+}
+
 rule_layout
 rule_agent
 rule_runtime_once
@@ -987,4 +1041,5 @@ rule_not_the_tool
 rule_licences
 rule_developer_team
 rule_attributes
+rule_not_running
 exit "$failed"

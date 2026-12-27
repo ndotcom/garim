@@ -19,6 +19,54 @@ public enum Attempt {
     /// The neutral picture filled once at start-up into a buffer outside
     /// the pool, for when the pool gives none.
     case sparePlaceholder
+    /// The "Garim is not running" picture, decoded once at start-up into a
+    /// buffer outside the pool (`NotRunningPicture`).
+    case notRunningPicture
+}
+
+/// Which placeholder a tick with no fresh host frame shows (ADR-0012 rule 1,
+/// macOS).
+public enum Placeholder {
+    /// The neutral frame: a host may still be starting.
+    case neutral
+    /// The "Garim is not running" picture.
+    case notRunning
+}
+
+/// The latest sign, on the staleness clock, that a host may feed soon: a fed
+/// frame shown, a reader's stream start, or a wake from sleep. The neutral
+/// frame stands while within the start-up allowance of it; past it, or with
+/// no sign at all, the "Garim is not running" picture.
+public struct HostSigns {
+    public private(set) var latest: UInt64?
+
+    public init() {}
+
+    /// A reader's stream start (the reader count leaving zero).
+    public mutating func readerStarted(at now: UInt64) {
+        note(now)
+    }
+
+    /// One tick's whole decision, in this order: a wake is noted first, so
+    /// the first tick after sleep (whose `now` jumped by the sleep) does not
+    /// show the picture; a fed tick is noted and answers nil (no
+    /// placeholder); otherwise `.neutral` while `now` is within `allowance`
+    /// of the latest sign (at exactly `allowance`: neutral; a sign later than
+    /// `now` counts as now), `.notRunning` with no sign or past it. A tick
+    /// with neither `fed` nor `slept` notes nothing.
+    public mutating func tick(now: UInt64, fed: Bool, slept: Bool, allowance: UInt64)
+        -> Placeholder?
+    {
+        if slept || fed { note(now) }
+        if fed { return nil }
+        guard let latest else { return .notRunning }
+        return latest >= now || now - latest <= allowance ? .neutral : .notRunning
+    }
+
+    /// A note never lowers `latest`.
+    private mutating func note(_ now: UInt64) {
+        latest = max(latest ?? now, now)
+    }
 }
 
 /// The source stream's rule for host absence (swift-cmio.md): show a fed
@@ -31,6 +79,14 @@ public enum FramePolicy {
     /// Ten frame intervals at 30 fps, in nanoseconds.
     public static let timeout: UInt64 = 333_333_333
 
+    /// The start-up allowance of `HostSigns`: ten seconds, in nanoseconds.
+    /// It covers what was measured on macOS from a reader's open to the
+    /// first fed frame: about 5 s for a host that launchd starts cold, under
+    /// 1 s for a resident one, and a slow camera's open of 4 to 8 s seen
+    /// once; not both at once. A host slower than this shows the picture
+    /// until its first frame.
+    public static let startAllowance: UInt64 = 10_000_000_000
+
     /// `now` and `newestArrival` are nanoseconds on one clock, both read in
     /// the extension. No arrival, or one older than `timeout`: the
     /// placeholder. An arrival later than `now` counts as now.
@@ -42,14 +98,21 @@ public enum FramePolicy {
 
     private static let fedAttempts: [Attempt] = [.fed, .pooledPlaceholder, .sparePlaceholder]
     private static let placeholderAttempts: [Attempt] = [.pooledPlaceholder, .sparePlaceholder]
+    private static let notRunningAttempts: [Attempt] = [
+        .notRunningPicture, .pooledPlaceholder, .sparePlaceholder,
+    ]
 
-    /// What a tick tries, in order, until one send succeeds. A fed tick that
-    /// cannot send its frame shows the placeholder rather than nothing; a
-    /// placeholder tick never falls back to the fed frame, which is stale.
-    public static func attempts(for choice: FrameChoice) -> [Attempt] {
-        switch choice {
-        case .fed: fedAttempts
-        case .placeholder: placeholderAttempts
+    /// What a tick tries, in order, until one send succeeds, for the tick's
+    /// answer from `HostSigns.tick` (nil: a fed tick). A fed tick that
+    /// cannot send its frame shows the neutral frame rather than nothing; a
+    /// placeholder tick never falls back to the fed frame, which is stale; a
+    /// picture that cannot be sent falls back to the neutral frame. Only a
+    /// not-running tick tries the picture.
+    public static func attempts(for placeholder: Placeholder?) -> [Attempt] {
+        switch placeholder {
+        case nil: fedAttempts
+        case .neutral: placeholderAttempts
+        case .notRunning: notRunningAttempts
         }
     }
 }

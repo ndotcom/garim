@@ -43,6 +43,7 @@ add_library(TestPicture STATIC
   CameraExtension/TestPicture.swift
   CameraExtension/FedPicture.swift
   CameraExtension/NeutralPicture.swift
+  CameraExtension/NotRunningPicture.swift
   CameraExtension/FramePolicy.swift
   CameraExtension/SleepCheck.swift
   CameraExtension/SinkRules.swift
@@ -129,6 +130,7 @@ xctest_add_bundle(PictureTests TestPicture
   Tests/FedPictureTests.swift
   Tests/NeutralPictureTests.swift
   Tests/FramePolicyTests.swift
+  Tests/NotRunningPictureTests.swift
   Tests/SleepCheckTests.swift
   Tests/SinkRulesTests.swift
   Tests/StateLockTests.swift)
