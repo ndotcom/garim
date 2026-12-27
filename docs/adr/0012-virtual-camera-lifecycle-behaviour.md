@@ -1463,7 +1463,8 @@ as a reopen.
   switched off by the user: left for ever. Never from an unattended
   update's start (the banner would tell of it). No unregistration.
 
-**As built (2026-12-28; #1006, #1019; the registration, piece E, not yet).**
+**As built (2026-12-28; #1006, #1019; the registration, piece E, with the
+change that carries this sentence: its rows are added when they are run).**
 The host started with `--started-by-camera` on macOS opens Garim with its
 window HIDDEN (not without one). The first show the user causes (the
 tray's Open, Settings or Help, opening Garim again, or the quit question,
@@ -1516,6 +1517,8 @@ extension shows a bundled picture and starts nothing; firezone registers
 when not enabled and leaves "requires approval" alone, which Garim
 follows.
 
-**The maintainer's, asked on 2026-12-27:** whether the background item is
-registered by default (the shape above) or behind a switch in Settings;
-piece E does not merge before their word.
+**The maintainer's word (2026-12-27, to the question whether the background
+item is registered by default, put with the recommendation "yes": "전부
+권고대로 진행"):** the item is registered by default, in the shape above
+(piece E); no switch in Garim's Settings. A user who switches it off in
+Login Items & Extensions is left alone.
