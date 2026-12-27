@@ -41,6 +41,19 @@ and both macOS shapes; the spike only picks between them.
    chosen by the locale the driver sees. The allowance is a driver
    parameter owned by B1 and B2, set from the start-up time phase 2 now
    measures (roadmap); until then their tests take it as a parameter.
+   [2026-12-27, two changes (maintainer, 2026-12-27: "전부 권고대로 진행", to the rule and the picture as they were put to them; entered by the coordinator; wording to be reviewed by them): (a) THE PICTURE HAS NO
+   WORDS: the app icon and a camera-off glyph on the neutral frame's grey,
+   ONE picture for every language, committed as a file and made by lane
+   A4's generator; no locale is read by a driver (measured: the macOS
+   camera extension sees the system-wide language, not the user's; OBS's
+   placeholder carries no text either). (b) ON macOS "a start is under
+   way" is counted, since the extension has no other sign of a host than
+   a fed frame: the neutral frame while within the start-up allowance
+   counted from the latest of a host frame, a reader's stream start (the
+   reader count leaving zero) and a wake seen by the source stream's own
+   ticks; the picture otherwise. So a resident Garim never shows the
+   picture at the start of a call or after a wake; with Garim not running
+   the picture comes one allowance late.]
 2. **On demand.** The first reader starts the host without a window; the
    start request carries nothing. The host learns how it was started (the
    launch event on macOS; an argument from the filter or agent elsewhere).
