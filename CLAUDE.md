@@ -167,6 +167,11 @@ All rules here and under `.claude/rules/` are binding as written.
 - `assets/icons/`      the window's icons: Lucide's SVG files (ISC, with
   an MIT part; unmodified, with Lucide's licence file and `SOURCES.md`;
   ADR-0005's amendment of 2026-12-14)
+- `assets/not-running/` the picture the camera drivers show while Garim is
+  not running: the app icon and Lucide's camera-off glyph on the neutral
+  grey, no words, one file for every language, with its inputs, the
+  script that composed it and `SOURCES.md` (ADR-0012 rule 1's amendment of
+  2026-12-27)
 - `assets/icon/`       app icon (the maintainer's, made with OpenAI image
   generation and retouched; GPL-3.0-or-later; `SOURCES.md`)
 - `assets/tray/`       tray glyphs (own drawings, SVG source plus 16, 20,
