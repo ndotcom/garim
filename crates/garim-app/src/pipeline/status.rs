@@ -6,6 +6,20 @@ use std::time::Duration;
 
 use garim_core::{CaptureErrorKind, Fallback, PolicyOutput, StageError};
 
+/// How many capture timeouts in a row make a camera "silent for long":
+/// ten seconds at the product's capture timeout of 167 ms. Ten seconds is
+/// the long end of what comparable projects wait: Chromium waits 10 s for
+/// a first frame and OpenCV's Media Foundation backend 10 s per grab, and
+/// libwebrtc reports a frozen camera after 4 s (sources at `WARM_UP` in
+/// `crates/garim-capture/src/windows/reopen.rs`); Blink's frame monitor,
+/// which does not run by default, would mute after 25 frame intervals, 100
+/// before a first frame, 0.8 to 3.3 s at 30 fps (sources at `WARM_UP` in
+/// `crates/garim-capture/src/macos/reopen.rs`). It is also above the
+/// slowest healthy start recorded, up to about 5.8 s without a frame: a
+/// first frame after at most 0.82 s, and some starts two to five seconds
+/// more (the product's capture limits in `source.rs`).
+pub const SILENT_RUN: u64 = 60;
+
 /// How the inference side is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InferenceState {
@@ -50,9 +64,9 @@ pub enum BackgroundState {
 /// A copy of the loop's state, read with [`super::Pipeline::status`].
 ///
 /// The fields are written by two threads (`capture`, `capture_standing`,
-/// `inference`, `dropped_pairs`, `capture_timeouts` and `background` by the
-/// inference thread, the rest, `matte_available` and `background_waiting`
-/// included, by the
+/// `inference`, `dropped_pairs`, `capture_timeouts`, `capture_silent_run`
+/// and `background` by the inference thread, the rest, `matte_available`
+/// and `background_waiting` included, by the
 /// output thread, which also sets `inference` to `Unavailable` when it
 /// waited too long for a plan or its hold ended by age), and a copy may be one
 /// update apart between them; a reader that shows the status reads it again
@@ -188,6 +202,15 @@ pub struct Status {
     /// output thread can take that pair and write a line of its own before
     /// the count includes it.
     pub capture_timeouts: u64,
+    /// Capture timeouts handed over in a row since the last camera frame
+    /// handed over (of any size) or since the loop started. A frame sets
+    /// it to zero; a capture error of another kind leaves it (that error
+    /// stands and has its own row). Each timeout is one whole wait of the
+    /// loop's frame wait, except the one a reopen publishes early, so a
+    /// run of [`SILENT_RUN`] is at least about ten seconds without a frame.
+    /// The window's camera row and the keeper's rule for a user's retry
+    /// read this one count.
+    pub capture_silent_run: u64,
     /// Pairs older than `Limits::output_limit` when taken (sent inside
     /// `Limits::hold_bound`, or sent as the neutral frame beyond their
     /// limit), and pairs sent as the neutral frame because they turned
@@ -444,6 +467,7 @@ impl Status {
         refused_in_run: 0,
         dropped_pairs: 0,
         capture_timeouts: 0,
+        capture_silent_run: 0,
         late: 0,
         composed: None,
         composed_frames: 0,
