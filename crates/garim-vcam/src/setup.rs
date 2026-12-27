@@ -392,6 +392,26 @@ impl DriverSetupHandle {
         }
     }
 
+    /// Tells the driver set-up that the user asked to see Garim's window
+    /// (opened Garim, opened it again, or chose Open, Settings or Help in
+    /// the tray); call it at those acts only, never when the window shows
+    /// unasked. On macOS, in a process not started by a camera reader and
+    /// from an installed bundle, the set-up then sees that Garim's start
+    /// agent is registered, once per run, as soon as a read has also shown
+    /// the camera extension switched on (in either order; ADR-0012 item 6).
+    /// Returns at once; cannot fail; does nothing on the handle of a start
+    /// by a camera reader and where the step does not exist.
+    pub fn user_opened_window(&self) {
+        match *self.inner {
+            #[cfg(not(target_os = "macos"))]
+            Inner::NotApplicable => {}
+            #[cfg(target_os = "macos")]
+            Inner::System(ref driver) => driver.user_opened_window(),
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fake(ref fake) => FakeState::count(&fake.user_opens),
+        }
+    }
+
     /// Asks for a read of the extension's state, bounded at 5 s, and returns
     /// this call's ticket. If a read is in flight, one more is submitted
     /// when it has ended. Never prompts and never submits an activation;
@@ -577,6 +597,7 @@ mod fake {
     pub(super) struct FakeState {
         face: Mutex<Face>,
         pub(super) requests: AtomicUsize,
+        pub(super) user_opens: AtomicUsize,
         pub(super) refreshes: AtomicUsize,
         pub(super) follows: AtomicUsize,
         pub(super) waits: AtomicUsize,
@@ -640,6 +661,7 @@ mod fake {
                 wake: None,
             }),
             requests: AtomicUsize::new(0),
+            user_opens: AtomicUsize::new(0),
             refreshes: AtomicUsize::new(0),
             follows: AtomicUsize::new(0),
             waits: AtomicUsize::new(0),
@@ -742,6 +764,11 @@ mod fake {
         /// How often `request` was called.
         pub fn requests(&self) -> usize {
             self.read(|f| &f.requests)
+        }
+
+        /// How often `user_opened_window` was called.
+        pub fn user_opens(&self) -> usize {
+            self.read(|f| &f.user_opens)
         }
 
         /// How often `refresh` was called.
@@ -947,5 +974,15 @@ mod tests {
             (control.requests(), control.refreshes(), control.follows()),
             (1, 2, 1)
         );
+    }
+
+    #[test]
+    fn user_opened_window_reaches_the_machine() {
+        let (setup, control) = fake_driver_setup();
+        assert_eq!(control.user_opens(), 0);
+        setup.user_opened_window();
+        assert_eq!(control.user_opens(), 1);
+        setup.user_opened_window();
+        assert_eq!(control.user_opens(), 2);
     }
 }
