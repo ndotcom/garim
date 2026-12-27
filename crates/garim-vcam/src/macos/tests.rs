@@ -2806,6 +2806,25 @@ fn contract_the_agent_plist_names_the_notification_and_the_argument() {
     }
 }
 
+/// The host registers its start agent by the file name of the committed
+/// property list, which the bundle check requires as the only entry of
+/// `Contents/Library/LaunchAgents`. The script spells it `$AGENT_LABEL.plist`.
+#[test]
+fn contract_the_start_agent_list_is_the_committed_file_and_the_bundle_checks() {
+    let committed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../platform/macos/HostApp")
+        .join(crate::start::CAMERA_START_AGENT_LIST);
+    assert!(committed.is_file(), "{}", committed.display());
+    for script in both_line_ends(CHECK_BUNDLE) {
+        let label = shell_constant(&script, "AGENT_LABEL");
+        assert_eq!(shell_constant(&script, "AGENT_FILE"), "$AGENT_LABEL.plist");
+        assert_eq!(
+            format!("{label}.plist"),
+            crate::start::CAMERA_START_AGENT_LIST
+        );
+    }
+}
+
 /// The launch event is taken before the one-instance lock, where nothing
 /// may reach the window server or the application frameworks; so its file
 /// holds libxpc alone and the console read, which asks the window server,
