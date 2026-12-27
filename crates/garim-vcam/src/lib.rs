@@ -90,8 +90,8 @@ pub use setup::{
     camera_start_driver_setup, system_driver_setup,
 };
 pub use start::{
-    CAMERA_READER_STARTED_NOTIFICATION, Console, LaunchEvent, STARTED_BY_CAMERA_ARGUMENT,
-    console_session, take_launch_event,
+    CAMERA_READER_STARTED_NOTIFICATION, CAMERA_START_AGENT_LIST, Console, LaunchEvent,
+    STARTED_BY_CAMERA_ARGUMENT, console_session, take_launch_event,
 };
 pub use usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
 #[cfg(windows)]
