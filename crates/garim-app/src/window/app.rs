@@ -588,6 +588,10 @@ pub struct DriverSetupSeam {
     pub(crate) refresh: Box<dyn Fn() -> Option<RefreshTicket>>,
     /// Gives the hook to call after a change of the facts.
     pub(crate) set_wake: Box<dyn Fn(Wake)>,
+    /// Tells the driver set-up that the user asked to see the window
+    /// (`DriverSetupHandle::user_opened_window`); called at the user's own
+    /// acts only, never when the window shows unasked.
+    pub(crate) user_opened: Box<dyn Fn()>,
 }
 
 impl DriverSetupSeam {
@@ -599,12 +603,18 @@ impl DriverSetupSeam {
             request: Box::new(|| {}),
             refresh: Box::new(|| None),
             set_wake: Box::new(drop),
+            user_opened: Box::new(|| {}),
         }
     }
 
     /// Over the process's driver setup (`Gate::driver_setup`). Never fails.
     pub fn of(handle: DriverSetupHandle) -> DriverSetupSeam {
-        let (asker, refresher, waker) = (handle.clone(), handle.clone(), handle.clone());
+        let (asker, refresher, waker, opener) = (
+            handle.clone(),
+            handle.clone(),
+            handle.clone(),
+            handle.clone(),
+        );
         DriverSetupSeam {
             facts: Box::new(move || {
                 let snapshot = handle.snapshot();
@@ -623,6 +633,7 @@ impl DriverSetupSeam {
             request: Box::new(move || asker.request()),
             refresh: Box::new(move || Some(refresher.refresh())),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
+            user_opened: Box::new(move || opener.user_opened_window()),
         }
     }
 }
@@ -2221,6 +2232,11 @@ struct App {
     unopened_camera_start: bool,
     /// The idle clock of [`App::unopened_camera_start`].
     camera_idle: CameraIdle,
+    /// The keeper's count of finished turns as read at the last pass that
+    /// reached the idle clock; 0 before any. Never taken from the keeper
+    /// at the start: a pass before the keeper's first turn must read as
+    /// stale.
+    camera_turns: u64,
     /// The sweep of the update directory that the first show of a run
     /// started for a camera reader takes ([`Parts::clear_leftovers`]).
     clear_leftovers: fn() -> SweepHandle,
@@ -2547,6 +2563,7 @@ impl App {
             sweep: SweepHandle::none(),
             unopened_camera_start: false,
             camera_idle: CameraIdle::default(),
+            camera_turns: 0,
             clear_leftovers: SweepHandle::none,
             download: Download::None,
             download_stopped: false,
@@ -2661,8 +2678,20 @@ impl App {
         if !self.unopened_camera_start {
             return;
         }
+        // Read before the view: a turn that finishes between the two reads
+        // then makes this pass look staler than it is, never fresher.
+        let turns = self.keeper.turns_finished();
+        // A keeper whose thread has ended finishes no more turns and what
+        // it wrote is final, so the pass counts as fresh. In the product
+        // that is a keeper that panicked with its phase at idle: one that
+        // ended with a loop phase reads busy and does not end by this rule.
+        let fresh = turns != self.camera_turns || self.keeper.thread_ended();
+        self.camera_turns = turns;
         let busy = self.camera_busy(&self.keeper.view());
-        if self.camera_idle.pass(busy, gaps, schedule::woke(gaps)) {
+        if self
+            .camera_idle
+            .pass(busy, gaps, schedule::woke(gaps), fresh)
+        {
             tracing::info!("a start by a camera reader had nothing to do; it ends");
             self.quit_now(ctx);
         }
@@ -4324,8 +4353,22 @@ impl App {
     /// (it is set only on macOS, and the user's open of Garim reaches it).
     /// Not through [`App::hide`]: at start there is nothing to clear
     /// or flush, and `hidden` alone ends the window's demand.
+    ///
+    /// A start that is not silent and not a restart's successor tells the
+    /// driver set-up that the user asked to see the window
+    /// ([`DriverSetupSeam`]'s `user_opened`); a silent start never does,
+    /// also when it opens its window for want of a tray.
     fn start_unseen(&mut self, ctx: &egui::Context) {
         if !self.silent_start() {
+            // A start that opens its window shown is the user's own act (a
+            // plain start, or the one a pressed install makes). A restart's
+            // successor is left out: it may follow the user's press of the
+            // restart button, or the restart that fires by itself when
+            // nothing is in the way, with nobody acting, and one start kind
+            // cannot tell the two apart.
+            if !self.restart_seam.successor {
+                (self.driver.user_opened)();
+            }
             return;
         }
         if self.system != System::Macos
@@ -5749,6 +5792,9 @@ impl App {
             self.show_on(ctx, Screen::Main);
             "main-screen"
         } else {
+            // `show_on` tells the driver for the hidden window; here the
+            // reopen is the user's show of a window already shown.
+            (self.driver.user_opened)();
             self.show_window(ctx);
             "in-place"
         };
@@ -5761,6 +5807,7 @@ impl App {
     fn show_on(&mut self, ctx: &egui::Context, screen: Screen) {
         // The user's show: first of all.
         self.open_camera_start(ctx);
+        (self.driver.user_opened)();
         // An opening of the window is a demand even on the same screen.
         self.demand_now(ctx);
         self.show_window(ctx);

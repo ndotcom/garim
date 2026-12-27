@@ -38839,10 +38839,14 @@ fn a_camera_start_quits_through_the_real_pass_order() {
     // 28 s counted; then a pass after a sleep: the wall ran on.
     walk.push((SEVEN_SECONDS, Duration::from_secs(600)));
     walk.extend(steps(4));
+    // Each pass after a finished turn: idle time counts only on a view the
+    // keeper has renewed since the pass before.
     for (pass, step) in walk.into_iter().enumerate() {
+        assert!(app.keeper.wait_for_turn(GUARD));
         let quit = camera_logic(&ctx, app, &mut clocks, step, Some(false));
         assert!(!quit, "pass {pass}: the wake started the count again");
     }
+    assert!(app.keeper.wait_for_turn(GUARD));
     assert!(camera_logic(
         &ctx,
         app,
@@ -38919,6 +38923,242 @@ fn a_reader_with_no_tray_does_not_keep_a_camera_start() {
     let (ctx, mut app) = camera_demanding(false);
     assert_eq!(camera_passes(&ctx, &mut app, 10, Some(false)), Some(5));
     assert_eq!(app.keeper.view().generation, 0, "no loop was started");
+}
+
+/// A source whose `readers` waits, with no bound, until the sender of its
+/// receiver is dropped, and then answers a count of zero at once on every
+/// call. Its starts fail; no test here asks for one.
+struct HeldReaders(std::sync::mpsc::Receiver<()>);
+
+impl LoopSource for HeldReaders {
+    fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+        Err(FATAL)
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        // A bound would let the first turn finish by itself on a slow
+        // machine; the dropped sender ends the wait, also on a panic.
+        let _ = self.0.recv();
+        Some(ReaderCount::Known(0))
+    }
+}
+
+/// While the keeper's first turn is held, the view says "no reader" from
+/// before any turn: 70 s of idle passes count nothing. From the first
+/// turn on the count runs, and the run ends at the fifth pass (35 s).
+#[test]
+fn a_camera_start_counts_no_idle_time_while_the_keeper_finishes_no_turn() {
+    // Bound before the app, so it is dropped after it, also on unwind.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let keeper = spawn(Box::new(HeldReaders(held)), settings());
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    let ctx = themed();
+    app.unopened_camera_start = true;
+    app.start_unseen(&ctx);
+    assert!(app.hidden, "the premise: hidden");
+    let mut clocks = Clocks::new();
+    for pass in 0..=10 {
+        let step = if pass == 0 {
+            Duration::ZERO
+        } else {
+            SEVEN_SECONDS
+        };
+        let quit = camera_logic(&ctx, &mut app, &mut clocks, (step, step), Some(false));
+        assert!(!quit, "pass {pass}: idle time counted on a stale view");
+    }
+    assert_eq!(app.keeper.turns_finished(), 0, "the premise: held");
+    drop(release);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    let mut quit_at = None;
+    for pass in 1..=10 {
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let step = (SEVEN_SECONDS, SEVEN_SECONDS);
+        if camera_logic(&ctx, &mut app, &mut clocks, step, Some(false)) {
+            quit_at = Some(pass);
+            break;
+        }
+    }
+    assert_eq!(quit_at, Some(5));
+}
+
+/// The turn count is remembered at every pass that reaches the clock, a
+/// busy one and one after a wake included: each pass's remembered number
+/// lies between the counts read just before and just after it.
+#[test]
+fn the_remembered_turn_is_updated_on_every_pass_that_reaches_the_clock() {
+    let (ctx, mut app) = camera_demanding(true);
+    let mut clocks = Clocks::new();
+    let steps = [
+        (SEVEN_SECONDS, SEVEN_SECONDS),
+        (SEVEN_SECONDS, SEVEN_SECONDS),
+        (SEVEN_SECONDS, Duration::from_secs(600)),
+    ];
+    for (pass, step) in steps.into_iter().enumerate() {
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let before = app.keeper.turns_finished();
+        let measured_from = app.clocks;
+        assert!(!camera_logic(
+            &ctx,
+            &mut app,
+            &mut clocks,
+            step,
+            Some(false)
+        ));
+        let after = app.keeper.turns_finished();
+        let remembered = app.camera_turns;
+        assert!(
+            before <= remembered && remembered <= after,
+            "pass {pass}: {before} <= {remembered} <= {after}"
+        );
+        // The pass's own measure, taken again between the same two clock
+        // readings (the pass's `woke_now` is taken by the install's part).
+        let measured_at = app.clocks.expect("the pass's clocks");
+        app.clocks = measured_from;
+        let gaps = app.measure_gaps(measured_at);
+        assert_eq!(
+            schedule::woke(gaps),
+            pass == 2,
+            "pass {pass}: the premise: a wake {gaps:?}"
+        );
+        if pass < 2 {
+            assert!(
+                app.camera_busy(&app.keeper.view()),
+                "pass {pass}: the premise: busy"
+            );
+        }
+    }
+}
+
+/// A keeper whose thread has ended finishes no more turns, and its view is
+/// final: an idle run on it ends at the first pass at or past 30 s, as on a
+/// live keeper, and does not stay for good. The test ends the keeper by its
+/// quit without the window quitting, which the product does not do (there a
+/// quit sets the window's own quitting first); it proves the clause for a
+/// keeper that ended by a panic at idle.
+#[test]
+fn a_camera_start_whose_keeper_thread_has_ended_ends_by_the_idle_rule() {
+    let mut rig = camera_starting();
+    rig.decide();
+    let (ctx, app) = (rig.ctx.clone(), &mut rig.app);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(
+        app.keeper.quit_and_wait(GUARD),
+        crate::keeper::QuitOutcome::Stopped
+    );
+    assert!(!app.quitting, "the premise: the window does not quit");
+    let mut clocks = Clocks::new();
+    let mut quit_at = None;
+    for pass in 0..=10 {
+        let step = if pass == 0 {
+            Duration::ZERO
+        } else {
+            SEVEN_SECONDS
+        };
+        if camera_logic(&ctx, app, &mut clocks, (step, step), Some(false)) {
+            quit_at = Some(pass);
+            break;
+        }
+    }
+    assert_eq!(quit_at, Some(5));
+}
+
+/// A source whose `readers` answers a count of zero at once until the test
+/// arms its hold; from then on a call says that it has entered and waits,
+/// with no bound, until the sender of its release is dropped. Its starts
+/// fail; no test here asks for one.
+struct LaterHeldReaders {
+    armed: Arc<AtomicBool>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl LoopSource for LaterHeldReaders {
+    fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+        Err(FATAL)
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        if self.armed.load(Ordering::SeqCst) {
+            let _ = self.entered.send(());
+            // The dropped sender ends the wait, also on a panic.
+            let _ = self.release.recv();
+        }
+        Some(ReaderCount::Known(0))
+    }
+}
+
+/// Idle time counts only on a turn finished since the pass before, not on
+/// one finished at any time: while a later turn is held, ten idle passes
+/// 7 s apart count nothing; once turns finish again the run ends at the
+/// fifth pass (35 s).
+#[test]
+fn a_camera_start_counts_no_idle_time_while_a_later_turn_blocks() {
+    // Bound before the app, so it is dropped after it, also on unwind:
+    // dropping the app does not wait for the keeper's thread, and the
+    // dropped sender then frees it, so the test cannot hang.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (entered, entries) = std::sync::mpsc::channel::<()>();
+    let armed = Arc::new(AtomicBool::new(false));
+    let source = LaterHeldReaders {
+        armed: Arc::clone(&armed),
+        entered,
+        release: held,
+    };
+    let keeper = spawn(Box::new(source), settings());
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    let ctx = themed();
+    app.unopened_camera_start = true;
+    app.start_unseen(&ctx);
+    assert!(app.hidden, "the premise: hidden");
+    assert!(app.keeper.wait_for_turn(GUARD));
+    armed.store(true, Ordering::SeqCst);
+    assert!(entries.recv_timeout(GUARD).is_ok(), "the premise: held");
+    // After the hold, so no turn finishes between this pass and the next.
+    let mut clocks = Clocks::new();
+    let zero = (Duration::ZERO, Duration::ZERO);
+    assert!(!camera_logic(
+        &ctx,
+        &mut app,
+        &mut clocks,
+        zero,
+        Some(false)
+    ));
+    let frozen = app.keeper.turns_finished();
+    for pass in 1..=10 {
+        let step = (SEVEN_SECONDS, SEVEN_SECONDS);
+        let quit = camera_logic(&ctx, &mut app, &mut clocks, step, Some(false));
+        assert!(!quit, "pass {pass}: idle time counted on a stale view");
+    }
+    assert_eq!(app.keeper.turns_finished(), frozen, "the premise: held");
+    armed.store(false, Ordering::SeqCst);
+    drop(release);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    let mut quit_at = None;
+    for pass in 1..=10 {
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let step = (SEVEN_SECONDS, SEVEN_SECONDS);
+        if camera_logic(&ctx, &mut app, &mut clocks, step, Some(false)) {
+            quit_at = Some(pass);
+            break;
+        }
+    }
+    assert_eq!(quit_at, Some(5));
 }
 
 /// A counted reader that the keeper may start a loop for keeps a run
@@ -39078,4 +39318,365 @@ fn a_camera_start_opened_with_access_undetermined_shows_the_access_step() {
     let tree = pass_run(&mut run);
     assert_eq!(run.app.setup(), Some(SetupStep::CameraAccess));
     assert!(shows_step(&run.app, &tree));
+}
+
+// The driver set-up told that the user asked to see the window.
+
+/// Gives `app` a driver seam that counts the user's shows it is told of,
+/// and is otherwise inert; the count.
+fn telling_on(app: &mut App) -> Rc<std::cell::Cell<u32>> {
+    let told = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&told);
+    app.driver = DriverSetupSeam {
+        user_opened: Box::new(move || count.set(count.get() + 1)),
+        ..DriverSetupSeam::not_applicable()
+    };
+    told
+}
+
+/// One logic pass with the window visible in which `act` is given the app.
+fn acting_on(ctx: &egui::Context, app: &mut App, mut act: impl FnMut(&mut App, &egui::Context)) {
+    let _ = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+        act(app, ctx);
+    });
+}
+
+/// Each of the user's own shows tells the driver once: the tray's Open,
+/// Settings and Help, a reopen of a hidden window (once, through
+/// `show_on`), a reopen of a shown one, and the start of a run that opens
+/// its window shown by the user's act.
+#[test]
+fn the_users_show_tells_the_driver() {
+    let ctx = themed();
+    for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+        let mut app = app(System::Macos);
+        let record = tray_on(&mut app);
+        let told = telling_on(&mut app);
+        app.hidden = true;
+        record.borrow_mut().queued.push(event);
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(!app.hidden, "{event:?}: the premise");
+        assert_eq!(told.get(), 1, "{event:?}");
+    }
+    for hidden in [true, false] {
+        let mut app = app(System::Macos);
+        tray_on(&mut app);
+        let told = telling_on(&mut app);
+        app.hidden = hidden;
+        let opened = opened_again_on(&mut app);
+        opened.send(()).expect("the receiver");
+        logic(&ctx, &mut app, Some(!hidden), false);
+        assert!(!app.hidden, "hidden {hidden}: the premise");
+        assert_eq!(told.get(), 1, "a reopen, hidden {hidden}");
+    }
+    for update_start in [None, Some(UpdateStart::Pressed)] {
+        let mut rig = starting_on(System::Macos, update_start);
+        let told = telling_on(&mut rig.app);
+        rig.decide();
+        assert!(!rig.app.hidden, "{update_start:?}: the premise");
+        rig.logic(0, Some(true));
+        assert_eq!(told.get(), 1, "{update_start:?}");
+    }
+}
+
+/// No show the user did not ask for tells the driver: the show nobody
+/// asked for (the restart rule's ask and a set-up step's both go through
+/// `show_unasked`), the window after a failed launch, the install's last
+/// window, the quit question by the tray's Quit and by a close with a
+/// reader, and a reopen in a closing pass.
+#[test]
+fn an_unasked_show_does_not_tell_the_driver() {
+    let ctx = themed();
+    for ever_shown in [false, true] {
+        let mut app = app(System::Macos);
+        let told = telling_on(&mut app);
+        app.hidden = true;
+        app.ever_shown = ever_shown;
+        acting_on(&ctx, &mut app, |app, ctx| app.show_unasked(ctx));
+        acting_on(&ctx, &mut app, |app, ctx| app.show_after_failed_launch(ctx));
+        assert!(!app.hidden, "the premise");
+        assert_eq!(told.get(), 0, "ever shown {ever_shown}");
+    }
+    let (parts_ctx, mut last) = parts_app();
+    let told = telling_on(&mut last);
+    last.hidden = true;
+    with_parts(&parts_ctx, &mut last, |parts| {
+        parts.last_window(AtPath::Nothing)
+    });
+    assert!(!last.hidden, "the last window: the premise");
+    assert_eq!(told.get(), 0, "the last window");
+    for close in [false, true] {
+        let mut run = reading();
+        let told = telling_on(&mut run.app);
+        if close {
+            run.app.tray = None;
+            logic(&run.ctx, &mut run.app, Some(true), true);
+        } else {
+            run.quit(Some(true));
+        }
+        assert!(
+            run.app.quit_question.is_some(),
+            "close {close}: the premise"
+        );
+        assert_eq!(told.get(), 0, "the quit question, close {close}");
+    }
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let told = telling_on(&mut app);
+    let opened = opened_again_on(&mut app);
+    opened.send(()).expect("the receiver");
+    logic(&ctx, &mut app, Some(true), true);
+    assert_eq!(told.get(), 0, "an ignored reopen");
+}
+
+/// An unattended update start whose restart rule answers Ask shows its
+/// window in one pass, unasked, and tells nothing. The rig's own driver
+/// seam keeps the restart state; only its `user_opened` is counted.
+#[test]
+fn an_unattended_start_that_must_ask_does_not_tell_the_driver() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    let told = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&told);
+    rig.app.driver.user_opened = Box::new(move || count.set(count.get() + 1));
+    rig.script.front.set(Frontmost::Busy);
+    let sent = rig.logic(0, Some(false));
+    assert_eq!(rig.app.restart, Restart::Ask, "the premise");
+    assert!(shown_unasked(&sent), "the premise: {sent:?}");
+    assert_eq!(told.get(), 0);
+}
+
+/// A set-up screen's quit with a reader counted raises the quit question
+/// and tells nothing.
+#[test]
+fn a_setup_screens_quit_with_a_reader_does_not_tell_the_driver() {
+    let mut run = reading();
+    let told = telling_on(&mut run.app);
+    let (at, _) = now();
+    acting_on(&run.ctx, &mut run.app, |app, ctx| {
+        app.quit_from_tray(ctx, at)
+    });
+    assert!(run.app.quit_question.is_some(), "the premise");
+    assert_eq!(told.get(), 0);
+}
+
+/// While a restart is launching, and after an install's hand-over, the
+/// tray's Open, Settings and Help show nothing, so they tell nothing.
+#[test]
+fn the_trays_open_while_launching_or_handed_over_does_not_tell_the_driver() {
+    let ctx = themed();
+    for handed_over in [false, true] {
+        for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+            let mut app = app(System::Macos);
+            let record = tray_on(&mut app);
+            let told = telling_on(&mut app);
+            app.hidden = true;
+            if handed_over {
+                app.installing.handed_over = true;
+            } else {
+                app.attempt = Attempt::Launching;
+                app.launch_deadline = Some(rig_now() + Duration::from_secs(60));
+            }
+            record.borrow_mut().queued.push(event);
+            logic(&ctx, &mut app, Some(false), false);
+            assert!(app.hidden, "{event:?}, handed over {handed_over}");
+            assert_eq!(told.get(), 0, "{event:?}, handed over {handed_over}");
+        }
+    }
+}
+
+/// A restart's successor, shown or silent, tells nothing at its start or
+/// at its first pass: nobody acted.
+#[test]
+fn a_restarts_successor_does_not_tell_the_driver_at_its_first_pass() {
+    for silent in [false, true] {
+        let mut rig = starting_on(System::Macos, None);
+        rig.app.restart_seam = RestartSeam::never_as_successor();
+        rig.app.silent_successor = silent;
+        let told = telling_on(&mut rig.app);
+        rig.decide();
+        assert_eq!(rig.app.hidden, silent, "silent {silent}: the premise");
+        rig.logic(0, Some(!silent));
+        assert_eq!(told.get(), 0, "silent {silent}");
+    }
+}
+
+/// An unattended update start tells nothing, hidden behind its tray or
+/// opening its window for want of one, and nor does a start by a camera
+/// reader.
+#[test]
+fn a_silent_start_tells_the_driver_nothing_with_or_without_a_tray() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    let told = telling_on(&mut rig.app);
+    rig.decide();
+    assert!(rig.app.hidden, "the premise: it stays hidden");
+    rig.logic(0, Some(false));
+    assert_eq!(told.get(), 0, "an unattended start with a tray");
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.app.tray = None;
+    let told = telling_on(&mut rig.app);
+    rig.decide();
+    assert!(!rig.app.hidden, "the premise: it opens its window");
+    rig.logic(0, Some(true));
+    assert_eq!(told.get(), 0, "an unattended start with no tray");
+    let mut rig = camera_starting();
+    let told = telling_on(&mut rig.app);
+    rig.decide();
+    assert!(rig.app.hidden, "the premise: a camera start is hidden");
+    rig.logic(0, Some(false));
+    assert_eq!(told.get(), 0, "a camera start");
+}
+
+/// The driver is told at the user's shows only: three places in the
+/// window's code, in `show_on` after the camera start is opened and
+/// before the demand, in `drain_opened_again` before its in-place show,
+/// and in `start_unseen` behind the successor's exclusion; never in the
+/// install's parts. Any other spelling of a call in `app.rs` changes the
+/// counts below, and the window's other modules that could show the
+/// window do not name the seam at all; a new such module is added to the
+/// list at the end. Read by lines, for either line ending.
+#[test]
+fn the_driver_is_told_of_the_users_show_at_three_places_only() {
+    const CALL: &str = "user_opened)(";
+    const CALL_LINE: &str = "(self.driver.user_opened)();";
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let text = with(include_str!("../app.rs"));
+        let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+        let product = lines
+            .iter()
+            .position(|l| l.starts_with("#[cfg(test)]"))
+            .unwrap_or(lines.len());
+        let product_lines = &lines[..product];
+        // The seam's own lines, spelt `user_opened:`: the field's
+        // declaration, and its line in `not_applicable` and in `of`.
+        let seam = product_lines.iter().filter(|l| l.contains("user_opened:"));
+        assert_eq!(seam.count(), 3);
+        // `.user_opened`, four times: the three calls, each a line of its
+        // own spelt `CALL_LINE`, and `of`'s `opener.user_opened_window()`.
+        let dotted: Vec<&&str> = product_lines
+            .iter()
+            .filter(|l| l.contains(".user_opened"))
+            .collect();
+        let not_calls: Vec<&&&str> = dotted.iter().filter(|l| l.trim() != CALL_LINE).collect();
+        assert_eq!(not_calls.len(), 1, "{not_calls:?}");
+        assert!(
+            not_calls[0].contains("opener.user_opened_window()"),
+            "{not_calls:?}"
+        );
+        assert_eq!(dotted.len(), 4, "{dotted:?}");
+        let calls = product_lines.iter().filter(|l| l.contains(CALL));
+        assert_eq!(calls.count(), 3);
+        let body = |signature: &str| -> Vec<String> {
+            let start = lines
+                .iter()
+                .position(|line| line.trim_start().starts_with(signature))
+                .unwrap_or_else(|| panic!("{signature}"));
+            lines[start..]
+                .iter()
+                .take_while(|line| **line != "    }")
+                .map(|line| line.trim().to_owned())
+                .collect()
+        };
+        // Every needle is required: a missing one fails here, rather than
+        // passing an order comparison as `None`.
+        let at = |lines: &[String], needle: &str| -> usize {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} in {lines:?}"))
+        };
+        let count = |lines: &[String]| lines.iter().filter(|l| l.contains(CALL)).count();
+        let show = body("fn show_on(");
+        assert_eq!(count(&show), 1);
+        let told = at(&show, CALL);
+        assert!(at(&show, "open_camera_start(") < told, "{show:?}");
+        assert!(told < at(&show, "demand_now("), "{show:?}");
+        let reopen = body("fn drain_opened_again(");
+        assert_eq!(count(&reopen), 1);
+        let told = at(&reopen, CALL);
+        assert!(at(&reopen, "\"main-screen\"") < told, "{reopen:?}");
+        assert!(told < at(&reopen, "self.show_window(ctx);"), "{reopen:?}");
+        let start = body("fn start_unseen(");
+        assert_eq!(count(&start), 1);
+        let told = at(&start, CALL);
+        assert!(
+            at(&start, "!self.restart_seam.successor") < told,
+            "{start:?}"
+        );
+        assert!(told < at(&start, "return;"), "{start:?}");
+        // The window's other modules that could show the window, product
+        // code only (up to their test module, if any).
+        let others = [
+            ("install.rs", include_str!("install.rs")),
+            ("camera_start.rs", include_str!("camera_start.rs")),
+            ("own.rs", include_str!("own.rs")),
+            ("../mod.rs", include_str!("../mod.rs")),
+            ("../tray.rs", include_str!("../tray.rs")),
+        ];
+        for (name, source) in others {
+            let text = with(source);
+            let named = text
+                .lines()
+                .map(|l| l.trim_end_matches('\r'))
+                .take_while(|l| !l.starts_with("#[cfg(test)]"))
+                .any(|l| l.contains("user_opened"));
+            assert!(!named, "{name}");
+        }
+        // Over the whole crate, with no hand-kept list: the only code lines
+        // that name the seam are its three lines and the three calls in
+        // `window/app.rs`, so `user_opened_window` is named only in `of`.
+        let (found, read) = user_opened_lines(&with);
+        let mut allowed: Vec<String> = [
+            CALL_LINE,
+            CALL_LINE,
+            CALL_LINE,
+            "pub(crate) user_opened: Box<dyn Fn()>,",
+            "user_opened: Box::new(|| {}),",
+            "user_opened: Box::new(move || opener.user_opened_window()),",
+        ]
+        .iter()
+        .map(|line| format!("window/app.rs: {line}"))
+        .collect();
+        allowed.sort();
+        assert_eq!(found, allowed);
+        assert!(read > 50, "{read}");
+    }
+}
+
+/// Every code line (comment lines left out) of the crate's product sources
+/// that names `user_opened`, as `path: line` with the path under `src`
+/// and the line trimmed, sorted; and how many files were read. Each file
+/// is read through `with`; `tests.rs` files, `tests` directories and test
+/// modules are left out.
+fn user_opened_lines(with: &dyn Fn(&str) -> String) -> (Vec<String>, usize) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut pending = vec![src.clone()];
+    let (mut found, mut read) = (Vec::new(), 0);
+    while let Some(path) = pending.pop() {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if name != "tests" {
+                let entries = fs::read_dir(&path).expect("the directory");
+                pending.extend(entries.map(|entry| entry.expect("an entry").path()));
+            }
+        } else if name.ends_with(".rs") && name != "tests.rs" {
+            let relative: Vec<String> = path
+                .strip_prefix(&src)
+                .expect("under src")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let shown = relative.join("/");
+            let source = with(&fs::read_to_string(&path).expect("the source"));
+            for line in code_above_the_test_module(&source).lines() {
+                let line = line.trim();
+                if !line.starts_with("//") && line.contains("user_opened") {
+                    found.push(format!("{shown}: {line}"));
+                }
+            }
+            read += 1;
+        }
+    }
+    found.sort();
+    (found, read)
 }

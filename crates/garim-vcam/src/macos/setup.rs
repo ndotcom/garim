@@ -378,6 +378,66 @@ pub(super) fn launch_decision(read: &Read, window_start: bool) -> Launch {
     }
 }
 
+/// What to do with the start agent (ADR-0012 item 6) at one reading of its
+/// `SMAppService` status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AgentStep {
+    Register,
+    Leave,
+}
+
+/// How one `ensure_agent` ended; the numbers are the system's status and
+/// error code, logged as numbers only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AgentOutcome {
+    /// The status said a registration is known (or is a value Garim does
+    /// not know); nothing was registered.
+    Left(isize),
+    Registered {
+        status_after: isize,
+    },
+    /// The registration answered an error.
+    Answered {
+        code: isize,
+        status_after: isize,
+    },
+}
+
+/// Registers only when the system knows no registration: `notFound` (3) and
+/// `notRegistered` (0). `enabled` (1) is left, also after an update (the
+/// bundle replaced at the same path was started by launchd with nothing
+/// registered again, on macOS 26). `requiresApproval` (2) is the user's
+/// switch turned off, and is left for ever: a registration would bring the
+/// system's banner back; firezone and Karabiner-Elements leave it too.
+/// Garim never unregisters, so 0 is not a user's "no". Any other value is
+/// left.
+pub(super) fn agent_step(status: isize) -> AgentStep {
+    match status {
+        0 | 3 => AgentStep::Register,
+        _ => AgentStep::Leave,
+    }
+}
+
+/// Reads the status once and registers at most once, with no retry: the
+/// next run that asks is the retry. After a registration the status is read
+/// again whatever it answered, since `register` can answer success when it
+/// did not work, and an error with status 1 after it is the wanted state.
+pub(super) fn ensure_agent(
+    mut status: impl FnMut() -> isize,
+    register: impl FnOnce() -> Result<(), isize>,
+) -> AgentOutcome {
+    let before = status();
+    if agent_step(before) == AgentStep::Leave {
+        return AgentOutcome::Left(before);
+    }
+    let answer = register();
+    let status_after = status();
+    match answer {
+        Ok(()) => AgentOutcome::Registered { status_after },
+        Err(code) => AgentOutcome::Answered { code, status_after },
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Replacement {
     Replace,
@@ -638,6 +698,10 @@ pub(super) enum Event {
     Refresh,
     /// The system reported a change of Garim's extension.
     Observed,
+    /// The user asked to see Garim's window (opened Garim, or chose Open,
+    /// Settings or Help in its tray, or opened it again). Posted only at
+    /// those acts, never when the window shows unasked.
+    UserOpened,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -652,6 +716,9 @@ pub(super) enum Effect {
     /// A refresh was stepped and no read will be made for it: there is
     /// nothing to read here.
     NothingToRead,
+    /// See that the start agent is registered (ADR-0012 item 6); at most
+    /// once per run.
+    EnsureStartAgent,
 }
 
 /// Why a read gave no entries.
@@ -794,6 +861,10 @@ pub(super) struct Machine {
     /// A request of this run answered "after a restart of the Mac", alive
     /// or after its cap. Never cleared.
     after_restart_seen: bool,
+    /// `Event::UserOpened` came in this run. Never cleared.
+    user_opened: bool,
+    /// `Effect::EnsureStartAgent` was given in this run. Never cleared.
+    agent_asked: bool,
 }
 
 impl Machine {
@@ -848,6 +919,8 @@ impl Machine {
             listed_looks_after_read: 0,
             foreign_listed: false,
             after_restart_seen: false,
+            user_opened: false,
+            agent_asked: false,
         }
     }
 
@@ -1052,6 +1125,10 @@ impl Machine {
                 tracing::info!("the system reported a change of the camera extension");
                 self.burst(out);
             }
+            Event::UserOpened => {
+                self.user_opened = true;
+                self.maybe_ask_for_agent(out);
+            }
             answer => self.answer(answer, out),
         }
     }
@@ -1139,6 +1216,26 @@ impl Machine {
         }
     }
 
+    /// Asks for the start agent once both facts hold in a window start from
+    /// an installed bundle: a read has shown a switched-on copy (during a
+    /// replacement in flight the old copy counts: the agent belongs to the
+    /// host bundle) and the user asked to see the window. Never in a start
+    /// without a window, which a camera caused: that process was started by
+    /// the very agent, and nothing here may act on the job that runs it.
+    /// Waiting for the user's own act keeps the system's banner about the
+    /// background item from coming after an unattended update.
+    fn maybe_ask_for_agent(&mut self, out: &mut Vec<Effect>) {
+        if self.window_start
+            && self.installed
+            && self.user_opened
+            && self.read.switched_on()
+            && !self.agent_asked
+        {
+            self.agent_asked = true;
+            out.push(Effect::EnsureStartAgent);
+        }
+    }
+
     fn is_read(&self, id: u64) -> bool {
         self.read_alive.is_some_and(|(alive, _)| alive == id)
     }
@@ -1223,6 +1320,7 @@ impl Machine {
                 }
                 self.read_failing = false;
                 self.read = Read::Entries(entries);
+                self.maybe_ask_for_agent(out);
                 // A re-read that qualifies again keeps the looks.
                 let qualifies = self.qualifies(id);
                 if !qualifies || !self.qualified {
@@ -1934,7 +2032,7 @@ struct Covering {
     due: u64,
 }
 
-/// The system's two operations; a seam so that no test submits anything.
+/// The system's operations; a seam so that no test submits anything.
 /// Each returns at once; answers come back as `Event`s, on `queue`. `None`
 /// means nothing was submitted.
 pub(super) trait System: Send + Sync {
@@ -1945,6 +2043,11 @@ pub(super) trait System: Send + Sync {
     /// must only queue. `None`: no notice will come (not offered, or not
     /// registered), which is not an error.
     fn observe(&self, queue: &DispatchQueue, tell: Tell) -> Option<Observation>;
+    /// Sees that the start agent is registered (ADR-0012 item 6): reads the
+    /// system's state of it and registers it only when the system knows no
+    /// registration. Returns at once; the work runs elsewhere and no answer
+    /// comes back.
+    fn ensure_start_agent(&self);
 }
 
 /// What an observer calls for a notice about Garim's extension.
@@ -2168,6 +2271,12 @@ impl Driver {
             shared.handle(Event::Request);
             shared.request_stepped();
         });
+    }
+
+    /// The user asked to see Garim's window. Called by the public handle at
+    /// the user's own acts only; a window shown unasked does not call it.
+    pub(crate) fn user_opened_window(&self) {
+        self.shared.post(Event::UserOpened);
     }
 
     pub(crate) fn refresh(&self) -> RefreshTicket {
@@ -2406,6 +2515,9 @@ impl Shared {
                 let mut covering = lock(&self.covering);
                 covering.due = covering.due.max(tickets);
             }
+            // No event comes back, so the launch step and its limit are
+            // not touched.
+            Effect::EnsureStartAgent => self.system.ensure_start_agent(),
         }
     }
 
@@ -2640,6 +2752,10 @@ impl System for Apple {
                 None
             }
         }
+    }
+
+    fn ensure_start_agent(&self) {
+        super::start_agent::ensure_elsewhere();
     }
 }
 

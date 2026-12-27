@@ -1463,7 +1463,29 @@ as a reopen.
   switched off by the user: left for ever. Never from an unattended
   update's start (the banner would tell of it). No unregistration.
 
-**As built (2026-12-28; #1006, #1019; the registration, piece E, not yet).**
+**As built (2026-12-28; #1006, #1019; the registration, piece E, #1024).**
+The registration as built: once in a run, when a read has shown the camera
+extension switched on and the user has asked to see Garim's window (opened
+Garim, opened it again, or chose Open, Settings or Help in the tray), in a
+process not started by a camera reader and from the installed bundle, and
+only when the system knows no registration (status 0 or 3); an enabled
+agent, one the user switched off and an unknown status are left; it never
+retries and never unregisters. Seen on macOS 26 (an M1), on the merged
+code: a user's start registered (status 1; the system's banner; the row
+"Garim.app" under Login Items & Extensions); a second run left it; a start
+marked as an unattended update's registered nothing until the tray's Open,
+then in 1.5 s; with the registered agent a reader's open started a quit
+Garim in 2.4 s, and it quit 31.5 s after the reader's quit; the switch off
+in System Settings: the job gone, status 2 left alone, no start by a
+reader; a start right after the bundle was renamed out and in registered
+at the one call in 1.3 s with no error. Not seen: macOS 14 and 15; a true
+status 3; a registration that answers an error (the warning path is not
+tried by hand); whether a log-in's "reopen windows" starts Garim as a
+plain start (it would then show the window and register). Limits: a window
+shown unasked, minimised and restored from the Dock tells nothing; in the
+run an unattended update starts, nothing is registered until the next
+opening; a Garim a camera started never registers; dragging Garim to the
+bin leaves the system's registration.
 The host started with `--started-by-camera` on macOS opens Garim with its
 window HIDDEN (not without one). The first show the user causes (the
 tray's Open, Settings or Help, opening Garim again, or the quit question,
@@ -1488,10 +1510,15 @@ stop; no start in a minute under a reader that kept reading after a kill
 or a quit, one start when its stream was toggled; access undetermined or
 refused: ended after 30 s under the open reader; the loop 0.56 s after
 the grant. Not seen: macOS 14 and 15, a start after a log-in, a second
-session, sleep and wake, the registered agent. One more limit, being
-closed by a change of its own: the 30 s are counted also while the
-keeper has not finished its first turn (nothing bounds that turn; 1.1 to
-1.4 s measured).
+session, sleep and wake, the registered agent. Since #1021 (2026-12-28) the 30 s are counted only on a
+fresh view of the keeper: an idle pass counts when the keeper has
+finished a turn since the pass before, or its thread has ended; a busy
+pass or a wake starts the count again. So the clock does not run while
+the keeper has not yet looked (its first turn makes the source: 1.1 to
+1.4 s measured, bounded by nothing). Limits of that rule: a keeper
+blocked for good keeps a camera-started Garim (no watchdog); the end
+stretches if the keeper's turns come less often than the window's
+passes; the 30 s end has not been timed on a Mac with this rule.
 
 **Stated limits.** With a start on demand and no tray item, the reader
 sees the driver's picture although a Garim process exists for up to 30 s.
@@ -1516,6 +1543,8 @@ extension shows a bundled picture and starts nothing; firezone registers
 when not enabled and leaves "requires approval" alone, which Garim
 follows.
 
-**The maintainer's, asked on 2026-12-27:** whether the background item is
-registered by default (the shape above) or behind a switch in Settings;
-piece E does not merge before their word.
+**The maintainer's word (2026-12-27, to the question whether the background
+item is registered by default, put with the recommendation "yes": "전부
+권고대로 진행"):** the item is registered by default, in the shape above
+(piece E); no switch in Garim's Settings. A user who switches it off in
+Login Items & Extensions is left alone.
