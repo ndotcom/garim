@@ -2270,3 +2270,39 @@ decisions lean on, at these commits:
 | [rxhanson/Rectangle](https://github.com/rxhanson/Rectangle/tree/99bfa5487867), [MonitorControl](https://github.com/MonitorControl/MonitorControl/tree/7cfe64500d19), [p0deje/Maccy](https://github.com/p0deje/Maccy/tree/4f63376667ef) | as linked | (see the note) | 7 |
 | [obsproject/obs-studio](https://github.com/obsproject/obs-studio/tree/069b13f5a7b5), [keepassxreboot/keepassxc](https://github.com/keepassxreboot/keepassxc/tree/2bc4c186808a) | as linked | (see the note) | 10, option 2 |
 | Apple, [WWDC22 session 10096](https://developer.apple.com/videos/play/wwdc2022/10096/); "Customizing the notarization workflow"; `NWPath` | read 2026-12-11 | | 3 (b), 5, 6, 7 |
+
+## Amendment, 2026-12-28: a start by a camera reader and the update (the revisit of 2026-12-12's trigger)
+
+Status: (entered by the coordinator on 2026-12-28 on the maintainer's word of 2026-12-27, "최대한 다 구현하고 공개"; wording to be reviewed by them).
+
+"A revisit trigger" above said that when a start by a camera's use is
+built, a check 30 s after such a start would tell GitHub when calls
+begin, and that this section and section 6 are decided again then. It is
+being built (ADR-0012's amendment of 2026-12-27). Decided:
+
+1. **A start by a camera reader asks nothing and fetches nothing while
+   its window has never been opened by the user.** No check, no download,
+   no unattended install's clock. About 30 seconds after the user first
+   opens the window it asks once, as any start does 30 seconds in; from
+   that moment the run is an ordinary one for every rule of this ADR.
+2. **It does not sweep the update directory while its window has never
+   been opened;** when the user first opens the window it sweeps once,
+   before any other act of the update (every later rule of the update
+   rests on "the start's sweep clean"). This replaces the sentence of the
+   amendment above that "the start caused by a camera's use does NOT
+   sweep" because it "exists to end at once": it no longer ends at once.
+3. **An unattended install is not begun by such a run** before its window
+   was opened (it has no check and no ready file of its own run; a file
+   left ready by an earlier run is not installed by it).
+
+What this costs, stated: a user who only ever lets readers start Garim
+and never opens its window is told of no update, and gets none, until
+they open it. "Install at quit", which the trigger named as the natural
+moment (Sparkle), is not built: a quit 30 s after the last reader would
+then replace the application between two calls without a word; it can be
+decided later with its own precedents.
+
+Why: the check's time would otherwise follow the start of every call,
+which is the one thing the request must not tell (it carries nothing
+about the user; its timing would). Narrower than before; nothing new is
+sent.

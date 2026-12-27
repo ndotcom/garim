@@ -553,7 +553,11 @@ that weakens one needs an ADR and explicit user approval.
   "오케이"). A check is one request for the signed release file; it
   carries nothing about the user or the machine, and nothing is stored
   about when it was made, so under those conditions every start of
-  Garim asks once, 30 seconds in. One more kind of request, on macOS
+  Garim asks once, 30 seconds in. A start that a camera reader
+  caused (macOS; ADR-0012's amendment of 2026-12-27) asks nothing and
+  fetches nothing while its window has never been opened by the user;
+  about 30 seconds after the user first opens the window it asks once,
+  as any start does 30 seconds in (entered by the coordinator on 2026-12-28 on the maintainer's word of 2026-12-27, "최대한 다 구현하고 공개"; wording to be reviewed by them). One more kind of request, on macOS
   and on Windows (there the file is the Setup of the build's own
   target; #882), and only on the user's press of 지금 설치: the updater
   fetches the update file that a signature-verified release file named,
@@ -782,8 +786,9 @@ that weakens one needs an ADR and explicit user approval.
    as it was shown to them; the clause on a listing that fails was added
    after, as a precision the privacy reviewer found, and removes nothing
    more). It does so at a start that has taken the one-instance lock and
-   opens the window (the only such start today; a start with no window,
-   when one is built, sweeps too), and only when its program runs from
+   opens the window; a start that a camera reader caused has no window
+   and does not sweep until the user first opens its window, and sweeps
+   once then, before any act of the update (entered by the coordinator on 2026-12-28 on the maintainer's word of 2026-12-27, "최대한 다 구현하고 공개"; wording to be reviewed by them), and only when its program runs from
    `/Applications/Garim.app`. It deletes there: an entry named `new`,
    `old` or `refused` (in any ASCII letter case): a directory with
    everything under it, anything that is not a directory by itself (a
