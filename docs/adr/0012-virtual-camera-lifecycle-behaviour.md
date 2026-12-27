@@ -1489,10 +1489,15 @@ stop; no start in a minute under a reader that kept reading after a kill
 or a quit, one start when its stream was toggled; access undetermined or
 refused: ended after 30 s under the open reader; the loop 0.56 s after
 the grant. Not seen: macOS 14 and 15, a start after a log-in, a second
-session, sleep and wake, the registered agent. One more limit, being
-closed by a change of its own: the 30 s are counted also while the
-keeper has not finished its first turn (nothing bounds that turn; 1.1 to
-1.4 s measured).
+session, sleep and wake, the registered agent. Since #1021 (2026-12-28) the 30 s are counted only on a
+fresh view of the keeper: an idle pass counts when the keeper has
+finished a turn since the pass before, or its thread has ended; a busy
+pass or a wake starts the count again. So the clock does not run while
+the keeper has not yet looked (its first turn makes the source: 1.1 to
+1.4 s measured, bounded by nothing). Limits of that rule: a keeper
+blocked for good keeps a camera-started Garim (no watchdog); the end
+stretches if the keeper's turns come less often than the window's
+passes; the 30 s end has not been timed on a Mac with this rule.
 
 **Stated limits.** With a start on demand and no tray item, the reader
 sees the driver's picture although a Garim process exists for up to 30 s.

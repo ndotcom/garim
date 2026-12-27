@@ -38839,10 +38839,14 @@ fn a_camera_start_quits_through_the_real_pass_order() {
     // 28 s counted; then a pass after a sleep: the wall ran on.
     walk.push((SEVEN_SECONDS, Duration::from_secs(600)));
     walk.extend(steps(4));
+    // Each pass after a finished turn: idle time counts only on a view the
+    // keeper has renewed since the pass before.
     for (pass, step) in walk.into_iter().enumerate() {
+        assert!(app.keeper.wait_for_turn(GUARD));
         let quit = camera_logic(&ctx, app, &mut clocks, step, Some(false));
         assert!(!quit, "pass {pass}: the wake started the count again");
     }
+    assert!(app.keeper.wait_for_turn(GUARD));
     assert!(camera_logic(
         &ctx,
         app,
@@ -38919,6 +38923,242 @@ fn a_reader_with_no_tray_does_not_keep_a_camera_start() {
     let (ctx, mut app) = camera_demanding(false);
     assert_eq!(camera_passes(&ctx, &mut app, 10, Some(false)), Some(5));
     assert_eq!(app.keeper.view().generation, 0, "no loop was started");
+}
+
+/// A source whose `readers` waits, with no bound, until the sender of its
+/// receiver is dropped, and then answers a count of zero at once on every
+/// call. Its starts fail; no test here asks for one.
+struct HeldReaders(std::sync::mpsc::Receiver<()>);
+
+impl LoopSource for HeldReaders {
+    fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+        Err(FATAL)
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        // A bound would let the first turn finish by itself on a slow
+        // machine; the dropped sender ends the wait, also on a panic.
+        let _ = self.0.recv();
+        Some(ReaderCount::Known(0))
+    }
+}
+
+/// While the keeper's first turn is held, the view says "no reader" from
+/// before any turn: 70 s of idle passes count nothing. From the first
+/// turn on the count runs, and the run ends at the fifth pass (35 s).
+#[test]
+fn a_camera_start_counts_no_idle_time_while_the_keeper_finishes_no_turn() {
+    // Bound before the app, so it is dropped after it, also on unwind.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let keeper = spawn(Box::new(HeldReaders(held)), settings());
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    let ctx = themed();
+    app.unopened_camera_start = true;
+    app.start_unseen(&ctx);
+    assert!(app.hidden, "the premise: hidden");
+    let mut clocks = Clocks::new();
+    for pass in 0..=10 {
+        let step = if pass == 0 {
+            Duration::ZERO
+        } else {
+            SEVEN_SECONDS
+        };
+        let quit = camera_logic(&ctx, &mut app, &mut clocks, (step, step), Some(false));
+        assert!(!quit, "pass {pass}: idle time counted on a stale view");
+    }
+    assert_eq!(app.keeper.turns_finished(), 0, "the premise: held");
+    drop(release);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    let mut quit_at = None;
+    for pass in 1..=10 {
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let step = (SEVEN_SECONDS, SEVEN_SECONDS);
+        if camera_logic(&ctx, &mut app, &mut clocks, step, Some(false)) {
+            quit_at = Some(pass);
+            break;
+        }
+    }
+    assert_eq!(quit_at, Some(5));
+}
+
+/// The turn count is remembered at every pass that reaches the clock, a
+/// busy one and one after a wake included: each pass's remembered number
+/// lies between the counts read just before and just after it.
+#[test]
+fn the_remembered_turn_is_updated_on_every_pass_that_reaches_the_clock() {
+    let (ctx, mut app) = camera_demanding(true);
+    let mut clocks = Clocks::new();
+    let steps = [
+        (SEVEN_SECONDS, SEVEN_SECONDS),
+        (SEVEN_SECONDS, SEVEN_SECONDS),
+        (SEVEN_SECONDS, Duration::from_secs(600)),
+    ];
+    for (pass, step) in steps.into_iter().enumerate() {
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let before = app.keeper.turns_finished();
+        let measured_from = app.clocks;
+        assert!(!camera_logic(
+            &ctx,
+            &mut app,
+            &mut clocks,
+            step,
+            Some(false)
+        ));
+        let after = app.keeper.turns_finished();
+        let remembered = app.camera_turns;
+        assert!(
+            before <= remembered && remembered <= after,
+            "pass {pass}: {before} <= {remembered} <= {after}"
+        );
+        // The pass's own measure, taken again between the same two clock
+        // readings (the pass's `woke_now` is taken by the install's part).
+        let measured_at = app.clocks.expect("the pass's clocks");
+        app.clocks = measured_from;
+        let gaps = app.measure_gaps(measured_at);
+        assert_eq!(
+            schedule::woke(gaps),
+            pass == 2,
+            "pass {pass}: the premise: a wake {gaps:?}"
+        );
+        if pass < 2 {
+            assert!(
+                app.camera_busy(&app.keeper.view()),
+                "pass {pass}: the premise: busy"
+            );
+        }
+    }
+}
+
+/// A keeper whose thread has ended finishes no more turns, and its view is
+/// final: an idle run on it ends at the first pass at or past 30 s, as on a
+/// live keeper, and does not stay for good. The test ends the keeper by its
+/// quit without the window quitting, which the product does not do (there a
+/// quit sets the window's own quitting first); it proves the clause for a
+/// keeper that ended by a panic at idle.
+#[test]
+fn a_camera_start_whose_keeper_thread_has_ended_ends_by_the_idle_rule() {
+    let mut rig = camera_starting();
+    rig.decide();
+    let (ctx, app) = (rig.ctx.clone(), &mut rig.app);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(
+        app.keeper.quit_and_wait(GUARD),
+        crate::keeper::QuitOutcome::Stopped
+    );
+    assert!(!app.quitting, "the premise: the window does not quit");
+    let mut clocks = Clocks::new();
+    let mut quit_at = None;
+    for pass in 0..=10 {
+        let step = if pass == 0 {
+            Duration::ZERO
+        } else {
+            SEVEN_SECONDS
+        };
+        if camera_logic(&ctx, app, &mut clocks, (step, step), Some(false)) {
+            quit_at = Some(pass);
+            break;
+        }
+    }
+    assert_eq!(quit_at, Some(5));
+}
+
+/// A source whose `readers` answers a count of zero at once until the test
+/// arms its hold; from then on a call says that it has entered and waits,
+/// with no bound, until the sender of its release is dropped. Its starts
+/// fail; no test here asks for one.
+struct LaterHeldReaders {
+    armed: Arc<AtomicBool>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl LoopSource for LaterHeldReaders {
+    fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+        Err(FATAL)
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        if self.armed.load(Ordering::SeqCst) {
+            let _ = self.entered.send(());
+            // The dropped sender ends the wait, also on a panic.
+            let _ = self.release.recv();
+        }
+        Some(ReaderCount::Known(0))
+    }
+}
+
+/// Idle time counts only on a turn finished since the pass before, not on
+/// one finished at any time: while a later turn is held, ten idle passes
+/// 7 s apart count nothing; once turns finish again the run ends at the
+/// fifth pass (35 s).
+#[test]
+fn a_camera_start_counts_no_idle_time_while_a_later_turn_blocks() {
+    // Bound before the app, so it is dropped after it, also on unwind:
+    // dropping the app does not wait for the keeper's thread, and the
+    // dropped sender then frees it, so the test cannot hang.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (entered, entries) = std::sync::mpsc::channel::<()>();
+    let armed = Arc::new(AtomicBool::new(false));
+    let source = LaterHeldReaders {
+        armed: Arc::clone(&armed),
+        entered,
+        release: held,
+    };
+    let keeper = spawn(Box::new(source), settings());
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    let ctx = themed();
+    app.unopened_camera_start = true;
+    app.start_unseen(&ctx);
+    assert!(app.hidden, "the premise: hidden");
+    assert!(app.keeper.wait_for_turn(GUARD));
+    armed.store(true, Ordering::SeqCst);
+    assert!(entries.recv_timeout(GUARD).is_ok(), "the premise: held");
+    // After the hold, so no turn finishes between this pass and the next.
+    let mut clocks = Clocks::new();
+    let zero = (Duration::ZERO, Duration::ZERO);
+    assert!(!camera_logic(
+        &ctx,
+        &mut app,
+        &mut clocks,
+        zero,
+        Some(false)
+    ));
+    let frozen = app.keeper.turns_finished();
+    for pass in 1..=10 {
+        let step = (SEVEN_SECONDS, SEVEN_SECONDS);
+        let quit = camera_logic(&ctx, &mut app, &mut clocks, step, Some(false));
+        assert!(!quit, "pass {pass}: idle time counted on a stale view");
+    }
+    assert_eq!(app.keeper.turns_finished(), frozen, "the premise: held");
+    armed.store(false, Ordering::SeqCst);
+    drop(release);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    let mut quit_at = None;
+    for pass in 1..=10 {
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let step = (SEVEN_SECONDS, SEVEN_SECONDS);
+        if camera_logic(&ctx, &mut app, &mut clocks, step, Some(false)) {
+            quit_at = Some(pass);
+            break;
+        }
+    }
+    assert_eq!(quit_at, Some(5));
 }
 
 /// A counted reader that the keeper may start a loop for keeps a run

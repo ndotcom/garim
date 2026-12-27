@@ -21,14 +21,27 @@ pub(super) struct CameraIdle {
 }
 
 impl CameraIdle {
-    /// Feeds one pass with its `gaps`; `busy`: the run had something to do
+    /// Feeds one pass with its `gaps`. `busy`: the run had something to do
     /// in it; `woke`: the system slept before it (the monotonic clock
-    /// stood meanwhile). True when the run is to end now. Every gap counts
-    /// whole: nothing keeps such a run awake, so the system may stretch its
-    /// passes, and a rule that dropped long gaps would never end it.
-    pub(super) fn pass(&mut self, busy: bool, gaps: Gaps, woke: bool) -> bool {
+    /// stood meanwhile); `fresh`: the keeper has finished a turn since the
+    /// pass before, so "nothing to do" was read from a view the keeper has
+    /// renewed. True when the run is to end now.
+    ///
+    /// A busy pass or a wake starts the count again, fresh or not: what
+    /// the window knows for itself is never stale, and a busy reading from
+    /// a stale view errs on the side of keeping the run. Idle time is
+    /// counted only on a fresh pass: while the keeper has not finished its
+    /// first turn, or a turn is blocked, its view still says what it said,
+    /// and a run must not end on that. A stale idle pass leaves the count
+    /// as it is. Every counted gap counts whole: nothing keeps such a run
+    /// awake, so the system may stretch its passes, and a rule that dropped
+    /// long gaps would never end it.
+    pub(super) fn pass(&mut self, busy: bool, gaps: Gaps, woke: bool, fresh: bool) -> bool {
         if busy || woke {
             self.counted = Duration::ZERO;
+            return false;
+        }
+        if !fresh {
             return false;
         }
         self.counted = self.counted.saturating_add(gaps.monotonic);
@@ -59,28 +72,28 @@ mod tests {
     fn the_count_ends_at_thirty_seconds_and_not_before() {
         let mut idle = CameraIdle::default();
         for pass in 1..=59 {
-            assert!(!idle.pass(false, gap(500), false), "{pass}");
+            assert!(!idle.pass(false, gap(500), false, true), "{pass}");
         }
         // 29.5 s counted; the next half second reaches 30 s.
-        assert!(idle.pass(false, gap(500), false));
+        assert!(idle.pass(false, gap(500), false, true));
         assert_eq!(CAMERA_IDLE, Duration::from_secs(30));
     }
 
     #[test]
     fn a_busy_pass_or_a_wake_starts_the_count_again() {
         let mut idle = CameraIdle::default();
-        assert!(!idle.pass(false, gap(29_000), false));
-        assert!(!idle.pass(true, gap(500), false), "busy");
+        assert!(!idle.pass(false, gap(29_000), false, true));
+        assert!(!idle.pass(true, gap(500), false, true), "busy");
         assert!(
-            !idle.pass(false, gap(29_000), false),
+            !idle.pass(false, gap(29_000), false, true),
             "counted again from zero"
         );
-        assert!(!idle.pass(false, wake(), true), "a wake");
+        assert!(!idle.pass(false, wake(), true, true), "a wake");
         assert!(
-            !idle.pass(false, gap(29_000), false),
+            !idle.pass(false, gap(29_000), false, true),
             "counted again from zero"
         );
-        assert!(idle.pass(false, gap(1_000), false));
+        assert!(idle.pass(false, gap(1_000), false, true));
     }
 
     /// Every gap counts whole, however long: the system may stretch the
@@ -90,11 +103,52 @@ mod tests {
     fn long_gaps_count_whole() {
         let mut idle = CameraIdle::default();
         for pass in 1..=4 {
-            assert!(!idle.pass(false, gap(7_000), false), "{pass}");
+            assert!(!idle.pass(false, gap(7_000), false, true), "{pass}");
         }
         // 28 s counted; the fifth pass, 7 s later, is the first at or past 30 s.
-        assert!(idle.pass(false, gap(7_000), false));
+        assert!(idle.pass(false, gap(7_000), false, true));
         let mut once = CameraIdle::default();
-        assert!(once.pass(false, gap(45_000), false));
+        assert!(once.pass(false, gap(45_000), false, true));
+    }
+
+    /// An idle pass on a view the keeper has not renewed adds nothing and
+    /// takes nothing away: ten such passes of 7 s leave 29 s counted, and
+    /// the next fresh second ends the run.
+    #[test]
+    fn a_stale_idle_pass_neither_counts_nor_resets() {
+        let mut idle = CameraIdle::default();
+        assert!(!idle.pass(false, gap(29_000), false, true));
+        for pass in 1..=10 {
+            assert!(!idle.pass(false, gap(7_000), false, false), "{pass}");
+        }
+        assert!(idle.pass(false, gap(1_000), false, true));
+    }
+
+    /// A wake is the window's own knowledge: it starts the count again
+    /// also on a pass whose view is stale.
+    #[test]
+    fn a_wake_on_a_stale_pass_starts_the_count_again() {
+        let mut idle = CameraIdle::default();
+        assert!(!idle.pass(false, gap(28_000), false, true));
+        assert!(!idle.pass(false, wake(), true, false), "a stale wake");
+        assert!(
+            !idle.pass(false, gap(29_000), false, true),
+            "counted again from zero"
+        );
+        assert!(idle.pass(false, gap(1_000), false, true));
+    }
+
+    /// A busy reading keeps the run also from a stale view: it starts the
+    /// count again.
+    #[test]
+    fn a_busy_stale_pass_starts_the_count_again() {
+        let mut idle = CameraIdle::default();
+        assert!(!idle.pass(false, gap(29_000), false, true));
+        assert!(!idle.pass(true, gap(500), false, false), "busy and stale");
+        assert!(
+            !idle.pass(false, gap(29_000), false, true),
+            "counted again from zero"
+        );
+        assert!(idle.pass(false, gap(1_000), false, true));
     }
 }

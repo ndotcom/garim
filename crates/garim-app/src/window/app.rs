@@ -2232,6 +2232,11 @@ struct App {
     unopened_camera_start: bool,
     /// The idle clock of [`App::unopened_camera_start`].
     camera_idle: CameraIdle,
+    /// The keeper's count of finished turns as read at the last pass that
+    /// reached the idle clock; 0 before any. Never taken from the keeper
+    /// at the start: a pass before the keeper's first turn must read as
+    /// stale.
+    camera_turns: u64,
     /// The sweep of the update directory that the first show of a run
     /// started for a camera reader takes ([`Parts::clear_leftovers`]).
     clear_leftovers: fn() -> SweepHandle,
@@ -2558,6 +2563,7 @@ impl App {
             sweep: SweepHandle::none(),
             unopened_camera_start: false,
             camera_idle: CameraIdle::default(),
+            camera_turns: 0,
             clear_leftovers: SweepHandle::none,
             download: Download::None,
             download_stopped: false,
@@ -2672,8 +2678,20 @@ impl App {
         if !self.unopened_camera_start {
             return;
         }
+        // Read before the view: a turn that finishes between the two reads
+        // then makes this pass look staler than it is, never fresher.
+        let turns = self.keeper.turns_finished();
+        // A keeper whose thread has ended finishes no more turns and what
+        // it wrote is final, so the pass counts as fresh. In the product
+        // that is a keeper that panicked with its phase at idle: one that
+        // ended with a loop phase reads busy and does not end by this rule.
+        let fresh = turns != self.camera_turns || self.keeper.thread_ended();
+        self.camera_turns = turns;
         let busy = self.camera_busy(&self.keeper.view());
-        if self.camera_idle.pass(busy, gaps, schedule::woke(gaps)) {
+        if self
+            .camera_idle
+            .pass(busy, gaps, schedule::woke(gaps), fresh)
+        {
             tracing::info!("a start by a camera reader had nothing to do; it ends");
             self.quit_now(ctx);
         }
