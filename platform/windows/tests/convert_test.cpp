@@ -3,12 +3,17 @@
 // BGRA to I420, YUY2 and NV12 by ADR-0017's one output conversion rule:
 // known colours against hand-computed values, the block averages, every
 // byte written, the planes where the media type puts them, and the
-// neutral fill.
+// neutral fill; the "Garim is not running" picture drawn over the neutral
+// frame, and its embedded pixels pinned.
 
 #include "check.h"
 #include "convert.h"
 #include "garim_transport.h"
 #include "media_types.h"
+
+#include <windows.h>
+
+#include <bcrypt.h>
 
 #include <cstring>
 #include <vector>
@@ -226,6 +231,125 @@ void the_three_formats_place_planes_where_the_media_type_says() {
   CHECK(yuy2[last] == 41 && yuy2[last + 1] == 240 && yuy2[last + 3] == 110);
 }
 
+// The region's bytes copied into a neutral BGRA picture at their place.
+std::vector<uint8_t> neutral_with_region() {
+  std::vector<uint8_t> bgra = picture();
+  fill(bgra, kNeutralBgra[2], kNeutralBgra[1], kNeutralBgra[0],
+       kNeutralBgra[3]);
+  const PictureRegion &region = not_running_region();
+  const size_t row_bytes = static_cast<size_t>(region.width) * 4;
+  for (int row = 0; row < region.height; ++row) {
+    std::memcpy(bgra.data() +
+                    static_cast<size_t>(region.y + row) * GARIM_ROW_STRIDE +
+                    static_cast<size_t>(region.x) * 4,
+                region.bgra + static_cast<size_t>(row) * row_bytes, row_bytes);
+  }
+  return bgra;
+}
+
+std::vector<uint8_t> drawn(Format format, uint8_t sentinel = 0) {
+  std::vector<uint8_t> out(info(format).image_size, sentinel);
+  draw_not_running(format, out.data());
+  return out;
+}
+
+std::vector<uint8_t> neutral_frame(Format format) {
+  std::vector<uint8_t> out(info(format).image_size, 0);
+  fill_neutral(format, out.data());
+  return out;
+}
+
+void the_region_is_even_and_inside_the_frame() {
+  const PictureRegion &region = not_running_region();
+  CHECK(region.bgra != nullptr);
+  CHECK(region.x % 2 == 0 && region.y % 2 == 0);
+  CHECK(region.width % 2 == 0 && region.height % 2 == 0);
+  CHECK(region.x >= 0 && region.y >= 0 && region.width > 0 &&
+        region.height > 0);
+  CHECK(region.x + region.width <= kWidth);
+  CHECK(region.y + region.height <= kHeight);
+}
+
+void the_region_converted_over_neutral_equals_the_whole_picture_converted() {
+  const std::vector<uint8_t> bgra = neutral_with_region();
+  for (const FormatInfo &entry : kFormats) {
+    CHECK(drawn(entry.format) == converted(entry.format, bgra));
+  }
+}
+
+void draw_not_running_writes_every_byte() {
+  for (const FormatInfo &entry : kFormats) {
+    CHECK(drawn(entry.format, 0x00) == drawn(entry.format, 0xFF));
+  }
+}
+
+void draw_not_running_leaves_the_corners_neutral() {
+  for (const FormatInfo &entry : kFormats) {
+    const std::vector<uint8_t> out = drawn(entry.format);
+    const std::vector<uint8_t> neutral = neutral_frame(entry.format);
+    for (const int x : {0, static_cast<int>(kWidth) - 1}) {
+      for (const int y : {0, static_cast<int>(kHeight) - 1}) {
+        uint8_t y1 = 0, cb1 = 0, cr1 = 0, y2 = 0, cb2 = 0, cr2 = 0;
+        sample_at(entry.format, out, x, y, y1, cb1, cr1);
+        sample_at(entry.format, neutral, x, y, y2, cb2, cr2);
+        CHECK(y1 == y2 && cb1 == cb2 && cr1 == cr2);
+      }
+    }
+  }
+}
+
+void draw_not_running_differs_from_the_neutral_frame() {
+  for (const FormatInfo &entry : kFormats) {
+    CHECK(drawn(entry.format) != neutral_frame(entry.format));
+  }
+}
+
+// The SHA-256 of `size` bytes by the system's CNG provider; false when any
+// call fails.
+bool sha256(const uint8_t *data, size_t size, uint8_t (&digest)[32]) {
+  BCRYPT_ALG_HANDLE algorithm = nullptr;
+  if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
+          &algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
+    return false;
+  }
+  const NTSTATUS hashed = BCryptHash(
+      algorithm, nullptr, 0, const_cast<PUCHAR>(data), static_cast<ULONG>(size),
+      digest, static_cast<ULONG>(sizeof digest));
+  const NTSTATUS closed = BCryptCloseAlgorithmProvider(algorithm, 0);
+  return BCRYPT_SUCCESS(hashed) && BCRYPT_SUCCESS(closed);
+}
+
+// One pixel of the region at frame coordinates, by its R, G and B.
+bool region_pixel_is(int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+  const PictureRegion &region = not_running_region();
+  const uint8_t *p =
+      region.bgra +
+      (static_cast<size_t>(y - region.y) * region.width + (x - region.x)) * 4;
+  return p[0] == b && p[1] == g && p[2] == r && p[3] == 0xFF;
+}
+
+// The other tests all read the same array, so a generator that mirrored,
+// flipped or swapped the channels of the picture would pass them: these
+// values were taken from assets/not-running/not-running.png by two decoders
+// that are not the generator. A changed picture changes them on purpose.
+void the_embedded_pixels_are_the_pictures() {
+  const PictureRegion &region = not_running_region();
+  CHECK(region.x == 512 && region.y == 142);
+  CHECK(region.width == 256 && region.height == 432);
+  constexpr uint8_t kExpected[32] = {
+      0xad, 0xf5, 0xd9, 0x7b, 0x9a, 0x64, 0xfa, 0xb1, 0x72, 0xf7, 0x02,
+      0xc7, 0x14, 0x1b, 0xa0, 0xbc, 0x31, 0xbd, 0x4f, 0x50, 0x48, 0xbe,
+      0x8f, 0x62, 0xff, 0xcc, 0xeb, 0x99, 0x27, 0xa4, 0xa2, 0x32};
+  uint8_t digest[32] = {};
+  CHECK(sha256(region.bgra,
+               static_cast<size_t>(region.width) * region.height * 4, digest));
+  CHECK(std::memcmp(digest, kExpected, sizeof digest) == 0);
+  CHECK(region_pixel_is(598, 486, 0x17, 0x17, 0x17)); // the glyph's ink
+  CHECK(region_pixel_is(540, 300, 254, 127, 27));     // the icon, left
+  CHECK(region_pixel_is(739, 300, 253, 101, 11));     // its mirror place
+  CHECK(region_pixel_is(512, 142, 0x80, 0x80, 0x80)); // the region's corner
+}
+
 } // namespace
 
 int main() {
@@ -236,5 +360,11 @@ int main() {
   RUN(the_neutral_fill_equals_the_conversion_of_the_neutral_picture);
   RUN(results_stay_in_video_range);
   RUN(the_three_formats_place_planes_where_the_media_type_says);
+  RUN(the_region_is_even_and_inside_the_frame);
+  RUN(the_region_converted_over_neutral_equals_the_whole_picture_converted);
+  RUN(draw_not_running_writes_every_byte);
+  RUN(draw_not_running_leaves_the_corners_neutral);
+  RUN(draw_not_running_differs_from_the_neutral_frame);
+  RUN(the_embedded_pixels_are_the_pictures);
   return TEST_EXIT_CODE();
 }

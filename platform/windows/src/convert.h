@@ -30,9 +30,24 @@ uint8_t cr_of(int r, int g, int b) noexcept;
 void convert_bgra(Format format, const uint8_t *bgra, uint8_t *dst) noexcept;
 
 // Writes every byte of `format`'s picture with the conversion of a picture
-// whose every pixel is kNeutralBgra: the neutral frame, and until the
-// drawing of issue #163 exists also the "Garim is not running" picture
-// (ADR-0012 rule 1).
+// whose every pixel is kNeutralBgra: the neutral frame.
 void fill_neutral(Format format, uint8_t *dst) noexcept;
+
+// The part of the "Garim is not running" picture (ADR-0012 rule 1) that is
+// not the neutral grey, compiled in from assets/not-running/not-running.png
+// by scripts/generate_picture.py: `bgra` holds width*height BGRA pixels,
+// rows of width*4 bytes, top row first, placed at x, y in the 1280x720
+// frame. x, y, width and height are even and the region lies inside the
+// frame, so no 2x2 chroma block and no YUY2 pixel pair straddles its edge.
+struct PictureRegion {
+  int x, y, width, height;
+  const uint8_t *bgra;
+};
+const PictureRegion &not_running_region() noexcept;
+
+// Writes every byte of `format`'s picture with the "Garim is not running"
+// picture: the neutral frame, with the region converted into its place by
+// the rule of convert_bgra. Scalar, allocates nothing.
+void draw_not_running(Format format, uint8_t *dst) noexcept;
 
 } // namespace garim
