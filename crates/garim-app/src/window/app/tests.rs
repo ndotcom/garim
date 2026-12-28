@@ -39882,6 +39882,33 @@ fn a_shot_of_a_window_reported_unseen_is_not_handed_on() {
 }
 
 #[test]
+fn a_shot_whose_next_pass_is_launching_is_not_handed_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    // As a successor's launch leaves it: the window out of sight.
+    app.attempt = Attempt::Launching;
+    app.launch_deadline = Some(rig_now() + Duration::from_secs(60));
+    full(&ctx, &mut app, Some(true), false);
+    assert!(app.launching(), "the premise: the pass was a launching one");
+    callback.complete(delivered_picture());
+    assert!(taken.lock().expect("the list").is_empty());
+}
+
+#[test]
+fn a_shot_whose_next_pass_is_the_last_windows_is_not_handed_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    app.installing.last_window = Some(AtPath::Nothing);
+    full(&ctx, &mut app, Some(true), false);
+    callback.complete(delivered_picture());
+    assert!(taken.lock().expect("the list").is_empty());
+}
+
+#[test]
 fn passes_of_one_frame_count_once() {
     let ctx = themed();
     let mut app = app(System::Macos);

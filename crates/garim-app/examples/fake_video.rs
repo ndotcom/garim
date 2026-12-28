@@ -93,8 +93,9 @@
 //! one held and the note of a pick refused as too large. `--shot
 //! <file.png>` saves one picture of the window's own drawing (`Shot`) as
 //! a PNG file and then quits: the window asks for it at its
-//! `--shot-after <frames>`-th drawn frame (1 to 600, default 120; only
-//! beside `--shot`) and the frame after that is pictured, in physical
+//! `--shot-after <frames>`-th drawn frame (1 to 600, default 120, drawn at
+//! the display's rate; only beside `--shot`) and the frame after that is
+//! pictured, in physical
 //! pixels. The window must be on screen, neither covered nor on another
 //! Space: a picture of a window not seen is dropped, and a window that
 //! draws no frames never asks, so the run then does not end by itself.
@@ -203,11 +204,14 @@ const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     any git work tree; the file is never overwritten)";
 
 /// The drawn frame at which `--shot` asks for the picture without
-/// `--shot-after`: about four seconds at 30 frames a second, so the first
-/// frames' layout and the loop's first covered frames have settled.
+/// `--shot-after`. Each counted frame asks for the next at once, so frames
+/// come at the display's rate: 120 is about two seconds at 60 Hz and one
+/// at 120 Hz. A first value, seen to be enough on the development Mac's
+/// display; `--shot-after` sets another.
 const SHOT_AFTER_DEFAULT: u32 = 120;
 
-/// The most `--shot-after` takes: about twenty seconds of drawn frames.
+/// The most `--shot-after` takes: at the display's rate, as above, about
+/// ten seconds at 60 Hz and five at 120 Hz.
 const SHOT_AFTER_MOST: u32 = 600;
 
 /// What the detector reports.
@@ -817,13 +821,25 @@ fn checked_shot(given: &str) -> Result<PathBuf, ShotRefusal> {
 /// Writes `image` to `path` as an 8-bit RGBA PNG, created new: an
 /// existing file is an error and is left as it is. egui's pixels are
 /// premultiplied; the file's are not. A size that does not fit the format
-/// is `InvalidInput` and creates no file. Nothing is synced, as in
-/// `replay_measure`'s export.
+/// is `InvalidInput` and creates no file. Any failure after the file was
+/// made removes it, so a file at the path is a whole picture: its presence
+/// is the run's result. Nothing is synced, as in `replay_measure`'s export.
 fn write_png(path: &Path, image: &egui::ColorImage) -> io::Result<()> {
     let too_large = |_| io::Error::from(io::ErrorKind::InvalidInput);
     let width = u32::try_from(image.size[0]).map_err(too_large)?;
     let height = u32::try_from(image.size[1]).map_err(too_large)?;
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let written = encode_png(file, width, height, image);
+    if written.is_err() {
+        // This run made the file, so removing it touches nothing else's.
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+/// `image` encoded into `file` as an 8-bit RGBA PNG of `width` by
+/// `height`, unmultiplied; the file is closed when this returns.
+fn encode_png(file: fs::File, width: u32, height: u32, image: &egui::ColorImage) -> io::Result<()> {
     let mut encoder = png::Encoder::new(file, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
@@ -1973,5 +1989,44 @@ mod tests {
         let again = write_png(&path, &image).unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), first);
+    }
+
+    /// Whether anything is at `path` (a dangling link counts).
+    fn entry_at(path: &Path) -> bool {
+        match fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => panic!("the probe failed: {:?}", error.kind()),
+        }
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_file() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("out.png");
+        // Its pixels do not fill its size, which the encoder refuses after
+        // the file was made.
+        let short = egui::ColorImage {
+            size: [2, 2],
+            source_size: egui::Vec2::splat(2.0),
+            pixels: vec![egui::Color32::RED],
+        };
+        assert!(write_png(&path, &short).is_err());
+        assert!(!entry_at(&path));
+    }
+
+    #[test]
+    fn write_png_refuses_a_size_past_u32_and_creates_nothing() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("out.png");
+        // No pixels: nothing is allocated for the size.
+        let huge = egui::ColorImage {
+            size: [1 << 33, 1],
+            source_size: egui::Vec2::ZERO,
+            pixels: Vec::new(),
+        };
+        let refused = write_png(&path, &huge).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert!(!entry_at(&path));
     }
 }

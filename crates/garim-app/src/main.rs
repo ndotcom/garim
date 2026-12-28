@@ -2590,14 +2590,13 @@ mod tests {
 
     /// The window's picture holds the preview, which in the product is the
     /// camera's picture: `main` passes no `Shot`, and `run` hands the
-    /// parts' one to the app by one line. Read through
-    /// [`compact_outside_tests`].
+    /// parts' one to the app by one line. Read through [`product_text`].
     #[test]
     fn the_product_never_asks_for_the_windows_picture() {
-        let main = compact_outside_tests(include_str!("main.rs"));
+        let main = product_text(include_str!("main.rs"));
         assert_eq!(main.matches("shot:").count(), 1, "shot: in main");
         assert_eq!(main.matches("shot:None,").count(), 1, "shot:None, in main");
-        let app = compact_outside_tests(include_str!("window/app.rs"));
+        let app = product_text(include_str!("window/app.rs"));
         let start = app.find("pubfnrun(").expect("run");
         let end = start + app[start..].find("Box::new(app)").expect("the app");
         let handed = "app.shot=ShotState::from(parts.shot);";
@@ -2608,17 +2607,53 @@ mod tests {
         );
     }
 
-    /// Each file of `files` (paths under the crate) in which `needle`
-    /// occurs, with how often, sorted by path.
-    fn occurrences(files: &[(std::path::PathBuf, String)], needle: &str) -> Vec<(String, usize)> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    /// `source`'s product code as the repository's scanner reads it
+    /// (comments and the items marked exactly `#[cfg(test)]` removed,
+    /// wherever they stand), with whitespace outside literals removed:
+    /// the form the needles below are written in. A literal's text is
+    /// kept, so a call spelt in a string is found too.
+    fn product_text(source: &str) -> String {
+        text(&compact(&without_test_items(&lex(source))))
+    }
+
+    /// Every `.rs` file under the crate's directory `dir`, as its path from
+    /// the crate (with `/`) and its [`product_text`]; none when `dir` does
+    /// not exist.
+    fn product_texts_under(dir: &str) -> Vec<(String, String)> {
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut pending = vec![crate_dir.join(dir)];
+        let mut files = Vec::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let shown = path.strip_prefix(crate_dir).unwrap().to_string_lossy();
+                let source = std::fs::read_to_string(&path).unwrap();
+                files.push((shown.replace('\\', "/"), product_text(&source)));
+            }
+        }
+        files
+    }
+
+    /// The crate's product files under `src`, as `product_sources` walks
+    /// them (whole test files left out), each named `src/<path>` with its
+    /// [`product_text`].
+    fn app_product_texts() -> Vec<(String, String)> {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        sources_under(&src, "src/")
+            .into_iter()
+            .map(|(shown, source)| (shown, product_text(&source)))
+            .collect()
+    }
+
+    /// Each file of `files` (name, text) in which `needle` occurs, with
+    /// how often, sorted by name.
+    fn occurrences(files: &[(String, String)], needle: &str) -> Vec<(String, usize)> {
         let mut found: Vec<(String, usize)> = files
             .iter()
-            .filter_map(|(path, text)| {
+            .filter_map(|(name, text)| {
                 let count = text.matches(needle).count();
-                let shown = path.strip_prefix(root).unwrap_or(path);
-                let shown = shown.to_string_lossy().replace('\\', "/");
-                (count > 0).then_some((shown, count))
+                (count > 0).then(|| (name.clone(), count))
             })
             .collect();
         found.sort();
@@ -2635,22 +2670,35 @@ mod tests {
             .collect()
     }
 
-    /// The workspace's root `Cargo.toml` and every `crates/*/Cargo.toml`,
-    /// as a name and the text.
+    /// The workspace's root `Cargo.toml` and the manifest of every member
+    /// its `members` names, as a name from the workspace's root and the
+    /// text. An entry ending in `/*` stands for every directory under it
+    /// that holds a `Cargo.toml`; any other entry is the member's path.
     fn workspace_manifests() -> Vec<(String, String)> {
-        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let root = crates.join("../Cargo.toml");
-        let mut manifests = vec![(
-            "Cargo.toml".to_owned(),
-            std::fs::read_to_string(root).unwrap(),
-        )];
-        for entry in std::fs::read_dir(&crates).unwrap() {
-            let manifest = entry.unwrap().path().join("Cargo.toml");
-            if manifest.is_file() {
-                let name = manifest.strip_prefix(&crates).unwrap().to_string_lossy();
-                let name = format!("crates/{}", name.replace('\\', "/"));
-                manifests.push((name, std::fs::read_to_string(&manifest).unwrap()));
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::fs::read_to_string(workspace.join("Cargo.toml")).unwrap();
+        let table: toml::Table = root.parse().unwrap();
+        let members = table["workspace"]["members"].as_array().unwrap();
+        let mut dirs = Vec::new();
+        for member in members {
+            let member = member.as_str().unwrap();
+            let Some(parent) = member.strip_suffix("/*") else {
+                dirs.push(member.to_owned());
+                continue;
+            };
+            for entry in std::fs::read_dir(workspace.join(parent)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.join("Cargo.toml").is_file() {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    dirs.push(format!("{parent}/{name}"));
+                }
             }
+        }
+        let mut manifests = vec![("Cargo.toml".to_owned(), root.clone())];
+        for dir in dirs {
+            let name = format!("{dir}/Cargo.toml");
+            let text = std::fs::read_to_string(workspace.join(&name)).unwrap();
+            manifests.push((name, text));
         }
         manifests
     }
@@ -2660,11 +2708,15 @@ mod tests {
     /// product code asks for pixels, builds or names a `Shot` beside its
     /// declaration, and only the development example sets one. eframe's
     /// `__screenshot` feature (a picture saved to a path from the
-    /// environment) is named in no manifest. Product files through
-    /// [`compact_sources_outside_tests`].
+    /// environment) is named in no workspace manifest. Every file through
+    /// [`product_text`].
     #[test]
     fn the_windows_picture_has_one_way_out() {
-        let src = compact_sources_outside_tests(&["src"]);
+        let src = app_product_texts();
+        // Files with a `#[cfg(test)]` item before product code are read.
+        for read in ["src/platform/mod.rs", "src/window/mod.rs", "src/lib.rs"] {
+            assert!(src.iter().any(|(name, _)| name == read), "{read}");
+        }
         let app = vec![("src/window/app.rs".to_owned(), 1)];
         assert_eq!(occurrences(&src, "ViewportCommand::Screenshot"), app);
         assert_eq!(occurrences(&src, "ScreenshotCallback"), app);
@@ -2674,18 +2726,28 @@ mod tests {
         for needle in none.into_iter().chain(["read_screen_rgb", "copy_image"]) {
             assert_eq!(occurrences(&src, needle), Vec::new(), "{needle}");
         }
-        let others = compact_sources_outside_tests(&["examples", "tests"]);
-        for needle in ["Shot{", "Shot::", "shot:Some"] {
-            for (path, _) in occurrences(&others, needle) {
-                assert_eq!(path, "examples/fake_video.rs", "{needle}");
+        let others: Vec<_> = ["examples", "tests", "benches"]
+            .into_iter()
+            .flat_map(product_texts_under)
+            .collect();
+        for read in ["examples/replay_measure/main.rs", "benches/preview.rs"] {
+            assert!(others.iter().any(|(name, _)| name == read), "{read}");
+        }
+        let example = vec![("examples/fake_video.rs".to_owned(), 1)];
+        assert_eq!(occurrences(&others, "Shot{"), example);
+        for needle in ["Shot::", "shot:Some"] {
+            for (name, _) in occurrences(&others, needle) {
+                assert_eq!(name, "examples/fake_video.rs", "{needle}");
             }
         }
         let manifests = workspace_manifests();
-        assert!(
-            manifests
-                .iter()
-                .any(|(name, _)| name == "crates/garim-app/Cargo.toml")
-        );
+        let names: Vec<&str> = manifests.iter().map(|(name, _)| name.as_str()).collect();
+        for member in [
+            "crates/garim-app/Cargo.toml",
+            "platform/linux/garim-camera-helper/Cargo.toml",
+        ] {
+            assert!(names.contains(&member), "{member} in {names:?}");
+        }
         assert_eq!(
             manifests_naming(&manifests, "__screenshot"),
             Vec::<String>::new()
