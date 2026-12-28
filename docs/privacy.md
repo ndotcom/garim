@@ -32,14 +32,14 @@ system's certificate checks that any secure request makes):
   computer beyond what any web request carries (your address, as GitHub
   sees it). On macOS, and on Windows in a release installed by its setup
   program, Garim asks by itself about once a day, and 30 seconds after it
-  starts, while **Automatic update** is on in Settings; it is on by default
+  starts, while **Automatic updates** is on in Settings; it is on by default
   and can be switched off there. On macOS, a Garim that a program started
   by opening Garim Camera asks nothing until you open its window. On Linux, and in
   any other copy on Windows, Garim asks only when you press **Check now**.
 - **The update's download.** On macOS and Windows, when a newer version is
   found, Garim fetches the one file that the verified release file names,
   from the same GitHub release: when you press **Install now**, or by
-  itself while **Automatic update** is on (on macOS; on Windows in a
+  itself while **Automatic updates** is on (on macOS; on Windows in a
   release installed by its setup program, where Garim then says so for 8
   seconds when its window is next opened and starts that setup program).
   Nothing is downloaded on Linux.
