@@ -62,6 +62,9 @@ settings-language-system = Follow the system language
 language-name-en = English
 language-name-ko = 한국어
 language-name-de = Deutsch
+language-name-es = Español
+language-name-fr = Français
+language-name-pt-br = Português (Brasil)
 # draft (A4-6): not yet confirmed by the maintainer
 settings-language-note = Changes the next time Garim opens.
 # 자동 업데이트 (ADR-0029), shown on macOS and Windows (not on Linux).

@@ -274,8 +274,12 @@ extension_text='Fixture extension text.'
 plutil -replace NSSystemExtensionUsageDescription -string "$extension_text" \
     "$good/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist"
 i18n=$tmp/i18n
-mkdir -p "$i18n/en"
+mkdir -p "$i18n/en" "$i18n/ko"
 printf '# A fixture.\nextension-usage-description = %s\n' "$extension_text" >"$i18n/en/macos-extension.ftl"
+# The languages the fixture bundle carries, by the directories that hold a
+# macos.ftl (scripts/languages.sh); the texts are not compared by the check.
+printf 'camera-usage-description = Fixture camera text.\n' >"$i18n/en/macos.ftl"
+printf 'camera-usage-description = Fixture camera text, Korean.\n' >"$i18n/ko/macos.ftl"
 # The camera usage description, written directly (not by usage-string.sh):
 # the plist's value equals the English file's.
 plutil -insert NSCameraUsageDescription -string 'Fixture camera text.' "$good/Contents/Info.plist"
@@ -571,15 +575,65 @@ rm -r "$app/Contents/Resources/en.lproj" "$app/Contents/Resources/ko.lproj"
 run_check
 verdict the_usage_key_without_localizations_fails 1 'check-bundle: usage:'
 
+# With --i18n the localisations are exactly the languages of the i18n
+# directory (scripts/languages.sh); en.lproj is required with or without it.
 fresh a_missing_korean_localization_fails
 rm -r "$app/Contents/Resources/ko.lproj"
-run_check
-verdict a_missing_korean_localization_fails 1 'check-bundle: usage:'
+run_check --i18n "$i18n"
+verdict a_missing_korean_localization_fails 1 \
+    'check-bundle: usage: Contents/Resources lacks ko.lproj, which i18n/ko calls for'
 
-fresh an_extra_french_localization_fails
-cp -R "$app/Contents/Resources/en.lproj" "$app/Contents/Resources/fr.lproj"
+fresh an_extra_localization_fails
+cp -R "$app/Contents/Resources/en.lproj" "$app/Contents/Resources/qaa.lproj"
+run_check --i18n "$i18n"
+verdict an_extra_localization_fails 1 \
+    'check-bundle: usage: Contents/Resources/qaa.lproj is a folder no directory of i18n names'
+
+# A newline in a folder's name is no separator between names, and the
+# message stays on one line, the name escaped.
+fresh a_localization_named_with_a_newline_fails_usage
+write_strings "$app/Contents/Resources/ko"$'\n'"en.lproj/InfoPlist.strings" 'Fixture camera text, Korean.'
+run_check --i18n "$i18n"
+! grep -q '^en\.lproj' <<<"$out" || status=999
+verdict a_localization_named_with_a_newline_fails_usage 1 \
+    "check-bundle: usage: \$'Contents/Resources/ko\\nen.lproj' is a folder no directory of i18n names"
+
+# A folder spelt in another letter case is not en.lproj (a two-step rename,
+# for a case-insensitive volume).
+fresh a_localization_spelt_in_another_case_fails
+mv "$app/Contents/Resources/en.lproj" "$app/Contents/Resources/en-renamed"
+mv "$app/Contents/Resources/en-renamed" "$app/Contents/Resources/en.LPROJ"
+run_check --i18n "$i18n"
+verdict a_localization_spelt_in_another_case_fails 1 \
+    'check-bundle: usage: Contents/Resources lacks en.lproj, which i18n/en calls for' \
+    'check-bundle: usage: Contents/Resources must hold en.lproj'
+
+fresh a_third_language_with_its_localization_passes
+cp -R "$i18n" "$tmp/third-i18n"
+mkdir "$tmp/third-i18n/qaa"
+printf 'camera-usage-description = A third language.\n' >"$tmp/third-i18n/qaa/macos.ftl"
+write_strings "$app/Contents/Resources/qaa.lproj/InfoPlist.strings" 'A third language.'
+run_check --i18n "$tmp/third-i18n"
+verdict a_third_language_with_its_localization_passes 0 '!check-bundle: usage:'
+
+fresh without_i18n_the_localizations_are_not_compared
+rm -r "$app/Contents/Resources/ko.lproj"
 run_check
-verdict an_extra_french_localization_fails 1 'check-bundle: usage:'
+verdict without_i18n_the_localizations_are_not_compared 0 '!check-bundle: usage:' \
+    'check-bundle: note: usage: the localisations are not compared with the i18n directories (no --i18n)'
+
+fresh a_bundle_without_english_fails
+rm -r "$app/Contents/Resources/en.lproj"
+run_check
+verdict a_bundle_without_english_fails 1 'check-bundle: usage: Contents/Resources must hold en.lproj'
+
+# Every localisation is held to the one form, not only en and ko.
+fresh an_extra_localization_is_still_held_to_the_form
+write_strings "$app/Contents/Resources/qaa.lproj/InfoPlist.strings" 'A third language.'
+echo 'fixture' >"$app/Contents/Resources/qaa.lproj/InfoPlist.stringsdict"
+run_check
+verdict an_extra_localization_is_still_held_to_the_form 1 \
+    'check-bundle: usage: Contents/Resources/qaa.lproj must hold only InfoPlist.strings; it holds 2 entries'
 
 fresh a_strings_file_that_does_not_lint_fails
 echo '"NSCameraUsageDescription" = "unterminated' >"$app/Contents/Resources/ko.lproj/InfoPlist.strings"
@@ -699,14 +753,18 @@ printf 'extension-usage-description = A { $name }\n' >"$tmp/refused-i18n/en/maco
 run_check --i18n "$tmp/refused-i18n"
 verdict a_fluent_file_the_reader_refuses_fails_usage_and_the_rest_runs 1 \
     "check-bundle: usage: usage-string.sh: $tmp/refused-i18n/en/macos-extension.ftl: the text holds { or }" \
-    '!check-bundle: usage: check-bundle' "!$extension_unlike" "$last_note"
+    "check-bundle: usage: languages.sh: $tmp/refused-i18n/en/macos.ftl: missing or not a regular file" \
+    '!check-bundle: usage: check-bundle' "!$extension_unlike" '!lacks' '!a folder no directory of i18n names' \
+    "$last_note"
 
 fresh an_i18n_directory_without_the_extension_file_fails_usage
 rm "$app/Contents/Resources/licenses/SOURCE.txt"
 mkdir -p "$tmp/empty-i18n"
 run_check --i18n "$tmp/empty-i18n"
 verdict an_i18n_directory_without_the_extension_file_fails_usage 1 \
-    "check-bundle: usage: usage-string.sh: $tmp/empty-i18n/en/macos-extension.ftl: cannot be read" "$last_note"
+    "check-bundle: usage: usage-string.sh: $tmp/empty-i18n/en/macos-extension.ftl: cannot be read" \
+    "check-bundle: usage: languages.sh: $tmp/empty-i18n: no en" '!lacks' '!a folder no directory of i18n names' \
+    "$last_note"
 
 fresh a_bundle_without_an_extension_fails_and_the_rest_runs
 rm "$app/Contents/Resources/licenses/SOURCE.txt"
@@ -2034,13 +2092,26 @@ usage_value() { plutil -extract NSCameraUsageDescription raw -o - "$1" 2>&1; }
 assembled=$tmp/HostBundle/Garim.app
 status=0
 out=""
-for language in en ko; do
+repository_languages=$("$scripts/languages.sh" "$repository/i18n") || status=999
+while IFS= read -r language; do
     [[ -n $(fluent_text "$language") ]] || status=999
     [[ $(usage_value "$assembled/Contents/Resources/$language.lproj/InfoPlist.strings") == "$(fluent_text "$language")" ]] ||
         status=999
-done
+done <<<"$repository_languages"
+# The bundle's localisations are exactly the listed languages.
+assembled_languages=$(cd "$assembled/Contents/Resources" && for d in *.lproj; do printf '%s\n' "${d%.lproj}"; done |
+    LC_ALL=C sort)
+[[ -n $repository_languages && $assembled_languages == "$repository_languages" ]] || status=999
 [[ $(usage_value "$assembled/Contents/Info.plist") == "$(fluent_text en)" ]] || status=999
 verdict the_assembled_bundle_holds_the_ftl_texts 0
+
+status=0
+out=$bundle_log
+usage_logs=()
+while IFS= read -r language; do
+    usage_logs+=("bundle-host: $(shasum -a 256 "$repository/i18n/$language/macos.ftl")")
+done <<<"$repository_languages"
+verdict bundle_host_logs_every_usage_file 0 "${usage_logs[@]}"
 
 # The extension's usage text: the message's text in the repository's file,
 # read here with sed, set in the host bundle's copy of the extension; the
@@ -2101,14 +2172,46 @@ verdict bundle_host_fails_when_the_extension_file_holds_another_message 1 \
     "usage-string.sh: $fake/i18n/en/macos-extension.ftl: line 1: a line the extractor does not read" \
     '!bundle-host: assembled'
 
+# The languages are the fake repository's i18n directories. Each one's text
+# is read before the old bundle is removed, and a third language gets its
+# folder. The extension's file is valid again from here on.
+cp "$repository/i18n/en/macos-extension.ftl" "$fake/i18n/en/macos-extension.ftl"
+fake_app=$tmp/fake-out/HostBundle/Garim.app
+: >"$fake_app/marker"
+mkdir "$fake/i18n/qaa"
+printf 'camera-usage-description = a {b}\n' >"$fake/i18n/qaa/macos.ftl"
+run_fake_bundle
+[[ -f $fake_app/marker ]] || status=999
+verdict bundle_host_fails_on_a_refused_usage_text_before_it_removes_the_old_bundle 1 \
+    "usage-string.sh: $fake/i18n/qaa/macos.ftl:" '!bundle-host: assembled'
+
+printf 'camera-usage-description = A third language.\n' >"$fake/i18n/qaa/macos.ftl"
+run_fake_bundle
+[[ $status -ne 0 || $(usage_value "$fake_app/Contents/Resources/qaa.lproj/InfoPlist.strings") == 'A third language.' ]] ||
+    status=999
+verdict bundle_host_carries_a_third_language 0 'bundle-host: assembled'
+rm -r "$fake/i18n/qaa"
+
+mkdir -p "$fake_app"
+: >"$fake_app/marker"
+mkdir "$fake/i18n/qab"
+run_fake_bundle
+[[ -f $fake_app/marker ]] || status=999
+verdict bundle_host_fails_on_a_language_without_its_usage_file 1 "languages.sh: $fake/i18n/qab" \
+    '!bundle-host: assembled'
+rmdir "$fake/i18n/qab"
+
 # Which localisation CoreFoundation picks for a system language, and the
 # text it holds. Fails, never skips, when swift cannot run.
 status=0
 out=$(xcrun swift "$scripts/tests/localization.swift" "$assembled" 2>&1) || status=$?
+# The de rows hold while the repository ships German; qaa is a language no
+# bundle carries, which falls back to English.
 expected=$(printf '%s\t%s\t%s\n' ko-KR ko "$(fluent_text ko)" ko ko "$(fluent_text ko)" \
-    en-US en "$(fluent_text en)" de-DE en "$(fluent_text en)")
+    en-US en "$(fluent_text en)" de-DE de "$(fluent_text de)" de-AT de "$(fluent_text de)" \
+    qaa en "$(fluent_text en)")
 [[ $status -ne 0 || $out == "$expected" ]] || status=999
-verdict the_bundle_gives_korean_for_a_korean_system 0
+verdict the_bundle_gives_each_system_its_language 0
 
 run_bundle --host "" --runtime-dir "$runtime_dir" --extension "$extension_src" \
     --plist "$host_plist" --agent "$agent_plist" --out "$tmp/HostBundle"
@@ -2252,6 +2355,123 @@ status=0
 out=$(real_notices)
 [[ $out == "$real_notices_before" ]] || status=999
 verdict the_real_models_notices_are_untouched 0
+
+# ---- cases: languages.sh, the list of the bundle's languages ---------------
+
+languages=$scripts/languages.sh
+language_root=$tmp/languages
+# run_languages [arguments...]: $listed is what it printed on stdout, $out
+# what it printed on stderr.
+run_languages() {
+    status=0
+    listed=$("$languages" "$@" 2>"$tmp/languages.err") || status=$?
+    out=$(cat "$tmp/languages.err")
+}
+# language_tree <name> [tag...]: $language_root/<name> holding <tag>/macos.ftl
+# for each tag; $tree is its path.
+language_tree() {
+    local tag
+    tree=$language_root/$1
+    shift
+    mkdir -p "$tree"
+    for tag; do
+        mkdir -p "$tree/$tag"
+        echo 'camera-usage-description = Text.' >"$tree/$tag/macos.ftl"
+    done
+}
+# languages_fail <case> <directory> <message>: refused with exit 1 and the
+# message on stderr, nothing on stdout.
+languages_fail() {
+    run_languages "$2"
+    [[ -z $listed ]] || status=999
+    verdict "$1" 1 "$3"
+}
+
+run_languages "$repository/i18n"
+expected=$(cd "$repository/i18n" && for d in */; do printf '%s\n' "${d%/}"; done | LC_ALL=C sort)
+if [[ -z $expected || $listed != "$expected" ]] || ! grep -qx en <<<"$listed"; then status=999; fi
+verdict languages_lists_the_repositorys_directories 0
+
+language_tree script-region en sr-Latn pt-BR zh-Hant-TW
+run_languages "$tree"
+[[ $listed == $'en\npt-BR\nsr-Latn\nzh-Hant-TW' ]] || status=999
+verdict languages_accepts_script_and_region 0
+
+language_tree no-ftl en ko
+rm "$tree/ko/macos.ftl"
+languages_fail languages_refuses_a_directory_without_macos_ftl "$tree" \
+    "languages.sh: $tree/ko/macos.ftl: missing or not a regular file"
+
+language_tree linked-dir en
+language_tree linked-dir-target ko
+ln -s "$language_root/linked-dir-target/ko" "$language_root/linked-dir/ko"
+tree=$language_root/linked-dir
+languages_fail languages_refuses_a_linked_directory "$tree" "languages.sh: $tree/ko: a symbolic link"
+
+language_tree linked-ftl en ko
+rm "$tree/ko/macos.ftl"
+ln -s ../en/macos.ftl "$tree/ko/macos.ftl"
+languages_fail languages_refuses_a_linked_macos_ftl "$tree" \
+    "languages.sh: $tree/ko/macos.ftl: missing or not a regular file"
+
+language_tree linked-root-target en ko
+ln -s "$tree" "$language_root/linked-root"
+run_languages "$language_root/linked-root"
+[[ $listed == $'en\nko' ]] || status=999
+verdict languages_reads_a_linked_root 0
+
+# Each tree holds only the refused name (a case-insensitive volume would
+# take EN and en for one directory); its entry is refused before English is
+# looked for.
+i=0
+for name in EN en_US zh-hans pt-br Base x-foo en- es-419 'a b'; do
+    i=$((i + 1))
+    language_tree "no-tag-$i" "$name"
+    languages_fail "languages_refuses_a_name_that_is_no_tag ($name)" "$tree" \
+        "languages.sh: $tree/$name: not a language tag Garim's bundle can carry"
+done
+# A name with a newline: the message is matched from where its name ends.
+language_tree no-tag-newline $'en\nx'
+languages_fail languages_refuses_a_name_that_is_no_tag_with_a_newline "$tree" \
+    ": not a language tag Garim's bundle can carry"
+
+language_tree plain-file en
+echo 'fixture' >"$tree/README"
+languages_fail languages_refuses_a_plain_file "$tree" "languages.sh: $tree/README: not a directory"
+
+language_tree hidden-file en
+echo 'fixture' >"$tree/.DS_Store"
+run_languages "$tree"
+[[ $listed == en ]] || status=999
+verdict languages_skips_a_hidden_file 0
+
+for name in .git ..hidden; do
+    language_tree "hidden-dir$name" en
+    mkdir "$tree/$name"
+    languages_fail "languages_refuses_a_hidden_directory ($name)" "$tree" \
+        "languages.sh: $tree/$name: a hidden entry that is not a plain file"
+done
+
+language_tree no-english ko de
+languages_fail languages_refuses_an_i18n_without_english "$tree" "languages.sh: $tree: no en"
+
+languages_fail languages_refuses_a_missing_directory "$language_root/no-such" \
+    "languages.sh: $language_root/no-such: cannot be read"
+
+language_tree unlisted en
+chmod 000 "$tree"
+languages_fail languages_refuses_a_directory_it_cannot_list "$tree" "languages.sh: $tree: cannot be read"
+chmod 755 "$tree"
+
+run_languages
+[[ -z $listed ]] || status=999
+verdict "languages_bad_usage_is_64 (no argument)" 64 'usage:'
+run_languages "$tree" "$tree"
+[[ -z $listed ]] || status=999
+verdict "languages_bad_usage_is_64 (two)" 64 'usage:'
+run_languages ""
+[[ -z $listed ]] || status=999
+verdict "languages_bad_usage_is_64 (empty)" 64 'usage:'
 
 # ---- cases: usage-string.sh, the reader of the usage description ---------
 

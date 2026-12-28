@@ -7500,6 +7500,11 @@ fn wheel(points: f32) -> Vec<Event> {
         tokens::size::WINDOW_WIDTH / 2.0,
         tokens::WINDOW_HEIGHT / 2.0,
     );
+    wheel_over(over, points)
+}
+
+/// The mouse wheel with the pointer at `over`, `points` up.
+fn wheel_over(over: Pos2, points: f32) -> Vec<Event> {
     vec![
         Event::PointerMoved(over),
         Event::MouseWheel {
@@ -7731,10 +7736,49 @@ fn open_language_by_click(ctx: &egui::Context, app: &mut App) -> Tree {
 /// `id`.
 fn choose_language(ctx: &egui::Context, app: &mut App, id: &str) {
     let name = app.strings.label(id);
-    let tree = open_language_by_click(ctx, app);
-    let (_, row) = node_of(&tree, Role::ListBoxOption, &name).unwrap_or_else(|| panic!("no {id}"));
-    click(ctx, bounds(row).center(), |ui| app.both(ui));
+    open_language_by_click(ctx, app);
+    let row = wheel_list_until_option_inside(ctx, app, &name);
+    click(ctx, row.center(), |ui| app.both(ui));
     assert!(!language_open(ctx), "the list stayed open after {id}");
+}
+
+/// Turns the mouse wheel over the open list until its option named `name`
+/// lies inside the part of the list that is shown (the list shows fewer
+/// rows than it may hold), then lets it come to rest; the option's bounds
+/// at rest. Panics unless it rests inside.
+fn wheel_list_until_option_inside(ctx: &egui::Context, app: &mut App, name: &str) -> Rect {
+    let place = |app: &mut App| {
+        let tree = pass_of(ctx, app);
+        let list = bounds(tree.of_role(Role::ListBox).expect("no open list"));
+        let (_, row) =
+            node_of(&tree, Role::ListBoxOption, name).unwrap_or_else(|| panic!("no {name}"));
+        (list, bounds(row))
+    };
+    for _ in 0..20 {
+        let (list, row) = place(app);
+        if list.contains_rect(row) {
+            break;
+        }
+        // Up to an option above the shown part, down to one below it.
+        let points = if row.top() < list.top() {
+            120.0
+        } else {
+            -120.0
+        };
+        frame(ctx, wheel_over(list.center(), points), |ui| app.both(ui));
+    }
+    // egui spreads a wheel's scroll over the passes after it.
+    let mut last = place(app);
+    for _ in 0..60 {
+        let now = place(app);
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    let (list, row) = last;
+    assert!(list.contains_rect(row), "{name}: {row:?} outside {list:?}");
+    row
 }
 
 /// Scrolls the radio item named by the message `id` into view and clicks it.
@@ -17607,6 +17651,7 @@ fn a_disabled_check_button_keeps_the_focus_and_an_accessibility_click_asks_nothi
 
 #[test]
 fn each_result_shows_its_line() {
+    let mut named_kinds = Vec::new();
     for locale in Locale::SHIPPED {
         for system in SYSTEMS {
             let (ctx, mut app, script) = version_updating(system, locale, UpdateState::Idle);
@@ -17625,7 +17670,9 @@ fn each_result_shows_its_line() {
                 if let UpdateState::Failed(kind) = answer {
                     let kind = format!("{kind:?}").to_lowercase();
                     for text in tree.texts() {
-                        assert!(!text.to_lowercase().contains(&kind), "{text}");
+                        if names_word(&text, &kind) {
+                            named_kinds.push(format!("{locale:?} {system:?} {kind}: {text}"));
+                        }
                     }
                 }
             }
@@ -17633,6 +17680,26 @@ fn each_result_shows_its_line() {
             assert!(newer_text.contains("0.2.0") && newer_text.contains("2026-12-31"));
         }
     }
+    named_kinds.dedup();
+    assert!(named_kinds.is_empty(), "{named_kinds:#?}");
+}
+
+/// Whether `text`, lower-cased and split at every character that is not
+/// alphabetic, holds `word` (lower case) as one whole word: a failure kind's
+/// internal name inside a longer word of a translation (French
+/// "informations" holds "format") is not that name.
+fn names_word(text: &str, word: &str) -> bool {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphabetic())
+        .any(|each| each == word)
+}
+
+#[test]
+fn a_kinds_name_counts_only_as_a_whole_word() {
+    assert!(!names_word("informations de mise à jour", "format"));
+    assert!(names_word("bad format here", "format"));
+    assert!(names_word("TooOldToRead: x", "toooldtoread"));
+    assert!(names_word("Format.", "format"));
 }
 
 /// Whether a check that failed for `kind` read a file a key verified and
@@ -28739,7 +28806,11 @@ fn the_releases_row_shows_its_name_and_address_whole_in_every_language() {
             } else if names[0].galley.rows.len() != 1 || names[0].galley.elided {
                 let rows = names[0].galley.rows.len();
                 let elided = names[0].galley.elided;
-                failures.push(format!("{case}: {name}: {rows} rows, elided {elided}"));
+                let whole = crate::window::test_support::whole_width(&names[0].galley);
+                let room = names[0].galley.job.wrap.max_width;
+                failures.push(format!(
+                    "{case}: {name}: {rows} rows, elided {elided}, whole {whole:.1} pt, laid out to {room:.1} pt"
+                ));
             }
             if addresses.len() != 1 {
                 failures.push(format!("{case}: address painted {} times", addresses.len()));

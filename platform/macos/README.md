@@ -250,8 +250,15 @@ library may fail, or something may fail later.
 
 The bundle carries the camera usage description, the text macOS shows when
 Garim asks for the camera: `NSCameraUsageDescription` in the plist (the
-English text) and in `Contents/Resources/en.lproj/InfoPlist.strings` and
-`Contents/Resources/ko.lproj/InfoPlist.strings`. The text comes from
+English text) and in one `Contents/Resources/<tag>.lproj/InfoPlist.strings`
+per directory of `i18n/`, as `scripts/languages.sh` lists them. The folder
+is named by the directory's tag unchanged, which is Apple's form for a
+localisation folder (BCP 47 with hyphens: `pt-BR`, `zh-Hans`, `zh-Hant`);
+`languages.sh` accepts a language, an optional script and an optional
+region in that letter case, requires `en` and a `macos.ftl` in every
+directory, and refuses a link, a plain file or a hidden directory directly
+under `i18n/`, so a language added without its `macos.ftl` fails the
+assembly. The text comes from
 `i18n/<language>/macos.ftl`; `bundle-host.sh` reads it with
 `scripts/usage-string.sh`, which accepts only comment lines, blank lines
 and the one message on one line, and fails the assembly on anything else.
@@ -259,18 +266,26 @@ It also refuses a text holding `{`, `}`, a control character, a bidi
 control (U+202A-202E, U+2066-2069) or a zero-width space (U+200B): a guard
 against the known reordering trick and against accidents, not a filter for
 every invisible character; the wording itself is read by people before it
-is merged. `check-bundle.sh` requires exactly this key, these two
-languages and the plist's text equal to the English one. Two limits:
+is merged. `check-bundle.sh` requires exactly this key, `en.lproj`, the
+plist's text equal to the English one, every `.lproj` in the one form, and,
+with `--i18n`, exactly the set of folders `languages.sh` lists. Two limits:
 
-- That the permission prompt shows the Korean text on a Korean system is
-  not proven without a real prompt. What is tested is that CoreFoundation
-  picks `ko.lproj` for `ko-KR` and `ko` on this bundle, and `en.lproj` for
-  `en-US` and `de-DE`.
+- That the permission prompt shows a language's text on a system in that
+  language is not proven without a real prompt. What is tested is
+  CoreFoundation's choice on this bundle for a few preferences: `ko.lproj`
+  for `ko-KR` and `ko`, `en.lproj` for `en-US` and for a language the
+  bundle does not carry, `de.lproj` for `de-DE` and `de-AT`. Measured once
+  on macOS 26 for tags planned for `i18n/`: `pt-PT` and `pt` give
+  `pt-BR`; `zh-CN`, `zh-SG` and `zh` give `zh-Hans`; `zh-TW`, `zh-HK` and
+  `zh-MO` give `zh-Hant`.
 - The prompt, and the text macOS draws for the app (the application menu,
-  system dialogs), follow the language macOS chooses for the bundle (the
-  system's language order, or the app's language in System Settings), not
-  Garim's own language setting. With `ko.lproj` present, that text is
-  Korean on a Korean system whatever Garim's setting says.
+  the open panel, alerts' buttons) and the app's language list in System
+  Settings, follow macOS's own choice among the bundle's folders over the
+  user's ordered languages (or the app's language set in System Settings),
+  not Garim's own language setting and not the language Garim's window
+  chooses. Nothing in Garim's code chooses among the folders, and nothing
+  is to be added for it; so a language added to `i18n/` also turns that
+  system text into that language on a system in it.
 
 The extension's usage description (what System Settings shows where it
 lists camera extensions) is English only: `bundle-host.sh` sets
