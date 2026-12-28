@@ -5,7 +5,9 @@ They are never packaged with Garim, and they are **not under
 GPL-3.0-or-later**: the pictures that show a person are made from a stock
 photograph and carry its terms, below. The person shown is from that stock
 photograph and is not a user of Garim. The original photograph is not in
-this repository; only pictures of Garim's window made from it are.
+this repository; only pictures of Garim's window made from it are. The
+parts of a picture that come from Garim and its bundled assets keep their
+own licences.
 
 ## The photograph
 
@@ -46,9 +48,10 @@ ffmpeg -loglevel error -y -i B1-unsplash-cgwnTI9Hokw-woman-talking-to-camera.jpg
 ```
 
 Each picture is Garim's own window, saved by the development example
-`fake_video` with `--shot` (a release build; commit aa869b97, which is main
-at 6ebe3527 plus the example's own change: no product file differs from
-main). The still was fed to the real pipeline as a camera would be: the
+`fake_video` with `--shot` (a release build of Garim before 0.1.0: main at
+6ebe3527, after 0.0.12, plus the example's own change that feeds a still,
+commit aa869b97 on the branch `feat/example-picture-face`; no product file
+differs from main). The still was fed to the real pipeline as a camera would be: the
 bundled face detector, the landmark model, the covers and the background
 model drew what the window shows. Each file is 840 x 1176 pixels. In every
 picture the face is covered.
@@ -65,7 +68,7 @@ every run had `ORT_DISABLE_TELEMETRY=1 ORT_RUNNING_UNIT_TESTS=1` set.
 | `main-mask-en.png`, `main-mask-ko.png` | Mask (first shape, white) | `fake_video mask --face picture <B1> --onnxruntime <ort> --language en\|ko --theme light --shot <file>` |
 | `main-mosaic-en.png`, `main-mosaic-ko.png` | Mosaic | `fake_video mosaic --face picture <B1> --onnxruntime <ort> --language en\|ko --theme light --shot <file>` |
 | `main-emoji-en.png`, `main-emoji-ko.png` | Emoji | `fake_video emoji --face picture <B1> --onnxruntime <ort> --language en\|ko --theme light --shot <file>` |
-| `main-background-en.png`, `main-background-ko.png` | Mask, with a bundled background picture (`assets/backgrounds/`, ADR-0031) | `fake_video mask --face picture <B1> --onnxruntime <ort> --background image --language en\|ko --theme light --shot <file>` |
+| `main-background-en.png`, `main-background-ko.png` | Mask, with the bundled background picture `assets/backgrounds/warm-living.jpg` (ADR-0031) | `fake_video mask --face picture <B1> --onnxruntime <ort> --background image --language en\|ko --theme light --shot <file>` |
 
 The emoji in `main-emoji-*.png` is Noto Emoji's (Apache-2.0,
 `assets/covers/`), and the window's typeface and icons are the bundled
