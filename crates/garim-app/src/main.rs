@@ -2607,13 +2607,29 @@ mod tests {
         );
     }
 
-    /// `source`'s product code as the repository's scanner reads it
-    /// (comments and the items marked exactly `#[cfg(test)]` removed,
-    /// wherever they stand), with whitespace outside literals removed:
-    /// the form the needles below are written in. A literal's text is
+    /// `source`'s product code as the repository's scanner reads it, with
+    /// whitespace outside literals removed: the form the needles below are
+    /// written in. The scanner removes comments and each item marked
+    /// exactly `#[cfg(test)]` at an item position, wherever in the file it
+    /// stands; anything it cannot measure stays and is read as product
+    /// code, which can only make a guard stricter. A literal's text is
     /// kept, so a call spelt in a string is found too.
     fn product_text(source: &str) -> String {
         text(&compact(&without_test_items(&lex(source))))
+    }
+
+    /// A file is read on past a test item: product code after it is kept,
+    /// and only the item itself is dropped.
+    #[test]
+    fn product_text_reads_past_a_test_item() {
+        let source = concat!(
+            "fn a() {}\n#[cfg(test)]\nfn t() { hidden_in_test(); }\n",
+            "fn late() { request_screenshot(); }\n"
+        );
+        let read = product_text(source);
+        assert!(read.contains("fna(){}"), "{read}");
+        assert!(read.contains("request_screenshot"), "{read}");
+        assert!(!read.contains("hidden_in_test"), "{read}");
     }
 
     /// Every `.rs` file under the crate's directory `dir`, as its path from

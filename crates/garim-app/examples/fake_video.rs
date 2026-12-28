@@ -831,7 +831,8 @@ fn write_png(path: &Path, image: &egui::ColorImage) -> io::Result<()> {
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let written = encode_png(file, width, height, image);
     if written.is_err() {
-        // This run made the file, so removing it touches nothing else's.
+        // The path is the one this call created its file at, in a
+        // directory the user named for this picture.
         let _ = fs::remove_file(path);
     }
     written
