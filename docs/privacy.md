@@ -13,9 +13,10 @@ the program are reviewed.
 
 Garim finds where a face is in the camera picture so that it can draw a
 cover over it. It does not recognise whose face it is: it computes, stores,
-compares and sends no identity data. To keep the cover on, Garim remembers
-for a few seconds, in memory only, where a face was; it never keeps what a
-face looks like, writes it down or compares it. Garim covers faces for
+compares and sends no identity data. To keep the cover on, Garim
+remembers, in memory only, where a face was, until the camera's picture
+starts anew, and, for up to a minute, the last covered picture it sent; it
+never keeps what a face looks like, writes it down or compares it. Garim covers faces for
 appearance; it is not an anonymity tool.
 
 ## What leaves the computer
@@ -50,8 +51,11 @@ That request follows Microsoft's redirect and Windows' proxy settings,
 which may look up a proxy script on your network, and its certificate
 checks may contact the certificate issuers.
 
-Garim has no telemetry, no crash reporter and no account, and it switches
-off core dumps when it starts.
+Garim has no telemetry, no crash reporter and no account. When it starts
+it switches off core dumps (on Windows, it keeps its memory out of the
+system's error reports); a crash report made by the system itself may
+still hold part of Garim's memory and is handled by your system's own
+settings.
 
 ## What is kept on the computer
 
@@ -68,8 +72,10 @@ off core dumps when it starts.
   copy of that bundled model in Garim's cache folder. It holds the model
   and nothing of yours. Apple's runtime keeps a cache of its own for the
   same compiled model. Neither is removed when Garim is dragged to the bin.
-- Garim writes no log file; its log lines go to the standard error stream
-  and never hold a picture.
+- Garim writes no log file. Its log lines go to the standard error
+  stream; the camera extension's lines (macOS) go to the system log, and
+  the camera filter's (Windows) to the debugger output. None holds a
+  picture.
 - On Linux, if you switch on the setting that lets a program's use of Garim
   Camera start Garim, one autostart entry.
 
