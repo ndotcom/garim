@@ -1236,6 +1236,10 @@ jobs:
       - run: rustup show active-toolchain && cargo --version
       - run: cargo install --locked cbindgen@0.29.4
       - run: platform/windows/scripts/generate_header.sh
+      # The "Garim is not running" picture's array is generated from the
+      # committed PNG and checked in; regenerating it must change nothing.
+      - run: python3 -B platform/windows/scripts/tests/generate_picture_test.py
+      - run: python3 -B platform/windows/scripts/generate_picture.py assets/not-running/not-running.png df81c2b394827da8306f7ff48aa1064518ffacc5764a25b7f152cd184f874b70 platform/windows/src/not_running_picture.inc
       - run: git diff --exit-code
       - run: git ls-files -z 'platform/windows/*.cpp' 'platform/windows/*.h' | xargs -0 clang-format --dry-run --Werror
 

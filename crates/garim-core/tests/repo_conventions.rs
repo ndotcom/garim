@@ -1646,6 +1646,45 @@ fn the_header_check_builds_cbindgen_with_the_runner_images_rust()
     Ok(())
 }
 
+/// The DirectShow filter compiles in the "Garim is not running" picture as
+/// a committed array (`platform/windows/src/not_running_picture.inc`),
+/// generated from the committed PNG. ci.yml's `windows-dshow-format` job
+/// runs the generator's tests and the generator itself before its
+/// `git diff --exit-code`, so an array that differs from what the PNG
+/// gives fails CI. The PNG's hash the generator is given is read here from
+/// the row of `not-running.png` in `assets/not-running/SOURCES.md`, the one
+/// place that records it, so the step cannot check a different picture.
+#[test]
+fn the_not_running_picture_is_regenerated_before_the_diff_check()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sources = repo_lines("assets/not-running/SOURCES.md")?;
+    let hash = sources
+        .iter()
+        .find_map(|l| l.trim_end().strip_prefix("| `not-running.png` | `"))
+        .and_then(|rest| rest.strip_suffix("` |"))
+        .ok_or("SOURCES.md has no `| `not-running.png` | `<sha-256>` |` row")?;
+    let ci = repo_lines(".github/workflows/ci.yml")?;
+    // A job ends at the next line indented by exactly two spaces.
+    let next_job = |l: &str| l.starts_with("  ") && !l.starts_with("   ") && !l.trim().is_empty();
+    let job = block(&ci, "  windows-dshow-format:", next_job);
+    let step = |run: &str| job.iter().position(|l| l.trim() == format!("- run: {run}"));
+    let generate = format!(
+        "python3 -B platform/windows/scripts/generate_picture.py assets/not-running/not-running.png {hash} platform/windows/src/not_running_picture.inc"
+    );
+    let diff = step("git diff --exit-code").ok_or("windows-dshow-format has no git diff step")?;
+    for run in [
+        generate.as_str(),
+        "python3 -B platform/windows/scripts/tests/generate_picture_test.py",
+    ] {
+        let at = step(run).ok_or_else(|| format!("windows-dshow-format has no step `{run}`"))?;
+        assert!(
+            at < diff,
+            "windows-dshow-format runs `{run}` after its git diff step"
+        );
+    }
+    Ok(())
+}
+
 /// The two lines that generate the licence page in `release.yml`: the
 /// plain one, which the archives' job and the Windows setup job each hold
 /// once, and the macOS disk image job's, outside the checkout.

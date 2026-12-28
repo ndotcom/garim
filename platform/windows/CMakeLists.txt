@@ -159,6 +159,8 @@ foreach(name media_types pin connect registration transport_layout
   garim_flags(${name}_test)
   add_test(NAME ${name} COMMAND ${name}_test)
 endforeach()
+# convert_test pins the embedded picture's SHA-256 with the system's CNG.
+target_link_libraries(convert_test PRIVATE bcrypt)
 set_tests_properties(section_check PROPERTIES
   ENVIRONMENT "GARIM_SEEDS_DIR=${GARIM_SEEDS_DIR}")
 # A watchdog: connect_test asks the pin from inside the allocator's Commit,

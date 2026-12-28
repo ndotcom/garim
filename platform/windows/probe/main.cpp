@@ -8,8 +8,10 @@
 // This is where the real-time checks live (they need a clock and a
 // registered filter, so they are not unit tests).
 //
-// --placeholder (the default) runs the passes with no host: every sample
-// must be the neutral frame. --host-frames N starts the test host
+// --placeholder (the default) runs the passes with no host and no readers
+// table: every sample of a running graph must be the "Garim is not running"
+// picture (README.md, "Host absence"); a sample filled while the graph was
+// paused is the neutral frame. --host-frames N starts the test host
 // (`section_host --pattern`, given by --host-exe) for each pass that needs
 // one: per format at least N of its frames, then the passes in which the
 // filter must let go of the section (the name goes when the host exits)
@@ -20,7 +22,11 @@
 // kills. --report-timing prints the checks that depend
 // on the machine's scheduling (cadence, intervals, skipped ticks, distance
 // from stream time, Stop's duration) without failing on them; content and
-// state are judged as always.
+// state are judged as always. With a host, the picture may come before a
+// pass's first host frame (the reader can open before the test host has
+// made its names), and never after one within a pass: every pass is far
+// shorter than the start-up allowance (10 s), which runs from the last
+// host frame.
 //
 // Exit: 0 every pass ok; 1 a pass failed its checks; 2 no Garim Camera
 // device; 3 a COM or graph call failed (the call and its HRESULT are
@@ -63,8 +69,8 @@ enum class Outcome { Ok, Failed, ComError };
 
 constexpr DWORD kTimeoutMs = 20000;
 uint64_t g_frames = 300;
-// 0: no host, every sample the neutral frame. Else the host frames wanted
-// per format.
+// 0: no host, every sample the "not running" picture. Else the host frames
+// wanted per format.
 uint64_t g_host_frames = 0;
 // The test host the probe starts in host mode (section_host.exe).
 const wchar_t *g_host_exe = nullptr;
@@ -331,18 +337,22 @@ bool admits_only_the_stream(IPin *out) {
   return own_ok && out->QueryAccept(&other) == S_FALSE;
 }
 
-// The checks of a streamed pass. `timed`: the graph had a clock, so every
-// sample must carry a start time near stream time.
+// The checks of a streamed pass with no host. `timed`: the graph had a
+// clock, so every sample must carry a start time near stream time.
+// `paused`: the graph was paused, and a sample filled while paused (a thread
+// that had left GetBuffer when Pause came) is the neutral frame, never the
+// picture; every other sample is the picture.
 bool judge(const char *name, const SinkStats &s, uint64_t wanted,
-           REFERENCE_TIME interval, bool timed) {
+           REFERENCE_TIME interval, bool timed, bool paused = false) {
   const double interval_ms = static_cast<double>(interval) / 10000.0;
   const char *why = nullptr;
   if (s.frames < wanted) {
     why = "too few frames in time";
   } else if (s.repeated != 0) {
     why = "repeated ticks";
-  } else if (s.size_bad + s.picture_bad + s.host_frames != 0) {
-    why = "wrong size, or not the neutral frame";
+  } else if (s.size_bad + s.picture_bad + s.host_frames != 0 ||
+             (!paused && s.placeholders != 0) || s.not_running == 0) {
+    why = "wrong size, or not the \"not running\" picture";
   } else if (s.jumped > s.skipped_ticks) {
     why = "more jumps than skipped ticks";
   } else if (!timing_ok(s.skipped_ticks <= (s.frames + 99) / 100)) {
@@ -366,14 +376,16 @@ bool judge(const char *name, const SinkStats &s, uint64_t wanted,
   }
   std::printf("pass %s: %llu frames, interval median %.1f ms (min %.1f, max "
               "%.1f), advanced %llu, repeated %llu, jumped %llu, skipped "
-              "ticks %llu, picture bad %llu, ts lead max %.1f ms lag max %.1f "
-              "ms: %s%s\n",
+              "ticks %llu, not running %llu, neutral %llu, picture bad %llu, "
+              "ts lead max %.1f ms lag max %.1f ms: %s%s\n",
               name, static_cast<unsigned long long>(s.frames),
               s.interval_median_ms, s.interval_min_ms, s.interval_max_ms,
               static_cast<unsigned long long>(s.advanced),
               static_cast<unsigned long long>(s.repeated),
               static_cast<unsigned long long>(s.jumped),
               static_cast<unsigned long long>(s.skipped_ticks),
+              static_cast<unsigned long long>(s.not_running),
+              static_cast<unsigned long long>(s.placeholders),
               static_cast<unsigned long long>(s.picture_bad),
               static_cast<double>(s.lead_max) / 10000.0,
               static_cast<double>(s.lag_max) / 10000.0, why ? "FAILED: " : "ok",
@@ -476,7 +488,7 @@ Outcome pause_pass(IMoniker *moniker) {
               static_cast<unsigned long long>(after_pause - at_pause),
               static_cast<unsigned long>(cant_cue), static_cast<int>(state));
   const bool ok =
-      judge("pause", stats, after_pause + 30, kDefaultInterval, true) &&
+      judge("pause", stats, after_pause + 30, kDefaultInterval, true, true) &&
       after_pause == at_pause && cant_cue == VFW_S_CANT_CUE &&
       state == State_Paused;
   if (!ok) {
@@ -1067,9 +1079,12 @@ bool wait_name_gone() {
 
 // One format while the test host writes: at least g_host_frames of its
 // frames, at least two distinct indices, never an index going back, and
-// nothing that is neither the host's pattern nor the neutral frame. A
-// placeholder between two host frames (allowed only before the first and
-// after the last) is a timing check, only printed under --report-timing.
+// nothing that is neither the host's pattern nor a placeholder. The "not
+// running" picture only before the first host frame (the graph may run
+// before the test host has made its names); after one, within a pass far
+// shorter than the allowance, never. A neutral frame between two host
+// frames (allowed only before the first and after the last) is a timing
+// check, only printed under --report-timing.
 // The graph runs from Stopped, so the pass also shows that a first Run
 // reads the section.
 Outcome host_pass(const char *name, IMoniker *moniker, int caps_index,
@@ -1095,18 +1110,23 @@ Outcome host_pass(const char *name, IMoniker *moniker, int caps_index,
     why = "the host's index went back";
   } else if (s.size_bad + s.picture_bad + s.repeated != 0) {
     why = "wrong size, an unknown picture, or a repeated tick";
+  } else if (s.not_running_after_host != 0) {
+    why = "the \"not running\" picture after a host frame";
   } else if (!timing_ok(s.placeholder_between == 0)) {
     why = "a placeholder between host frames";
   } else if (!strict) {
     why = "QueryAccept while running admitted another format";
   }
   std::printf("pass host %s: %llu frames, %llu host frames (%llu indices), "
-              "%llu placeholders, %llu between host frames, skipped ticks "
-              "%llu, interval median %.1f ms: %s%s\n",
+              "%llu placeholders, %llu not running (%llu after a host frame), "
+              "%llu between host frames, skipped ticks %llu, interval median "
+              "%.1f ms: %s%s\n",
               name, static_cast<unsigned long long>(s.frames),
               static_cast<unsigned long long>(s.host_frames),
               static_cast<unsigned long long>(s.host_indices),
               static_cast<unsigned long long>(s.placeholders),
+              static_cast<unsigned long long>(s.not_running),
+              static_cast<unsigned long long>(s.not_running_after_host),
               static_cast<unsigned long long>(s.placeholder_between),
               static_cast<unsigned long long>(s.skipped_ticks),
               s.interval_median_ms, why ? "FAILED: " : "ok", why ? why : "");
@@ -1593,13 +1613,23 @@ Outcome a_graph_at_one_frame_a_second_is_never_freed(IMoniker *moniker) {
   return ok ? Outcome::Ok : Outcome::Failed;
 }
 
+// Under this, from the kill to the new host's first frame the graph shows
+// the "not running" picture only when that stretch is at least the
+// start-up allowance (10 s, counted from the first host's last frame).
+constexpr ULONGLONG kStrictStretchMs = 9000;
+
 // The host is killed while a graph streams; a new host, started at once,
 // gets the names (the reader lets go of all three) and feeds and counts
-// that same graph.
+// that same graph. Between the kill and the new host's first frame the
+// graph shows the neutral frame, never the picture: judged by content when
+// the kill to the new host's tenth frame took less than kStrictStretchMs (1 s
+// of margin under the allowance, for a last frame earlier than the kill),
+// and as a timing check otherwise, when the picture may be due.
 Outcome
 a_host_restarted_while_readers_stream_feeds_them_again(IMoniker *moniker) {
   Graph g;
   bool fed = false;
+  ULONGLONG killed_at = 0;
   {
     TestHost first(100000);
     if (!first.started() || FAILED(build_graph(moniker, {}, -1, false, g)) ||
@@ -1608,23 +1638,35 @@ a_host_restarted_while_readers_stream_feeds_them_again(IMoniker *moniker) {
       return Outcome::ComError;
     }
     fed = wait_host_frames(g.sink.Get(), 10);
+    killed_at = GetTickCount64();
     first.kill();
   }
   const bool gone = wait_name_gone();
+  // After the first host's frames: only what came after the kill.
+  const uint64_t before_reset = g.sink->stats().not_running_after_host;
   g.sink->reset_stats();
   Child second(expecting_line(1, 0, 60).c_str(), true);
   const bool again = second.started() && wait_host_frames(g.sink.Get(), 10);
+  const ULONGLONG stretch = GetTickCount64() - killed_at;
+  // Since the reset: before the new host's first frame, and after it.
+  const uint64_t after_reset = g.sink->stats().not_running;
   pump_until(nullptr, kScanMs);
   if (FAILED(tear_down(g))) {
     return Outcome::ComError;
   }
   const HostCount c = finish_host(second, kExitMs);
-  const bool ok = fed && gone && again && counted(c, 1, "0") &&
-                  std::strcmp(c.held, "false") == 0;
-  char extra[96];
+  const bool no_picture = before_reset + after_reset == 0;
+  const bool ok =
+      fed && gone && again && counted(c, 1, "0") &&
+      std::strcmp(c.held, "false") == 0 &&
+      (stretch < kStrictStretchMs ? no_picture : timing_ok(no_picture));
+  char extra[160];
   std::snprintf(extra, sizeof(extra),
-                "fed %d, frames name gone %d, the new host fed the graph %d",
-                fed, gone, again);
+                "fed %d, frames name gone %d, the new host fed the graph %d, "
+                "\"not running\" samples %llu in %llu ms",
+                fed, gone, again,
+                static_cast<unsigned long long>(before_reset + after_reset),
+                static_cast<unsigned long long>(stretch));
   print_count("a_host_restarted_while_readers_stream_feeds_them_again", c, ok,
               extra);
   return ok ? Outcome::Ok : Outcome::Failed;

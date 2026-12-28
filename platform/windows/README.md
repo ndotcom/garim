@@ -34,7 +34,7 @@ which `the_class_id_is_a_literal_equal_to_the_header_s` in
 | Path | What |
 | --- | --- |
 | `CMakeLists.txt`, `cmake/arm64x.cmake` | one tree per architecture; the Arm64X image from an ARM64 tree and an ARM64EC tree |
-| `src/` | the filter: `filter.*` (filter, pin, states, streaming thread), `frame_source.*` (open, trust, map and let go of the host's three objects), `reader_record.*` (the record in the readers table: claim, count, judge the host's beat, let go; the slices of the frame wait), `frame_reader.*` (one tick's read: the sequence checks, freshness, which placeholder), `host_start.*` (whether and how the host is started), `section_check.*` (the header verdict, freshness arithmetic), `convert.*` (BGRA to the three formats, the neutral fill), `media_types.*` (format table, validation), `enums.*`, `module.cpp` (object count, class factory, exports), `registration.*`, `identity.h`, `com_util.h` (RAII owners, `debug_log`) |
+| `src/` | the filter: `filter.*` (filter, pin, states, streaming thread), `frame_source.*` (open, trust, map and let go of the host's three objects), `reader_record.*` (the record in the readers table: claim, count, judge the host's beat, let go; the slices of the frame wait), `frame_reader.*` (one tick's read: the sequence checks, freshness, which placeholder), `host_start.*` (whether and how the host is started), `section_check.*` (the header verdict, freshness arithmetic), `convert.*` (BGRA to the three formats, the neutral fill, the "Garim is not running" picture from `not_running_picture.inc`), `media_types.*` (format table, validation), `enums.*`, `module.cpp` (object count, class factory, exports), `registration.*`, `identity.h`, `com_util.h` (RAII owners, `debug_log`) |
 | `probe/` | `garim-camera-probe`, the test program, and its sink filter (also used by the unit tests) |
 | `tests/` | unit tests (one executable per file, `CHECK` from `check.h`, run by CTest; `test_section.h` writes test sections as the host does), `load_dll`, and `start_child` and `start_job_helper` (host_start_test's child and its helper in a job), and `registers_nothing` (a COM server that registers nothing, for the installer's tests) |
 | `scripts/` | `build.ps1`, `check_toolchain.ps1`, `check_binaries.ps1`, `register.ps1`, `package.ps1`, `installer_messages.ps1` and `check_install.ps1` (below; their tests in `scripts/tests/`) |
@@ -198,14 +198,14 @@ rules are ADR-0021's and ADR-0012 rule 1's):
   `Receive`): nothing is delivered after that, and the consumer may keep
   showing its last frame until it pauses, stops or runs the graph again.
 - With no fresh frame it sends a placeholder: the neutral frame while the
-  run counts a start-up allowance (below, "Starting the host"), "Garim is
-  not running" otherwise. The filter itself starts no host, so a run counts
-  no allowance of its own start; it counts one only from what another
-  process shows (a "starting" header, a resting host's beat). A reader whose slot keeps being overwritten while
-  the published value moves gets the neutral frame. Until
-  the drawing of issue #163 exists the not-running picture is the neutral
-  frame (`garim-core`'s neutral BGRA, converted), and the allowance
-  (`kStartAllowanceMs`) is not measured.
+  run's latest sign that a host may feed soon is less than the start-up
+  allowance (`kStartAllowanceMs`, 10 s) old, the "Garim is not running"
+  picture otherwise (below, "Starting the host"). The filter itself starts
+  no host, so its signs come from what another process shows: host frames,
+  a "starting" header, a resting host's beat. A reader whose slot keeps
+  being overwritten while the published value moves gets the neutral frame.
+  The 10 s are the macOS camera extension's measured allowance (ADR-0012
+  rule 1); Windows' own start-up time is not yet measured against it.
 - It keeps the section while frames are fresh and lets go when a tick finds
   nothing fresh, on Pause and Stop (even while its thread is blocked in the
   renderer's `Receive`), and when a stream ends; it opens again on a later
@@ -218,8 +218,18 @@ rules are ADR-0021's and ADR-0012 rule 1's):
   (per-pixel luma; chroma on the rounded average RGB of the 2x2 block, or of
   the pair for YUY2). Scalar code.
 
-The driver code holds no user-visible text; the not-running picture, made
-from the fluent strings by lane A4, is issue #163.
+The driver code holds no user-visible text. The "Garim is not running"
+picture (`assets/not-running/not-running.png`, 1280x720, no words: the app
+icon and Lucide's `video-off` glyph over the neutral grey) is compiled into
+the DLL: `scripts/generate_picture.py` checks the PNG's SHA-256, decodes it
+and writes the smallest even-aligned rectangle that holds every pixel other
+than the neutral grey as a BGRA array, committed as
+`src/not_running_picture.inc` (never edited by hand); CI's format job runs
+the generator again and fails on a difference. `draw_not_running` writes the
+neutral frame and converts that rectangle into its place by ADR-0017's rule
+on every tick that shows the picture. Nothing is read from disk at run
+time. The x86 and x64 DLLs carry the array once (about 0.44 MB); the Arm64X
+DLL carries it twice, once in each of its two code images.
 
 ## Readers
 
@@ -312,8 +322,10 @@ about 12, ticks alone about 3).
 [--report-timing] [--frames N] [--list]` (default 300 frames; `--child-reader`
 is for the probe's own use) lists the
 video input devices and picks "Garim Camera". With `--placeholder` (the
-default, no host running) it runs these passes, one line each with counters
-and timings, and every sample must be the neutral frame:
+default, no host and no readers table) it runs these passes, one line each
+with counters and timings, and every sample of a running graph must be the
+"Garim is not running" picture, byte for byte (in `pause`, a sample filled
+while the graph was paused is the neutral frame):
 
 | Pass | What |
 | --- | --- |
@@ -337,7 +349,7 @@ object that kills them when the probe exits:
 
 | Pass | What |
 | --- | --- |
-| `host i420`, `host yuy2`, `host nv12` | the graph run from Stopped: N frames of the host's pattern, its 16-bit index taking at least two values and never going back, nothing but the pattern and the neutral frame |
+| `host i420`, `host yuy2`, `host nv12` | the graph run from Stopped: N frames of the host's pattern, its 16-bit index taking at least two values and never going back, nothing but the pattern and the two placeholders, and the "not running" picture only before the first host frame |
 | `host new-media-type` | the same while every sample from the sink's allocator carries a media type of another format: the samples are filled in the negotiated format |
 | `pause-lets-go` | paused against a sink that blocks in `Receive`: the section's name goes when the host exits, so the paused filter holds nothing |
 | `stop-lets-go` | the sink holds a `Receive` and `Stop`, on another thread, waits for it: the name goes meanwhile |
@@ -348,7 +360,7 @@ object that kills them when the probe exits:
 | `the_count_returns_to_zero_after_pause_and_after_stop` | one graph counted, then paused: the count goes to 0 while it stays paused; a second host counts it again after Run, and 0 after Stop |
 | `a_killed_readers_record_is_freed` | the probe started as `--child-reader` reads host frames and is ended with `TerminateProcess`: counted 1, then 0, with at least one record freed by the host |
 | `a_graph_at_one_frame_a_second_is_never_freed` | 20 s at 1 frame per second: one record whose heartbeat grows by at least 7 in 3 s with the same token (read from the table), counted 1, then 0 after Stop, and the host freed nothing (`frees=0`) |
-| `a_host_restarted_while_readers_stream_feeds_them_again` | the host is killed while the graph runs; a new host, started at once, gets every name, feeds that graph and counts it (`held=false`) |
+| `a_host_restarted_while_readers_stream_feeds_them_again` | the host is killed while the graph runs; a new host, started at once, gets every name, feeds that graph and counts it (`held=false`); from the kill to the new host's frames no "not running" picture (a timing check when that took 9 s or more) |
 | `a_paused_graph_does_not_keep_a_new_host_out` | paused, the host is killed: all three names go; a new host feeds the graph after Run and counts it |
 | `a_stop_inside_receive_then_run_keeps_the_new_runs_record` | ten Stop-from-`Receive` and Run rounds: afterwards one record, the same token over 1.5 s while its heartbeat moves (read from the table), counted 1, then 0, nothing freed |
 
@@ -361,12 +373,14 @@ Which checks depend on the machine's scheduling: in a streamed pass, at
 most one skipped tick per hundred frames (rounded up), a median interval
 within 10 % of the interval, start times no more than one interval ahead of
 and 1 s behind stream time; `pause-stop` and `receive-fail`'s Stop within
-1 s; no jumped tick after `stop-in-receive`'s Run; no placeholder between two
-host frames. With `--report-timing` these are printed and do not fail a
+1 s; no jumped tick after `stop-in-receive`'s Run; no neutral frame between
+two host frames; no "not running" picture between a killed host and a new
+one when that stretch took 9 s or more. With `--report-timing` these are printed and do not fail a
 pass; CI passes it, since hosted runners and emulated readers do not keep a
 steady cadence. Without it (the guest runs) they fail as above. Everything
 else holds in both: N frames within 20 s, the right size, every sample the
-neutral frame or the host's pattern as the mode expects, no repeated tick
+"not running" picture, the neutral frame or the host's pattern as the mode
+expects, no repeated tick
 (the media times carry the filter's tick index), start times never negative
 and strictly increasing, and every state check.
 
@@ -490,13 +504,29 @@ running". The call is added only once ADR-0019's conditions hold (its note
 of 2026-12-02 on where the host is). userenv and user32 are loaded from System32
 when first needed; the DLLs import neither.
 
-The placeholder while a start is under way: a run shows the neutral frame
-for one start-up allowance, counted from the first it sees of a stamp in the
-word still inside its allowance or a header that says "starting"; a run
-counting from a stamp that finds it cleared, having seen no header say
-"starting", says "Garim is not running" at once and may count again; once an
-allowance has run out, only the run's own start shows the neutral frame
-again (ADR-0021, "Freshness").
+Which placeholder (ADR-0021, "Freshness"; ADR-0012 rule 1). A streaming
+run keeps one time, its latest sign that a host may feed soon. On a tick
+with no fresh host frame it shows the neutral frame while that sign is less
+than the start-up allowance (10 s) old, or while the process's "start under
+way" word holds a stamp inside its allowance, and the "Garim is not
+running" picture otherwise. Each sign is an event, never a state that
+renews itself: a host frame delivered, or the host seen to lap the reader;
+a header that says "starting" on a tick after one whose header said
+otherwise or that found no frames section under the name (a section that is
+there but refused or unmappable, or a name held by another kind of object,
+is not absence); a resting host's proof (below); and a gap: a step of the
+streaming thread (every beat and every tick) more than the beat timeout
+(1 s) after the run's last one, which happens across a sleep, a suspended
+process or a stalled machine. A gap counts from that step and is given only
+when, since the run's last gap sign, the run has seen a host frame or a
+lap, a new "starting", a change of the host's beat, or its first look at a
+held table. Nothing ends a count early: a header that says "stopping" does
+not decide the placeholder (a camera change writes it as a quit does), and
+the filter letting go of the table changes nothing. The word is a second
+time beside the sign: a cleared word ends the word's own count and never
+shortens a sign's. A tick while the graph is paused delivers the neutral
+frame whatever it would say, since a paused renderer may keep that sample
+as its still frame.
 
 A resting host's beat is proof of a start (ADR-0021, "Freshness", and its
 amendment of that name). A host resting in the tray holds the readers table
@@ -507,39 +537,49 @@ not); a proof is a change of the host's beat seen after that, which a
 resting host gives at once when the claim sets `Wake`. A run counts from a
 proof once, from its first look (not from the proof), only while the
 first look is inside the allowance and only while the host has not served
-the run; a count from the word, a header or the run's own start is not
-moved by it. When the filter lets go of the table (the beat stood still
-past its timeout), a count from a proof ends and the run says "Garim is not
-running" until a header or a start counts.
+the run; a sign of another kind is taken beside it, and the later one
+counts. A proof still pending when the filter lets go of the table still
+counts, once, inside that allowance.
 
 Until the proof can be seen, a tick that would say "Garim is not running"
 is withheld: no sample is delivered, and the buffer it did not send holds
 the neutral frame. Only at the run's first look, once in a run, for at most
 the freshness limit plus one tick interval from that look, never for a run
 the host has served (a "starting" header, a host frame delivered, or a
-lapped reader), and never under a header that says "stopping" (a proof seen
-then begins no count). A host frame, the lapped reader's neutral frame and
+lapped reader) or that has taken any sign or a stamp from the word, and
+never under a header that says "stopping" (a proof seen then begins no
+count). A host frame, the lapped reader's neutral frame and
 a neutral tick go out as before. At 30 frames a second normally the first
 tick alone is withheld; at one frame a second the first sample is the
 second tick.
 
-Stated limits. A beat that flaps (changes, stands still past the timeout,
-changes again) gets one allowance and no more. A host that dies and is
-started again in the middle of a run by something else is shown "Garim is
-not running" until its `Frames` appears, with its "starting" header and its
-first frame, when the run's one count from a proof is spent or its first
-look is more than the allowance ago. A run that never saw the beat change
-(its first look met a dead table) and holds a new host's table again inside
-the allowance counts that host's proof from its first look, and shows the
-neutral frame for the rest of the allowance. A run that counts from another
-filter's start (the word), uses up a proof meanwhile and then finds the word
-cleared says "Garim is not running" for up to one beat period, until the
-resting host's next beat counts. A proof still pending when the filter lets go of the table is
-dropped, so a beat that stood still is never shown as a start on the
-strength of an older change. Pause and Run begin a new run with a new first
-look: if the host has gone to rest meanwhile, the consumer may keep the last
-host frame of the run before for up to the freshness limit plus one tick
-more.
+Stated limits. A Garim that runs and runs no loop (no camera, the chosen
+camera not found, reader starts blocked, set-up not done) shows the neutral
+frame for 10 s from the reader's first look, then the picture, and after a
+wake 10 s of the neutral frame again (issue #1038). A proof that comes late
+(no `Wake` event; a Pause long enough for the host to stop its loop; a host
+slow to answer: the withheld stretch is 333 ms and the reader's next look
+comes 250 ms after its first) leaves up to about 0.7 s of the picture before
+the neutral frame. A camera change, a restart of Garim or a wake that takes
+more than 10 s to the next frame or "starting" shows the picture until then.
+A reader refused the readers table (below medium integrity) over a Garim
+that has not fed it shows the picture from its open until "starting" or
+frames. With no Garim at a reader's open the picture shows at once, also
+after a wake (the macOS extension shows it after 10 s, since it cannot tell
+whether a host is coming). A Garim that quits or is killed under a reader:
+the neutral frame for 10 s from the last frame shown, then the picture (a
+view still held shows the last frame again while it is fresh, up to the
+freshness limit after the host's last publish, and each such tick is a
+sign); its process gone, it gets that allowance and at most two more from gaps (one
+for its last frame, one for a beat after the reader's last look); a host
+frozen while "starting" gets one in a run (a Pause and Run begins a new
+run). A loop restarted within one tick gives no new sign; the count runs
+from the earlier one. A consumer that blocks for more than a second in
+every call over a Garim that runs and feeds nothing sees the neutral frame
+for as long as that lasts. Pause and Run begin a new run with a new first
+look: if the host has gone to rest meanwhile, the consumer may keep the
+last host frame of the run before for up to the freshness limit plus one
+tick more.
 
 No switch but the call. The shipped filter makes no call to the step, so
 no value, no setting and no build option turns a start on; with no value

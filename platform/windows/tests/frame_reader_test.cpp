@@ -30,6 +30,12 @@ namespace {
 constexpr uint64_t kFrequency = 1000000; // a 1 MHz counter: ticks are us
 constexpr uint64_t kAllowance = 5000000; // 5 s
 const uint64_t kLimit = limit_ticks(kFrequency);
+// A step more than this after the run's last one is a gap (the beat
+// timeout, as FrameSource passes it).
+constexpr uint64_t kGap = kFrequency / 1000 * GARIM_HOST_BEAT_TIMEOUT_MS;
+// How far apart the streaming thread's steps are at most while nothing
+// holds it (the beat period).
+constexpr uint64_t kStep = kFrequency / 1000 * GARIM_HOST_BEAT_PERIOD_MS;
 
 struct Rig {
   test::FakeSection fake;
@@ -53,10 +59,22 @@ struct Rig {
   }
   TickResult tick(void (*seam)(void *) = nullptr) {
     return read_tick(view, Format::I420, dst.data(), state, wait, word, clock,
-                     kAllowance, seam, this);
+                     kAllowance, kGap, seam, this);
   }
-  // A tick with no section (or a paused filter).
-  Delivered absent() { return absent_tick(wait, word, clock, kAllowance); }
+  // A tick with no trusted view (or a paused filter); `no_section`: the
+  // frames name did not exist.
+  Delivered absent(bool no_section = false) {
+    return absent_tick(wait, word, clock, kAllowance, kGap, no_section);
+  }
+  // The clock moved to `to` with the streaming thread stepping at least
+  // every beat period on the way, as beat() does between ticks: no gap.
+  void walk_to(uint64_t to) {
+    while (now + kStep < to) {
+      now += kStep;
+      note_step(wait, now, kGap);
+    }
+    now = to;
+  }
   // The run's own start at `at`, as the decision stamps the word.
   void start_own(uint64_t at) {
     word = at;
@@ -154,7 +172,7 @@ void a_reader_always_lapped_gets_neutral_not_not_running() {
   rig.publish(rig.now, 5);
   rig.tick(); // sees "starting"
   test::set_state(rig.view, GARIM_HOST_RUNNING);
-  rig.now += kAllowance;
+  rig.walk_to(rig.now + kAllowance);
   CHECK(rig.absent() == Delivered::NotRunning); // the allowance is over
   for (int i = 0; i < 20; ++i) {
     rig.now += 33000;
@@ -196,29 +214,32 @@ void a_stopping_host_gives_the_placeholder_at_once() {
   CHECK(rig.dst_is_neutral());
 }
 
-// Until the drawing of issue #163 exists, both kinds are the neutral frame:
-// whoever adds that drawing sets the allowance from measurement.
+// The reader leaves the neutral frame for either kind: the picture is drawn
+// by FrameSource once the tick's kind is final.
 void neutral_while_starting_then_not_running_after_the_allowance() {
   Rig rig(GARIM_HOST_STARTING);
   TickResult r = rig.tick();
   CHECK(r.delivered == Delivered::Neutral && !r.keep_open);
   CHECK(rig.dst_is_neutral());
-  rig.now += kAllowance - 1;
+  rig.walk_to(rig.now + kAllowance - 1);
   CHECK(rig.tick().delivered == Delivered::Neutral);
   rig.now += 1;
   r = rig.tick();
   CHECK(r.delivered == Delivered::NotRunning);
-  CHECK(rig.dst_is_neutral()); // issue #163: same pixels until it lands
+  CHECK(rig.dst_is_neutral());
 }
 
+// A header that says "starting" and stays (a host frozen while starting)
+// gives one sign, at its first appearance; a tick whose section could not be
+// read (refused, not mapped) does not clear the bit, and neither does a
+// section reopened under the same name.
 void starting_held_for_ever_gives_not_running_after_the_allowance_across_reopens() {
   Rig rig(GARIM_HOST_STARTING);
   CHECK(rig.tick().delivered == Delivered::Neutral);
-  rig.now += 1000000;
+  rig.walk_to(rig.now + kGap);
   CHECK(rig.absent() == Delivered::Neutral);
-  rig.now += kAllowance;
+  rig.walk_to(rig.now + kAllowance);
   CHECK(rig.tick().delivered == Delivered::NotRunning);
-  // A new section that says "starting" again does not bring Neutral back.
   Rig again(GARIM_HOST_STARTING);
   again.now = rig.now;
   again.state = rig.state;
@@ -226,6 +247,77 @@ void starting_held_for_ever_gives_not_running_after_the_allowance_across_reopens
   CHECK(again.tick().delivered == Delivered::NotRunning);
   again.now += 1;
   CHECK(again.absent() == Delivered::NotRunning);
+}
+
+// The twin: a tick that found no frames section under the name clears the
+// bit, so the next "starting" is a new start of the host's loop.
+void a_starting_header_after_the_section_was_gone_counts_anew() {
+  Rig rig(GARIM_HOST_STARTING);
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.walk_to(rig.now + kGap);
+  CHECK(rig.absent(true) == Delivered::Neutral);
+  CHECK(!rig.wait.starting);
+  rig.walk_to(rig.now + kAllowance);
+  const uint64_t seen = rig.now;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.sign == seen);
+  rig.walk_to(seen + kAllowance);
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
+}
+
+void a_starting_header_that_went_and_came_back_counts_anew() {
+  Rig rig(GARIM_HOST_STARTING);
+  const uint64_t t = rig.now;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  test::set_state(rig.view, GARIM_HOST_RUNNING);
+  rig.walk_to(t + kGap);
+  CHECK(rig.tick().delivered == Delivered::Neutral); // no frame yet
+  CHECK(!rig.wait.starting);
+  test::set_state(rig.view, GARIM_HOST_STARTING);
+  rig.walk_to(t + 4 * kGap);
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.walk_to(t + kAllowance);
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.walk_to(t + 4 * kGap + kAllowance - 1);
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.now += 1;
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
+}
+
+// "Stopping" alone does not decide the kind: a camera change writes it as a
+// quit does.
+void a_stopping_header_inside_the_allowance_of_a_host_frame_is_neutral() {
+  Rig rig;
+  const uint64_t t = rig.now;
+  rig.publish(t, 5);
+  CHECK(rig.tick().delivered == Delivered::HostFrame);
+  test::set_state(rig.view, GARIM_HOST_STOPPING);
+  rig.now += 33333;
+  const TickResult r = rig.tick();
+  CHECK(r.delivered == Delivered::Neutral && r.stopping && !r.keep_open);
+  CHECK(rig.dst_is_neutral());
+  rig.walk_to(t + kAllowance - 1);
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.now += 1;
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
+}
+
+void a_run_fed_past_the_allowance_counts_from_its_last_host_frame() {
+  Rig rig;
+  const uint64_t t = rig.now;
+  uint64_t last = t;
+  for (uint64_t at = 0; at <= 2 * kAllowance; at += kStep) {
+    rig.now = t + at;
+    rig.publish(rig.now, 5);
+    CHECK(rig.tick().delivered == Delivered::HostFrame);
+    last = rig.now;
+  }
+  rig.walk_to(last + kLimit);
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.walk_to(last + kAllowance - 1);
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.now += 1;
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
 }
 
 void a_host_never_seen_starting_gives_not_running() {
@@ -346,11 +438,13 @@ void two_failed_tries_with_a_moving_published_value_give_neutral() {
   CHECK(r.delivered == Delivered::Neutral && r.keep_open);
 }
 
-// --- Which placeholder: the starts a run counts (ADR-0021, "Freshness") ----
+// --- Which placeholder: the latest sign (ADR-0021, "Freshness") -----------
 //
 // A run is a fresh WaitState; the process's word is Rig::word. A tick with
-// no section is Rig::absent; a header that says "starting" is a section
-// tick of a Rig made with GARIM_HOST_STARTING.
+// no trusted view is Rig::absent; a header that says "starting" is a section
+// tick of a Rig made with GARIM_HOST_STARTING. Rig::walk_to moves the clock
+// with the streaming thread stepping on the way, so a test that is not about
+// gaps never makes one.
 
 void a_decided_start_shows_neutral_until_the_allowance_ends() {
   Rig rig;
@@ -361,7 +455,7 @@ void a_decided_start_shows_neutral_until_the_allowance_ends() {
   CHECK(rig.absent() == Delivered::Neutral);
   rig.now = t + kAllowance;
   CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Over);
+  CHECK(!rig.wait.has_sign);
 }
 
 void a_start_that_fails_says_not_running() {
@@ -371,7 +465,7 @@ void a_start_that_fails_says_not_running() {
   rig.word = 0; // the work item cleared its stamp
   rig.now += 1000;
   CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Fresh);
+  CHECK(rig.wait.remembered == 0);
 }
 
 void a_runs_own_start_after_an_expired_inherited_stamp_shows_neutral() {
@@ -394,14 +488,20 @@ void a_held_view_with_no_fresh_frame_reads_the_word_too() {
   CHECK(rig.tick().delivered == Delivered::Neutral);
 }
 
-void a_stamp_and_a_starting_header_on_one_tick_count_from_the_stamp() {
+// The word and the header each count, from their own times: the later one
+// ends last.
+void a_stamp_and_a_starting_header_on_one_tick_count_from_the_later() {
   Rig rig(GARIM_HOST_STARTING);
-  const uint64_t stamp = rig.now - 2000000;
+  const uint64_t t = rig.now;
+  const uint64_t stamp = t - 2000000;
   rig.word = stamp;
   CHECK(rig.tick().delivered == Delivered::Neutral);
-  rig.now = stamp + kAllowance - 1;
+  CHECK(rig.wait.remembered == stamp && rig.wait.sign == t);
+  rig.walk_to(stamp + kAllowance);
   CHECK(rig.tick().delivered == Delivered::Neutral);
-  rig.now = stamp + kAllowance;
+  rig.walk_to(t + kAllowance - 1);
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.now += 1;
   CHECK(rig.tick().delivered == Delivered::NotRunning);
 }
 
@@ -423,12 +523,13 @@ void a_failed_start_after_the_header_said_starting_stays_neutral_until_the_allow
   rig.start_own(t);
   CHECK(rig.tick().delivered == Delivered::Neutral); // the header said so
   rig.word = 0;
-  rig.now = t + kAllowance - 1;
+  rig.walk_to(t + kAllowance - 1);
   CHECK(rig.absent() == Delivered::Neutral);
   rig.now = t + kAllowance;
   CHECK(rig.absent() == Delivered::NotRunning);
 }
 
+// A later stamp that counts is taken: the word's count runs from it.
 void another_stamp_in_the_word_is_not_a_clear() {
   Rig rig;
   const uint64_t t = rig.now;
@@ -436,24 +537,26 @@ void another_stamp_in_the_word_is_not_a_clear() {
   rig.word = t + 1000; // a later stamp, not "none"
   rig.now = t + kAllowance - 1;
   CHECK(rig.absent() == Delivered::Neutral);
+  CHECK(rig.wait.remembered == t + 1000);
   rig.now = t + kAllowance;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = t + 1000 + kAllowance;
   CHECK(rig.absent() == Delivered::NotRunning);
 }
 
-// Over once its first start's allowance ran out; the run's own start
-// fails and is cleared; a start by another instance after that counts.
-void after_the_runs_own_start_from_over_is_cleared_another_instances_start_shows_neutral() {
+// The run's own start ran out; that start fails and is cleared; a start by
+// another instance after that counts.
+void after_the_runs_own_start_ran_out_and_is_cleared_another_instances_start_shows_neutral() {
   Rig rig;
   rig.word = rig.now; // another instance's start
   CHECK(rig.absent() == Delivered::Neutral);
   rig.now += kAllowance;
   CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Over);
   rig.start_own(rig.now);
   CHECK(rig.absent() == Delivered::Neutral);
   rig.word = 0;
   CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Fresh);
+  CHECK(rig.wait.remembered == 0);
   const uint64_t other = rig.now + 500000;
   rig.now = other;
   rig.word = other;
@@ -468,7 +571,7 @@ void a_stamp_and_a_starting_header_on_one_tick_then_a_clear_stays_neutral() {
   rig.word = t;
   CHECK(rig.tick().delivered == Delivered::Neutral);
   rig.word = 0;
-  rig.now = t + kAllowance - 1;
+  rig.walk_to(t + kAllowance - 1);
   CHECK(rig.absent() == Delivered::Neutral);
   rig.now = t + kAllowance;
   CHECK(rig.absent() == Delivered::NotRunning);
@@ -488,7 +591,7 @@ void after_a_cleared_start_a_hand_started_host_shows_neutral() {
 void a_refusal_says_not_running() {
   Rig rig; // nothing begun, the word empty
   CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Fresh);
+  CHECK(!rig.wait.has_sign && rig.wait.remembered == 0);
 }
 
 void the_other_instance_in_the_process_sees_the_start() {
@@ -500,15 +603,37 @@ void the_other_instance_in_the_process_sees_the_start() {
   CHECK(second.absent() == Delivered::Neutral);
 }
 
-void a_host_starting_late_does_not_extend_the_filters_allowance() {
-  Rig rig(GARIM_HOST_STARTING);
-  const uint64_t t = rig.now;
-  rig.start_own(t);
-  CHECK(rig.absent() == Delivered::Neutral);
-  rig.now = t + kAllowance - 1;
-  CHECK(rig.tick().delivered == Delivered::Neutral); // "starting", late
-  rig.now = t + kAllowance;
-  CHECK(rig.tick().delivered == Delivered::NotRunning);
+// Each new "starting" is a new start of the host's loop and gives one more
+// allowance: late inside a count, after a count from the run's own start
+// ran out, and after a count from a proof ran out.
+void a_starting_header_after_the_allowance_counts_anew() {
+  Rig late(GARIM_HOST_STARTING);
+  const uint64_t t = late.now;
+  late.start_own(t);
+  CHECK(late.absent() == Delivered::Neutral);
+  late.walk_to(t + kAllowance - 1);
+  CHECK(late.tick().delivered == Delivered::Neutral); // "starting", late
+  late.walk_to(t + 2 * kAllowance - 2);
+  CHECK(late.tick().delivered == Delivered::Neutral);
+  late.now += 1;
+  CHECK(late.tick().delivered == Delivered::NotRunning);
+
+  Rig over(GARIM_HOST_STARTING);
+  over.start_own(over.now);
+  over.walk_to(over.now + kAllowance);
+  CHECK(over.absent() == Delivered::NotRunning);
+  CHECK(over.tick().delivered == Delivered::Neutral);
+
+  Rig proved;
+  const uint64_t looked = proved.now;
+  note_first_look(proved.wait, looked);
+  note_proof(proved.wait, false);
+  CHECK(proved.absent() == Delivered::Neutral);
+  proved.walk_to(looked + kAllowance);
+  CHECK(proved.absent() == Delivered::NotRunning);
+  test::set_state(proved.view, GARIM_HOST_STARTING);
+  CHECK(proved.tick().delivered == Delivered::Neutral);
+  CHECK(proved.wait.sign == proved.now);
 }
 
 void a_start_after_a_long_pause_shows_neutral() {
@@ -543,12 +668,17 @@ void a_stop_and_run_inside_a_start_shows_neutral() {
   CHECK(rig.absent() == Delivered::NotRunning);
 }
 
-void a_later_start_elsewhere_does_not_reopen_a_runs_neutral() {
+void a_later_start_elsewhere_counts_anew() {
   Rig rig;
   rig.start_own(rig.now);
   rig.now += kAllowance;
   CHECK(rig.absent() == Delivered::NotRunning);
-  rig.word = rig.now; // another instance starts later
+  const uint64_t later = rig.now;
+  rig.word = later; // another instance starts later
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = later + kAllowance - 1;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now += 1;
   CHECK(rig.absent() == Delivered::NotRunning);
 }
 
@@ -559,9 +689,9 @@ void a_pause_and_run_forgets_the_old_runs_header_time() {
   rig.wait = WaitState{}; // Pause, then Run
   rig.now = t + 3000000;
   CHECK(rig.tick().delivered == Delivered::Neutral);
-  rig.now = t + kAllowance;
+  rig.walk_to(t + kAllowance);
   CHECK(rig.tick().delivered == Delivered::Neutral); // the old count is gone
-  rig.now = t + 3000000 + kAllowance;
+  rig.walk_to(t + 3000000 + kAllowance);
   CHECK(rig.tick().delivered == Delivered::NotRunning);
 }
 
@@ -573,79 +703,85 @@ void a_hand_started_host_after_an_old_start_shows_neutral() {
   CHECK(rig.wait.remembered == 0);
 }
 
+// An hour of frames after the header, then the host dies: its old signs do
+// not hold the neutral frame.
 void a_starting_header_seen_with_a_fresh_frame_then_a_host_death_long_after_says_not_running() {
   Rig rig(GARIM_HOST_STARTING);
   rig.publish(rig.now, 5);
   CHECK(rig.tick().delivered == Delivered::HostFrame);
-  CHECK(rig.wait.wait == Wait::Counting);
-  rig.now += 3600 * kFrequency; // an hour of frames, then the host dies
+  CHECK(rig.wait.has_sign);
+  rig.walk_to(rig.now + 3600 * kFrequency);
   CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Over);
 }
 
 // A submit that failed starts nothing, so it is no start of the run's own
-// to count from: the run stays Over.
-void a_failed_submit_from_over_stays_over() {
+// to count from.
+void a_failed_submit_after_the_allowance_stays_not_running() {
   Rig rig;
   rig.start_own(rig.now);
   rig.now += kAllowance;
   CHECK(rig.absent() == Delivered::NotRunning);
   rig.word = 0; // the failed submit cleared its stamp; no own start begun
   CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Over);
+  CHECK(rig.wait.remembered == 0);
 }
 
-void a_hand_started_host_after_the_runs_allowance_ran_out_says_not_running() {
-  Rig rig(GARIM_HOST_STARTING);
-  rig.start_own(rig.now);
-  rig.now += kAllowance;
-  CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.tick().delivered == Delivered::NotRunning);
-}
-
-void a_lapped_readers_neutral_leaves_the_wait_alone() {
+// A lap proves a running host: a sign, as a delivered host frame is.
+void a_lapped_readers_tick_is_a_sign_for_one_allowance() {
   Rig rig;
   rig.publish(rig.now, 5);
+  const uint64_t t = rig.now;
   const TickResult r = rig.tick(Rig::lap);
   CHECK(r.delivered == Delivered::Neutral && r.served);
-  CHECK(rig.wait.wait == Wait::Fresh);
+  CHECK(rig.wait.has_sign && rig.wait.sign == t);
+  rig.walk_to(t + kAllowance - 1);
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now += 1;
+  CHECK(rig.absent() == Delivered::NotRunning);
 }
 
 void a_stamp_in_the_future_counts_as_inside() {
   Rig rig;
   rig.word = rig.now + 1000; // stamped by another thread after our clock
   CHECK(rig.absent() == Delivered::Neutral);
-  CHECK(rig.wait.wait == Wait::Counting);
+  CHECK(rig.wait.remembered == rig.word);
 }
 
-void a_header_count_is_not_moved_by_a_later_stamp_and_ends_over() {
+// A later stamp in the word is taken beside a count from a header; the
+// later of the two ends last.
+void a_later_stamp_counts_beside_a_header_count() {
   Rig rig(GARIM_HOST_STARTING);
   const uint64_t t = rig.now;
   CHECK(rig.tick().delivered == Delivered::Neutral);
   rig.word = t + 2000000; // another instance starts later
-  rig.now = t + kAllowance;
+  rig.walk_to(t + kAllowance);
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.walk_to(t + 2000000 + kAllowance);
   CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Over);
 }
 
-void a_starting_header_while_over_leaves_over() {
+void a_starting_header_frozen_past_the_allowance_says_not_running() {
   Rig rig(GARIM_HOST_STARTING);
+  const uint64_t t = rig.now;
   CHECK(rig.tick().delivered == Delivered::Neutral);
-  rig.now += kAllowance;
+  for (uint64_t at = kStep; at < kAllowance; at += kStep) {
+    rig.now = t + at;
+    CHECK(rig.tick().delivered == Delivered::Neutral);
+  }
+  rig.now = t + kAllowance;
   CHECK(rig.tick().delivered == Delivered::NotRunning);
   rig.now += 1000;
   CHECK(rig.tick().delivered == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Over);
 }
 
-void a_clear_first_seen_after_the_allowance_is_over_not_fresh() {
+void a_clear_first_seen_after_the_allowance_says_not_running() {
   Rig rig;
   const uint64_t t = rig.now;
   rig.start_own(t);
   rig.word = 0;
   rig.now = t + kAllowance; // no tick saw the clear inside the allowance
   CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Over);
+  CHECK(rig.wait.remembered == 0);
 }
 
 void served_is_said_for_a_starting_header_and_a_host_frame_only() {
@@ -658,11 +794,210 @@ void served_is_said_for_a_starting_header_and_a_host_frame_only() {
   CHECK(!stale.tick().served);
 }
 
+// --- The process's word: a second time beside the sign --------------------
+
+// A cleared word ends the word's own count and never shortens a sign's.
+void a_cleared_word_ends_its_own_count_and_an_older_valid_sign_still_holds() {
+  Rig rig;
+  const uint64_t t = rig.now;
+  rig.publish(t, 5);
+  CHECK(rig.tick().delivered == Delivered::HostFrame);
+  rig.walk_to(t + kGap);
+  rig.word = rig.now; // another instance's start, later than the sign
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.walk_to(t + 2 * kGap);
+  rig.word = 0;
+  CHECK(rig.absent() == Delivered::Neutral); // the host frame's sign holds
+  rig.walk_to(t + kAllowance);
+  CHECK(rig.absent() == Delivered::NotRunning);
+  // Its own count: the only thing that held the neutral frame.
+  rig.walk_to(t + kAllowance + kGap);
+  rig.word = rig.now;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.walk_to(rig.now + kGap);
+  rig.word = 0;
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+void a_word_cleared_after_a_later_host_frame_does_not_end_the_count() {
+  Rig rig;
+  const uint64_t t = rig.now;
+  rig.word = t;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.walk_to(t + kGap);
+  rig.publish(rig.now, 5);
+  const uint64_t fed = rig.now;
+  CHECK(rig.tick().delivered == Delivered::HostFrame);
+  rig.walk_to(t + 2 * kGap);
+  rig.word = 0;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.walk_to(fed + kAllowance - 1);
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now += 1;
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+// --- Gaps: a step more than the beat timeout after the run's last one ------
+//
+// A gap is a sleep, a suspended process or a stalled machine; it gives a
+// sign only when armed (a host frame, a new "starting", a changed beat or
+// the run's first look since the last gap sign).
+
+void a_gap_gives_a_sign_only_when_armed() {
+  Rig rig;
+  const uint64_t t0 = rig.now;
+  CHECK(rig.absent() == Delivered::NotRunning); // the run's first step
+  rig.now = t0 + 2 * kGap;
+  CHECK(rig.absent() == Delivered::NotRunning); // nothing armed it
+  CHECK(!rig.wait.has_sign);
+  note_beat_changed(rig.wait);
+  rig.now = t0 + 4 * kGap;
+  CHECK(rig.absent() == Delivered::Neutral);
+  CHECK(rig.wait.has_sign && rig.wait.sign == rig.now && !rig.wait.armed);
+}
+
+void a_gap_sign_disarms() {
+  Rig rig;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  note_beat_changed(rig.wait);
+  rig.now += 2 * kGap;
+  CHECK(rig.absent() == Delivered::Neutral);
+  const uint64_t sign = rig.now;
+  rig.now = sign + 2 * kGap;
+  CHECK(rig.absent() == Delivered::Neutral);
+  CHECK(rig.wait.sign == sign); // the second gap gave nothing
+  rig.now = sign + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+void a_step_no_later_than_the_threshold_is_no_gap() {
+  Rig rig;
+  const uint64_t t0 = rig.now;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  note_beat_changed(rig.wait);
+  rig.now = t0 + kGap;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.armed);
+  rig.now += kGap + 1;
+  CHECK(rig.absent() == Delivered::Neutral);
+}
+
+void a_clock_that_steps_back_is_no_gap() {
+  Rig rig;
+  const uint64_t t0 = rig.now;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  note_beat_changed(rig.wait);
+  rig.now = t0 - 2 * kGap;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(!rig.wait.has_sign && rig.wait.armed);
+}
+
+void only_the_first_look_arms_a_gap() {
+  Rig rig;
+  const uint64_t t0 = rig.now;
+  note_first_look(rig.wait, t0);
+  CHECK(rig.absent() == Delivered::NotRunning);
+  rig.now = t0 + 2 * kGap;
+  CHECK(rig.absent() == Delivered::Neutral);
+  const uint64_t sign = rig.now;
+  note_first_look(rig.wait, rig.now); // a later look of the run
+  CHECK(!rig.wait.armed);
+  rig.now = sign + 2 * kGap;
+  CHECK(rig.absent() == Delivered::Neutral);
+  CHECK(rig.wait.sign == sign);
+}
+
+void a_host_frame_on_the_step_after_a_gap_arms_the_next_gap() {
+  Rig rig;
+  rig.publish(rig.now, 5);
+  CHECK(rig.tick().delivered == Delivered::HostFrame);
+  rig.now += 30 * kFrequency;
+  rig.publish(rig.now, 6);
+  CHECK(rig.tick().delivered == Delivered::HostFrame);
+  rig.now += 30 * kFrequency;
+  CHECK(rig.tick().delivered == Delivered::Neutral); // stale, after a gap
+  CHECK(rig.wait.sign == rig.now);
+}
+
+// The seam between the two checks moves the clock by more than the
+// threshold: the gap is judged at the tick's last clock read and takes one
+// sign for the one arm. When the tick's header newly says "starting", that
+// sign comes first, at the tick's first clock read, and the gap's after it.
+void a_gap_inside_a_tick_takes_one_sign_for_one_arm() {
+  static uint64_t seen;
+  const auto stall = [](void *self) {
+    auto *rig = static_cast<Rig *>(self);
+    seen = rig->wait.has_sign ? rig->wait.sign : 0;
+    rig->now += 2 * kGap;
+  };
+  {
+    Rig rig;
+    rig.publish(rig.now, 5);
+    const uint64_t fed = rig.now;
+    CHECK(rig.tick().delivered == Delivered::HostFrame);
+    rig.now += 33333;
+    rig.publish(rig.now, 6);
+    CHECK(rig.tick(stall).delivered == Delivered::Neutral);
+    CHECK(seen == fed);
+    CHECK(rig.wait.sign == fed + 33333 + 2 * kGap && !rig.wait.armed);
+  }
+  {
+    Rig rig;
+    rig.publish(rig.now, 5);
+    CHECK(rig.tick().delivered == Delivered::HostFrame);
+    test::set_state(rig.view, GARIM_HOST_STARTING);
+    rig.now += 33333;
+    const uint64_t header = rig.now;
+    rig.publish(rig.now, 6);
+    CHECK(rig.tick(stall).delivered == Delivered::Neutral);
+    CHECK(seen == header);
+    CHECK(rig.wait.sign == header + 2 * kGap && !rig.wait.armed);
+  }
+}
+
+// The gap is judged at the tick's first clock read, before the header's
+// sign arms: a first "starting" after a long silence keeps its own arm for
+// the next gap.
+void a_gap_before_a_first_starting_header_leaves_the_headers_arm() {
+  Rig rig;
+  CHECK(rig.tick().delivered == Delivered::NotRunning); // an unarmed step
+  test::set_state(rig.view, GARIM_HOST_STARTING);
+  rig.now += 30 * kFrequency;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.armed);
+  test::set_state(rig.view, GARIM_HOST_RUNNING);
+  rig.now += 30 * kFrequency;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.sign == rig.now);
+}
+
+// The lapped path notes its step before the lap's sign: a lap after a long
+// silence spends the old arm on that step and keeps its own. A tick inside
+// the beat timeout after it is no gap, so the lap's arm waits for the next.
+void a_gap_before_a_lap_leaves_the_laps_arm() {
+  Rig rig;
+  CHECK(rig.tick().delivered == Delivered::NotRunning); // an unarmed step
+  rig.now += 33333;
+  rig.publish(rig.now, 5);
+  CHECK(rig.tick(Rig::lap).delivered == Delivered::Neutral); // arms
+  rig.now += 30 * kFrequency;
+  const uint64_t lapped = rig.now;
+  CHECK(rig.tick(Rig::lap).delivered == Delivered::Neutral);
+  CHECK(rig.wait.armed && rig.wait.sign == lapped);
+  rig.now = lapped + kLimit; // the lap's frames are stale: no frame
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.armed && rig.wait.sign == lapped);
+  rig.now += 30 * kFrequency;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.sign == rig.now);
+}
+
 // --- A resting host's beat (ADR-0021, "Freshness": a resting host's beat
 // is proof of a start) --------------------------------------------------------
 //
 // The run's first look at a held table is Rig::look; a change of the host's
-// beat seen while the run is not served is Rig::prove.
+// beat seen while the run is not served is Rig::prove, which also arms a
+// gap, as FrameSource hands it on.
 
 struct Waking : Rig {
   using Rig::Rig;
@@ -671,7 +1006,10 @@ struct Waking : Rig {
     looked_at = now;
     note_first_look(wait, now);
   }
-  void prove() { note_proof(wait, false); }
+  void prove() {
+    note_beat_changed(wait);
+    note_proof(wait, false);
+  }
 };
 
 void a_proof_inside_the_allowance_counts_from_the_first_look() {
@@ -680,21 +1018,20 @@ void a_proof_inside_the_allowance_counts_from_the_first_look() {
   rig.now += 100000;
   rig.prove();
   CHECK(rig.absent() == Delivered::Neutral);
-  CHECK(rig.wait.wait == Wait::Counting && rig.wait.since == rig.looked_at);
-  rig.now = rig.looked_at + kAllowance - 1;
+  CHECK(rig.wait.has_sign && rig.wait.sign == rig.looked_at);
+  rig.walk_to(rig.looked_at + kAllowance - 1);
   CHECK(rig.absent() == Delivered::Neutral);
   rig.now = rig.looked_at + kAllowance;
   CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Over);
 }
 
-void a_proof_after_the_allowance_leaves_the_run_fresh() {
+void a_proof_after_the_allowance_takes_no_sign() {
   Waking rig;
   rig.look();
   rig.now += kAllowance;
   rig.prove();
   CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Fresh && !rig.wait.proof);
+  CHECK(!rig.wait.has_sign && !rig.wait.proof);
   // A later "starting" header still counts, as for a run with no proof.
   rig.now += 1000;
   test::set_state(rig.view, GARIM_HOST_STARTING);
@@ -707,32 +1044,32 @@ void the_allowance_counts_from_the_first_look_not_from_the_proof() {
   rig.now += 2000000;
   rig.prove();
   CHECK(rig.absent() == Delivered::Neutral);
-  rig.now = rig.looked_at + kAllowance;
+  rig.walk_to(rig.looked_at + kAllowance);
   CHECK(rig.absent() == Delivered::NotRunning);
 }
 
-void a_word_and_a_proof_on_one_tick_count_from_the_word() {
+void a_word_and_a_proof_on_one_tick_both_count() {
   Waking rig;
   rig.look();
   rig.now += 1000;
   rig.word = rig.now - 500;
   rig.prove();
   CHECK(rig.absent() == Delivered::Neutral);
-  CHECK(rig.wait.since == rig.word && rig.wait.remembered == rig.word);
-  CHECK(!rig.wait.proof && !rig.wait.proof_spent);
+  CHECK(rig.wait.remembered == rig.word);
+  CHECK(rig.wait.sign == rig.looked_at && rig.wait.proof_spent);
 }
 
-void a_starting_header_and_a_proof_on_one_tick_count_from_the_header() {
+void a_starting_header_and_a_proof_on_one_tick_count_from_the_later() {
   Waking rig(GARIM_HOST_STARTING);
   rig.look();
   rig.now += 1000;
   rig.prove();
   CHECK(rig.tick().delivered == Delivered::Neutral);
-  CHECK(rig.wait.since == rig.now && rig.wait.header_said);
-  CHECK(!rig.wait.proof && !rig.wait.proof_spent);
+  CHECK(rig.wait.sign == rig.now && rig.wait.starting);
+  CHECK(!rig.wait.proof && rig.wait.proof_spent);
 }
 
-void a_proof_does_not_move_a_count_from_the_runs_own_start() {
+void a_proof_beside_the_runs_own_start_counts_from_the_first_look() {
   Waking rig;
   const uint64_t t = rig.now;
   rig.start_own(t);
@@ -740,7 +1077,7 @@ void a_proof_does_not_move_a_count_from_the_runs_own_start() {
   rig.look();
   rig.prove();
   CHECK(rig.absent() == Delivered::Neutral);
-  CHECK(rig.wait.since == t && rig.wait.remembered == t);
+  CHECK(rig.wait.remembered == t && rig.wait.sign == rig.looked_at);
 }
 
 void a_proof_under_a_stopping_header_is_not_kept_after_the_header_goes() {
@@ -749,36 +1086,27 @@ void a_proof_under_a_stopping_header_is_not_kept_after_the_header_goes() {
   rig.prove();
   const TickResult r = rig.tick();
   CHECK(r.delivered == Delivered::NotRunning && r.stopping);
-  CHECK(rig.wait.wait == Wait::Fresh && !rig.wait.proof);
+  CHECK(!rig.wait.has_sign && !rig.wait.proof);
   test::set_state(rig.view, GARIM_HOST_RUNNING);
   rig.now += 1000;
   const TickResult after = rig.tick();
   CHECK(after.delivered == Delivered::NotRunning && !after.stopping);
-  CHECK(rig.wait.wait == Wait::Fresh);
+  CHECK(!rig.wait.has_sign);
 }
 
-void a_let_go_ends_a_count_from_a_proof_and_no_other() {
-  Waking proved;
-  proved.look();
-  proved.prove();
-  CHECK(proved.absent() == Delivered::Neutral);
-  note_let_go(proved.wait);
-  CHECK(proved.wait.wait == Wait::Fresh);
-  CHECK(proved.absent() == Delivered::NotRunning);
-  // The run's own start, the word and a header each keep their count.
-  Waking own;
-  own.start_own(own.now);
-  note_let_go(own.wait);
-  CHECK(own.absent() == Delivered::Neutral);
-  Waking word;
-  word.word = word.now;
-  CHECK(word.absent() == Delivered::Neutral);
-  note_let_go(word.wait);
-  CHECK(word.absent() == Delivered::Neutral);
-  Waking header(GARIM_HOST_STARTING);
-  CHECK(header.tick().delivered == Delivered::Neutral);
-  note_let_go(header.wait);
-  CHECK(header.absent() == Delivered::Neutral);
+// No let-go ends a count: a beat that stood still past its timeout (the
+// moment a filter lets go of the table) changes nothing here.
+void a_proof_counts_from_the_first_look_and_nothing_ends_it_early() {
+  Waking rig;
+  rig.look();
+  rig.prove();
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.walk_to(rig.looked_at + kGap + kGap / 2);
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.walk_to(rig.looked_at + kAllowance - 1);
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now += 1;
+  CHECK(rig.absent() == Delivered::NotRunning);
 }
 
 void a_flapping_beat_gets_one_allowance_and_no_more() {
@@ -786,31 +1114,21 @@ void a_flapping_beat_gets_one_allowance_and_no_more() {
   rig.look();
   rig.prove();
   CHECK(rig.absent() == Delivered::Neutral);
-  rig.now += 1500000;
-  note_let_go(rig.wait);
-  CHECK(rig.absent() == Delivered::NotRunning);
-  rig.now += 250000;
-  rig.prove(); // the beat moves again, well inside the allowance
-  CHECK(rig.absent() == Delivered::NotRunning);
-  CHECK(rig.wait.wait == Wait::Fresh);
-}
-
-void a_starting_header_after_the_proof_does_not_move_the_count() {
-  Waking rig;
-  rig.look();
-  rig.now += 1000;
-  rig.prove();
+  rig.walk_to(rig.looked_at + kGap + kGap / 2);
   CHECK(rig.absent() == Delivered::Neutral);
-  rig.now += 2000000;
-  test::set_state(rig.view, GARIM_HOST_STARTING);
-  CHECK(rig.tick().delivered == Delivered::Neutral);
-  CHECK(rig.wait.since == rig.looked_at);
-  rig.now = rig.looked_at + kAllowance;
-  CHECK(rig.tick().delivered == Delivered::NotRunning);
+  rig.walk_to(rig.now + kStep);
+  rig.prove(); // the beat moves again, well inside the allowance
+  CHECK(rig.absent() == Delivered::Neutral);
+  CHECK(rig.wait.sign == rig.looked_at);
+  rig.walk_to(rig.looked_at + kAllowance);
+  CHECK(rig.absent() == Delivered::NotRunning);
+  rig.walk_to(rig.now + kStep);
+  rig.prove();
+  CHECK(rig.absent() == Delivered::NotRunning);
 }
 
-// A proof dropped (under "stopping", or pending at a let-go) is not the
-// run's one count: a later proof inside the allowance still counts.
+// A proof dropped under "stopping" is not the run's one count: a later
+// proof inside the allowance still counts.
 void a_dropped_proof_does_not_spend_the_count() {
   Waking stopping(GARIM_HOST_STOPPING);
   stopping.look();
@@ -820,20 +1138,11 @@ void a_dropped_proof_does_not_spend_the_count() {
   stopping.now += 1000;
   stopping.prove();
   CHECK(stopping.tick().delivered == Delivered::Neutral);
-  CHECK(stopping.wait.since == stopping.looked_at);
-  Waking let_go;
-  let_go.look();
-  let_go.prove();
-  note_let_go(let_go.wait);
-  CHECK(!let_go.wait.proof && let_go.wait.proved);
-  let_go.now += 1000;
-  let_go.prove();
-  CHECK(let_go.absent() == Delivered::Neutral);
-  CHECK(let_go.wait.since == let_go.looked_at);
+  CHECK(stopping.wait.sign == stopping.looked_at);
 }
 
 // Each condition of withholding, alone, turned off; the bound's edge.
-void withheld_is_true_only_inside_the_bound_fresh_holding_and_not_stopping() {
+void withheld_is_true_only_inside_the_bound_holding_and_not_stopping() {
   const uint64_t t = 1000000000;
   WaitState looked;
   note_first_look(looked, t);
@@ -849,14 +1158,39 @@ void withheld_is_true_only_inside_the_bound_fresh_holding_and_not_stopping() {
   CHECK(!withheld(looked, Delivered::NotRunning, false, false, t, kLimit));
   CHECK(!withheld(looked, Delivered::NotRunning, true, true, t, kLimit));
   CHECK(!withheld(WaitState{}, Delivered::NotRunning, true, false, t, kLimit));
-  for (const Wait state : {Wait::Counting, Wait::Over}) {
-    WaitState w = looked;
-    w.wait = state;
-    CHECK(!withheld(w, Delivered::NotRunning, true, false, t, kLimit));
-  }
   WaitState proved = looked;
   proved.proved = true;
   CHECK(!withheld(proved, Delivered::NotRunning, true, false, t, kLimit));
+}
+
+// A run that has taken any sign, even one long expired, or holds a word's
+// stamp, is not withheld.
+void withheld_needs_a_run_with_no_sign() {
+  const uint64_t t = 1000000000;
+  WaitState looked;
+  note_first_look(looked, t);
+  CHECK(withheld(looked, Delivered::NotRunning, true, false, t, kLimit));
+  WaitState signed_long_ago = looked;
+  signed_long_ago.has_sign = true;
+  signed_long_ago.sign = t - 100 * kAllowance;
+  CHECK(!withheld(signed_long_ago, Delivered::NotRunning, true, false, t,
+                  kLimit));
+  WaitState word = looked;
+  word.remembered = t;
+  CHECK(!withheld(word, Delivered::NotRunning, true, false, t, kLimit));
+}
+
+void a_cleared_word_alone_is_not_running_and_withheld_by_the_rule() {
+  Waking rig;
+  rig.start_own(rig.now);
+  rig.look();
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.word = 0;
+  rig.now += 1000;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.remembered == 0 && !rig.wait.has_sign);
+  CHECK(
+      withheld(rig.wait, Delivered::NotRunning, true, false, rig.now, kLimit));
 }
 
 void a_clock_that_steps_back_withholds_nothing() {
@@ -886,6 +1220,10 @@ int main() {
   RUN(a_stopping_host_gives_the_placeholder_at_once);
   RUN(neutral_while_starting_then_not_running_after_the_allowance);
   RUN(starting_held_for_ever_gives_not_running_after_the_allowance_across_reopens);
+  RUN(a_starting_header_after_the_section_was_gone_counts_anew);
+  RUN(a_starting_header_that_went_and_came_back_counts_anew);
+  RUN(a_stopping_header_inside_the_allowance_of_a_host_frame_is_neutral);
+  RUN(a_run_fed_past_the_allowance_counts_from_its_last_host_frame);
   RUN(a_host_never_seen_starting_gives_not_running);
   RUN(an_unknown_host_state_is_read_as_running);
   RUN(the_second_try_uses_a_freshly_loaded_published_value);
@@ -900,43 +1238,54 @@ int main() {
   RUN(a_start_that_fails_says_not_running);
   RUN(a_runs_own_start_after_an_expired_inherited_stamp_shows_neutral);
   RUN(a_held_view_with_no_fresh_frame_reads_the_word_too);
-  RUN(a_stamp_and_a_starting_header_on_one_tick_count_from_the_stamp);
+  RUN(a_stamp_and_a_starting_header_on_one_tick_count_from_the_later);
   RUN(a_runs_own_start_that_fails_after_an_inherited_stamp_says_not_running);
   RUN(a_failed_start_after_the_header_said_starting_stays_neutral_until_the_allowance_ends);
   RUN(another_stamp_in_the_word_is_not_a_clear);
-  RUN(after_the_runs_own_start_from_over_is_cleared_another_instances_start_shows_neutral);
+  RUN(after_the_runs_own_start_ran_out_and_is_cleared_another_instances_start_shows_neutral);
   RUN(a_stamp_and_a_starting_header_on_one_tick_then_a_clear_stays_neutral);
   RUN(after_a_cleared_start_a_hand_started_host_shows_neutral);
   RUN(a_refusal_says_not_running);
   RUN(the_other_instance_in_the_process_sees_the_start);
-  RUN(a_host_starting_late_does_not_extend_the_filters_allowance);
+  RUN(a_starting_header_after_the_allowance_counts_anew);
   RUN(a_start_after_a_long_pause_shows_neutral);
   RUN(an_instance_that_runs_after_the_others_start_shows_neutral);
   RUN(a_stop_and_run_inside_a_start_shows_neutral);
-  RUN(a_later_start_elsewhere_does_not_reopen_a_runs_neutral);
+  RUN(a_later_start_elsewhere_counts_anew);
   RUN(a_pause_and_run_forgets_the_old_runs_header_time);
   RUN(a_hand_started_host_after_an_old_start_shows_neutral);
   RUN(a_starting_header_seen_with_a_fresh_frame_then_a_host_death_long_after_says_not_running);
-  RUN(a_failed_submit_from_over_stays_over);
-  RUN(a_hand_started_host_after_the_runs_allowance_ran_out_says_not_running);
-  RUN(a_lapped_readers_neutral_leaves_the_wait_alone);
+  RUN(a_failed_submit_after_the_allowance_stays_not_running);
+  RUN(a_lapped_readers_tick_is_a_sign_for_one_allowance);
   RUN(a_stamp_in_the_future_counts_as_inside);
-  RUN(a_header_count_is_not_moved_by_a_later_stamp_and_ends_over);
-  RUN(a_starting_header_while_over_leaves_over);
-  RUN(a_clear_first_seen_after_the_allowance_is_over_not_fresh);
+  RUN(a_later_stamp_counts_beside_a_header_count);
+  RUN(a_starting_header_frozen_past_the_allowance_says_not_running);
+  RUN(a_clear_first_seen_after_the_allowance_says_not_running);
   RUN(served_is_said_for_a_starting_header_and_a_host_frame_only);
+  RUN(a_cleared_word_ends_its_own_count_and_an_older_valid_sign_still_holds);
+  RUN(a_word_cleared_after_a_later_host_frame_does_not_end_the_count);
+  RUN(a_gap_gives_a_sign_only_when_armed);
+  RUN(a_gap_sign_disarms);
+  RUN(a_step_no_later_than_the_threshold_is_no_gap);
+  RUN(a_clock_that_steps_back_is_no_gap);
+  RUN(only_the_first_look_arms_a_gap);
+  RUN(a_host_frame_on_the_step_after_a_gap_arms_the_next_gap);
+  RUN(a_gap_inside_a_tick_takes_one_sign_for_one_arm);
+  RUN(a_gap_before_a_first_starting_header_leaves_the_headers_arm);
+  RUN(a_gap_before_a_lap_leaves_the_laps_arm);
   RUN(a_proof_inside_the_allowance_counts_from_the_first_look);
-  RUN(a_proof_after_the_allowance_leaves_the_run_fresh);
+  RUN(a_proof_after_the_allowance_takes_no_sign);
   RUN(the_allowance_counts_from_the_first_look_not_from_the_proof);
-  RUN(a_word_and_a_proof_on_one_tick_count_from_the_word);
-  RUN(a_starting_header_and_a_proof_on_one_tick_count_from_the_header);
-  RUN(a_proof_does_not_move_a_count_from_the_runs_own_start);
+  RUN(a_word_and_a_proof_on_one_tick_both_count);
+  RUN(a_starting_header_and_a_proof_on_one_tick_count_from_the_later);
+  RUN(a_proof_beside_the_runs_own_start_counts_from_the_first_look);
   RUN(a_proof_under_a_stopping_header_is_not_kept_after_the_header_goes);
-  RUN(a_let_go_ends_a_count_from_a_proof_and_no_other);
+  RUN(a_proof_counts_from_the_first_look_and_nothing_ends_it_early);
   RUN(a_flapping_beat_gets_one_allowance_and_no_more);
-  RUN(a_starting_header_after_the_proof_does_not_move_the_count);
   RUN(a_dropped_proof_does_not_spend_the_count);
-  RUN(withheld_is_true_only_inside_the_bound_fresh_holding_and_not_stopping);
+  RUN(withheld_is_true_only_inside_the_bound_holding_and_not_stopping);
+  RUN(withheld_needs_a_run_with_no_sign);
+  RUN(a_cleared_word_alone_is_not_running_and_withheld_by_the_rule);
   RUN(a_clock_that_steps_back_withholds_nothing);
   return TEST_EXIT_CODE();
 }
