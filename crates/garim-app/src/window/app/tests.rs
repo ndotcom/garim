@@ -38,7 +38,7 @@ use garim_vcam::{ReaderCount, SessionState};
 use garim_vision::Detection;
 use std::cell::RefCell;
 use std::fs;
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1243,6 +1243,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             sweep: SweepHandle::ended(SweepState::Clean),
             camera_start: false,
             clear_leftovers: counted_sweep,
+            shot: None,
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
@@ -39734,4 +39735,211 @@ fn user_opened_lines(with: &dyn Fn(&str) -> String) -> (Vec<String>, usize) {
     }
     found.sort();
     (found, read)
+}
+
+// The development tool's picture of the window (`Shot`).
+
+/// The pictures a shot's `take` was handed, in order.
+type Taken = Arc<Mutex<Vec<Arc<egui::ColorImage>>>>;
+
+/// Gives `app` a shot asked at its `after`-th drawn frame; what its `take`
+/// records. The rig builds its apps without [`run`], so the member is set
+/// here as `run` sets it from the parts.
+fn shot_on(app: &mut App, after: u32) -> Taken {
+    let taken = Taken::default();
+    let sink = Arc::clone(&taken);
+    let take: Box<dyn FnOnce(Arc<egui::ColorImage>) + Send> =
+        Box::new(move |image| sink.lock().expect("the list").push(image));
+    let after = NonZeroU32::new(after).expect("a frame");
+    app.shot = ShotState::from(Some(Shot { after, take }));
+    taken
+}
+
+/// The screenshot requests among `sent`, in order.
+fn screenshots(sent: Vec<ViewportCommand>) -> Vec<egui::ScreenshotCallback> {
+    sent.into_iter()
+        .filter_map(|command| match command {
+            ViewportCommand::Screenshot(callback) => Some(callback),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A picture as eframe would deliver it.
+fn delivered_picture() -> Arc<egui::ColorImage> {
+    Arc::new(egui::ColorImage::filled([2, 2], Color32::RED))
+}
+
+/// The one screenshot request of a shown full pass.
+fn the_ask(ctx: &egui::Context, app: &mut App) -> egui::ScreenshotCallback {
+    let mut asked = screenshots(full(ctx, app, Some(true), false));
+    assert_eq!(asked.len(), 1, "one ask");
+    asked.remove(0)
+}
+
+#[test]
+fn a_shot_is_asked_once_at_the_given_drawn_frame() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let _taken = shot_on(&mut app, 3);
+    for pass in 1..=6 {
+        let asked = screenshots(full(&ctx, &mut app, Some(true), false)).len();
+        assert_eq!(asked, usize::from(pass == 3), "pass {pass}");
+    }
+}
+
+#[test]
+fn no_shot_is_asked_without_the_member() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    for pass in 1..=8 {
+        let asked = screenshots(full(&ctx, &mut app, Some(true), false)).len();
+        assert_eq!(asked, 0, "pass {pass}");
+    }
+}
+
+#[test]
+fn a_hidden_windows_passes_do_not_count_toward_the_shot() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let _record = tray_on(&mut app);
+    let _taken = shot_on(&mut app, 3);
+    assert!(screenshots(full(&ctx, &mut app, Some(true), false)).is_empty());
+    // The close hides, as the tray is present; then four more hidden passes.
+    assert!(screenshots(full(&ctx, &mut app, Some(true), true)).is_empty());
+    assert!(app.hidden);
+    for pass in 2..=5 {
+        let asked = screenshots(full(&ctx, &mut app, Some(true), false)).len();
+        assert_eq!(asked, 0, "hidden pass {pass}");
+    }
+    app.set_hidden(false);
+    assert!(screenshots(full(&ctx, &mut app, Some(true), false)).is_empty());
+    let _ask = the_ask(&ctx, &mut app);
+}
+
+#[test]
+fn the_window_quits_after_the_shot_is_delivered_and_not_before() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    for pass in 1..=2 {
+        let sent = full(&ctx, &mut app, Some(true), false);
+        assert!(
+            !sent.contains(&ViewportCommand::Close),
+            "pass {pass}: {sent:?}"
+        );
+    }
+    let image = delivered_picture();
+    callback.complete(Arc::clone(&image));
+    {
+        let taken = taken.lock().expect("the list");
+        assert_eq!(taken.len(), 1);
+        assert!(Arc::ptr_eq(&taken[0], &image));
+    }
+    let sent = full(&ctx, &mut app, Some(true), false);
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(app.quitting);
+    for pass in 1..=3 {
+        let asked = screenshots(full(&ctx, &mut app, Some(true), false)).len();
+        assert_eq!(asked, 0, "later pass {pass}");
+    }
+}
+
+#[test]
+fn a_shot_delivered_while_hidden_still_quits_and_hands_nothing_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let _record = tray_on(&mut app);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    // The close becomes a hide; the same pass's `ui` is a hidden one.
+    full(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    callback.complete(delivered_picture());
+    // As eframe runs a hidden window: `logic` only.
+    let sent = logic(&ctx, &mut app, Some(false), false);
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(app.quitting);
+    assert!(taken.lock().expect("the list").is_empty());
+    let sent = logic(&ctx, &mut app, Some(false), true);
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::Visible(true)), "{sent:?}");
+}
+
+#[test]
+fn a_shot_of_a_window_reported_unseen_is_not_handed_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    full(&ctx, &mut app, Some(false), false);
+    callback.complete(delivered_picture());
+    assert!(taken.lock().expect("the list").is_empty());
+    let sent = full(&ctx, &mut app, Some(true), false);
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(app.quitting);
+}
+
+#[test]
+fn a_shot_whose_next_pass_is_launching_is_not_handed_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    // As a successor's launch leaves it: the window out of sight.
+    app.attempt = Attempt::Launching;
+    app.launch_deadline = Some(rig_now() + Duration::from_secs(60));
+    full(&ctx, &mut app, Some(true), false);
+    assert!(app.launching(), "the premise: the pass was a launching one");
+    callback.complete(delivered_picture());
+    assert!(taken.lock().expect("the list").is_empty());
+}
+
+#[test]
+fn a_shot_whose_next_pass_is_the_last_windows_is_not_handed_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    app.installing.last_window = Some(AtPath::Nothing);
+    full(&ctx, &mut app, Some(true), false);
+    callback.complete(delivered_picture());
+    assert!(taken.lock().expect("the list").is_empty());
+}
+
+#[test]
+fn passes_of_one_frame_count_once() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let _taken = shot_on(&mut app, 2);
+    // egui runs `ui` twice in this one frame: a discarded pass, then one.
+    let passes = frame_of_passes(&ctx, true, |ui| app.both(ui));
+    assert_eq!(passes, 2, "the premise: two passes of one frame");
+    assert!(
+        matches!(app.shot, ShotState::Waiting { .. }),
+        "asked within the first frame"
+    );
+    let _ask = the_ask(&ctx, &mut app);
+}
+
+#[test]
+fn a_waiting_shot_asks_for_its_next_frame() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    for _ in 0..3 {
+        full(&ctx, &mut app, Some(true), false);
+    }
+    let seen = repaints(&ctx);
+    let list = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clone();
+    full(&ctx, &mut app, Some(true), false);
+    assert!(
+        !asked(&seen, Duration::ZERO),
+        "the premise: a still screen asks for no frame at once: {:?}",
+        list(&seen)
+    );
+    let _taken = shot_on(&mut app, 5);
+    seen.lock().expect("the list").clear();
+    full(&ctx, &mut app, Some(true), false);
+    assert!(asked(&seen, Duration::ZERO), "{:?}", list(&seen));
 }

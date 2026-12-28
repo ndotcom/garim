@@ -46,5 +46,5 @@ pub(crate) mod test_support;
 pub(crate) mod tray;
 
 pub use app::{
-    CameraAccess, DriverSetupSeam, Failed, Parts, RestartSeam, StartScreen, UpdateSeam, run,
+    CameraAccess, DriverSetupSeam, Failed, Parts, RestartSeam, Shot, StartScreen, UpdateSeam, run,
 };
