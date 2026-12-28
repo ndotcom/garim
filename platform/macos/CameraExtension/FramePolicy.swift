@@ -163,11 +163,12 @@ public enum FedAge {
         case badTimestamp
     }
 
-    /// `arrival` is the staleness clock at take (`CLOCK_MONOTONIC_RAW`);
-    /// `hostNow` and `presented` are host-clock nanoseconds, `presented` nil
-    /// when the sample's time was invalid, not numeric or negative. A time
-    /// in the future counts as now. The queueing age is moved onto the
-    /// staleness clock by subtracting it from `arrival`, saturating at 0.
+    /// `arrival` is the staleness clock read when the sink's request
+    /// completed (`CLOCK_MONOTONIC_RAW`); `hostNow` and `presented` are
+    /// host-clock nanoseconds, `presented` nil when the sample's time was
+    /// invalid, not numeric or negative. A time in the future counts as now.
+    /// The queueing age is moved onto the staleness clock by subtracting it
+    /// from `arrival`, saturating at 0.
     public static func judge(arrival: UInt64, hostNow: UInt64, presented: UInt64?, timeout: UInt64)
         -> Verdict
     {
