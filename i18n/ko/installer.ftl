@@ -2,8 +2,8 @@
 # line each, no attribute, no percent sign, no placeable except { $names }
 # once in installer-in-use-named and installer-in-use-named-more. The app is
 # "가림"; "Garim Camera" stays in Latin letters; "Garim" in Latin letters
-# only where a sentence names the folder or the Start-menu entry as the
-# system writes it.
+# only where a sentence names the folder, the Start-menu entry or the entry
+# in Windows' list of installed apps as the system writes it.
 # installer-needs-x64 and installer-needs-arm64, one per Setup, replace
 # Inno Setup's own sentence for a computer that Setup refuses before it
 # starts (the wrong processor, a 32-bit Windows, or a Windows older than
@@ -74,4 +74,4 @@ installer-does-remove = 이 모두를 없애려면 Windows의 설정 > 앱에 �
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-does-update = 자동 업데이트가 켜져 있으면(처음에는 켜져 있어요) 가림은 새 버전이 있는지 GitHub에 물어봐요. 시작하고 잠시 뒤에 한 번, 그 뒤로는 실행 중에 하루에 한 번쯤이에요. 새 버전이 있으면 스스로 내려받고, 가림 창에서 알린 뒤에 그 버전의 설치 프로그램을 시작해요. 그러면 Windows가 허용할지 물어봐요.
 # draft (Windows installer): not yet confirmed by the maintainer
-installer-does-privacy = 이 요청에는 다른 요청에 들어 있는 것 말고는 사용자나 이 컴퓨터에 관한 정보가 들어 있지 않아요. GitHub는 네트워크 주소를 볼 수 있고, 내려받기에서는 이 가림이 최신 버전이 아니라는 것도 알 수 있어요. 이 모두를 끄려면 가림의 설정에서 자동 업데이트를 꺼 주세요. 개인정보 안내:
+installer-does-privacy = 이 요청에는 어느 요청에나 들어 있는 것 말고는 사용자나 이 컴퓨터에 관한 정보가 들어 있지 않아요. GitHub는 네트워크 주소를 볼 수 있고, 내려받기에서는 이 가림이 최신 버전이 아니라는 것도 알 수 있어요. 이 모두를 끄려면 가림의 설정에서 자동 업데이트를 꺼 주세요. 개인정보 안내:
