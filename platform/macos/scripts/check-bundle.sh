@@ -634,14 +634,13 @@ rule_usage() {
     while IFS= read -r -d '' entry; do
         fail usage "$(rel "$entry"): Contents/Resources holds no InfoPlist.* beside the .lproj directories"
     done < <(find "$contents/Resources" -mindepth 1 -maxdepth 1 -iname 'InfoPlist.*' -print0 2>/dev/null)
-    # Every folder found, not a fixed pair, so that an extra one is held to
-    # the same form.
+    # Every folder found is held to the one form, an extra one too.
     for entry in ${entries[@]+"${entries[@]}"}; do
         files=()
         while IFS= read -r -d '' file; do files+=("$(basename "$file")"); done < <(find \
             "$contents/Resources/$entry" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
         if [[ ${#files[@]} -ne 1 || ${files[0]} != InfoPlist.strings ]]; then
-            fail usage "$entry must hold only InfoPlist.strings; it holds ${#files[@]} entries"
+            fail usage "$(rel "$contents/Resources/$entry") must hold only InfoPlist.strings; it holds ${#files[@]} entries"
         fi
         usage_strings "$entry" "$english"
     done
@@ -659,15 +658,18 @@ is_one_of() {
 
 # usage_languages <the listed tags, one per line> [the .lproj names found...]:
 # each listed tag has its <tag>.lproj, and each name found is a listed tag's.
+# Names are compared whole, so a newline in a folder's name separates
+# nothing.
 usage_languages() {
-    local listed=$1 tag entry
+    local listed=$1 tag entry tags=()
     shift
-    while IFS= read -r tag; do
+    while IFS= read -r tag; do tags+=("$tag"); done <<<"$listed"
+    for tag in "${tags[@]}"; do
         is_one_of "$tag.lproj" "$@" || fail usage "Contents/Resources lacks $tag.lproj, which i18n/$tag calls for"
-    done <<<"$listed"
+    done
     for entry; do
-        if [[ $entry != *.lproj ]] || ! grep -qxF -- "${entry%.lproj}" <<<"$listed"; then
-            fail usage "Contents/Resources holds $entry, which no directory of i18n names"
+        if [[ $entry != *.lproj ]] || ! is_one_of "${entry%.lproj}" "${tags[@]}"; then
+            fail usage "$(rel "$contents/Resources/$entry") is a folder no directory of i18n names"
         fi
     done
 }

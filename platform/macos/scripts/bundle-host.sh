@@ -105,10 +105,10 @@ extension_text=$("$(dirname "$0")/usage-string.sh" --message extension-usage-des
 # The languages the bundle carries: one per directory of i18n/, as
 # languages.sh lists them, each with its macos.ftl. Each text is read once
 # here, before anything is written, so that a refused one leaves a previous
-# bundle as it was. This read prints; the writing read below also checks the
-# written file with plutil -lint, which this one does not, so a text only
-# that check refuses (a code point above U+10FFFF) still fails after the old
-# bundle is gone.
+# bundle as it was. This read discards what it prints (it goes to
+# /dev/null) and does not run plutil -lint; the writing read below does, so
+# a text only that check refuses (a code point above U+10FFFF) still fails
+# after the old bundle is gone.
 language_list=$("$(dirname "$0")/languages.sh" "$repository/i18n")
 languages=() usage_files=()
 while IFS= read -r language; do

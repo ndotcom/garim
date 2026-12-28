@@ -587,7 +587,26 @@ fresh an_extra_localization_fails
 cp -R "$app/Contents/Resources/en.lproj" "$app/Contents/Resources/qaa.lproj"
 run_check --i18n "$i18n"
 verdict an_extra_localization_fails 1 \
-    'check-bundle: usage: Contents/Resources holds qaa.lproj, which no directory of i18n names'
+    'check-bundle: usage: Contents/Resources/qaa.lproj is a folder no directory of i18n names'
+
+# A newline in a folder's name is no separator between names, and the
+# message stays on one line, the name escaped.
+fresh a_localization_named_with_a_newline_fails_usage
+write_strings "$app/Contents/Resources/ko"$'\n'"en.lproj/InfoPlist.strings" 'Fixture camera text, Korean.'
+run_check --i18n "$i18n"
+! grep -q '^en\.lproj' <<<"$out" || status=999
+verdict a_localization_named_with_a_newline_fails_usage 1 \
+    "check-bundle: usage: \$'Contents/Resources/ko\\nen.lproj' is a folder no directory of i18n names"
+
+# A folder spelt in another letter case is not en.lproj (a two-step rename,
+# for a case-insensitive volume).
+fresh a_localization_spelt_in_another_case_fails
+mv "$app/Contents/Resources/en.lproj" "$app/Contents/Resources/en-renamed"
+mv "$app/Contents/Resources/en-renamed" "$app/Contents/Resources/en.LPROJ"
+run_check --i18n "$i18n"
+verdict a_localization_spelt_in_another_case_fails 1 \
+    'check-bundle: usage: Contents/Resources lacks en.lproj, which i18n/en calls for' \
+    'check-bundle: usage: Contents/Resources must hold en.lproj'
 
 fresh a_third_language_with_its_localization_passes
 cp -R "$i18n" "$tmp/third-i18n"
@@ -614,7 +633,7 @@ write_strings "$app/Contents/Resources/qaa.lproj/InfoPlist.strings" 'A third lan
 echo 'fixture' >"$app/Contents/Resources/qaa.lproj/InfoPlist.stringsdict"
 run_check
 verdict an_extra_localization_is_still_held_to_the_form 1 \
-    'check-bundle: usage: qaa.lproj must hold only InfoPlist.strings; it holds 2 entries'
+    'check-bundle: usage: Contents/Resources/qaa.lproj must hold only InfoPlist.strings; it holds 2 entries'
 
 fresh a_strings_file_that_does_not_lint_fails
 echo '"NSCameraUsageDescription" = "unterminated' >"$app/Contents/Resources/ko.lproj/InfoPlist.strings"
@@ -735,7 +754,7 @@ run_check --i18n "$tmp/refused-i18n"
 verdict a_fluent_file_the_reader_refuses_fails_usage_and_the_rest_runs 1 \
     "check-bundle: usage: usage-string.sh: $tmp/refused-i18n/en/macos-extension.ftl: the text holds { or }" \
     "check-bundle: usage: languages.sh: $tmp/refused-i18n/en/macos.ftl: missing or not a regular file" \
-    '!check-bundle: usage: check-bundle' "!$extension_unlike" '!lacks' '!which no directory of i18n names' \
+    '!check-bundle: usage: check-bundle' "!$extension_unlike" '!lacks' '!a folder no directory of i18n names' \
     "$last_note"
 
 fresh an_i18n_directory_without_the_extension_file_fails_usage
@@ -744,7 +763,7 @@ mkdir -p "$tmp/empty-i18n"
 run_check --i18n "$tmp/empty-i18n"
 verdict an_i18n_directory_without_the_extension_file_fails_usage 1 \
     "check-bundle: usage: usage-string.sh: $tmp/empty-i18n/en/macos-extension.ftl: cannot be read" \
-    "check-bundle: usage: languages.sh: $tmp/empty-i18n: no en" '!lacks' '!which no directory of i18n names' \
+    "check-bundle: usage: languages.sh: $tmp/empty-i18n: no en" '!lacks' '!a folder no directory of i18n names' \
     "$last_note"
 
 fresh a_bundle_without_an_extension_fails_and_the_rest_runs
@@ -2411,6 +2430,10 @@ for name in EN en_US zh-hans pt-br Base x-foo en- es-419 'a b'; do
     languages_fail "languages_refuses_a_name_that_is_no_tag ($name)" "$tree" \
         "languages.sh: $tree/$name: not a language tag Garim's bundle can carry"
 done
+# A name with a newline: the message is matched from where its name ends.
+language_tree no-tag-newline $'en\nx'
+languages_fail languages_refuses_a_name_that_is_no_tag_with_a_newline "$tree" \
+    ": not a language tag Garim's bundle can carry"
 
 language_tree plain-file en
 echo 'fixture' >"$tree/README"
