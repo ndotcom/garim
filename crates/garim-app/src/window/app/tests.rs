@@ -2883,21 +2883,10 @@ fn there_is_no_lock_watch_off_windows() {
     assert!(platform::watch_lock(Box::new(|_| {})).is_none());
 }
 
-/// Every line with its comment cut, joined with no white space, up to the
-/// first `#[cfg(test)]`.
+/// `text`'s product code with no whitespace, read past test items
+/// wherever they stand ([`crate::window::test_support::product_compact`]).
 fn compact_outside_tests(text: &str) -> String {
-    let compact: String = text
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or(""))
-        .collect::<String>()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    compact
-        .split("#[cfg(test)]")
-        .next()
-        .unwrap_or("")
-        .to_owned()
+    crate::window::test_support::product_compact(text)
 }
 
 /// How often `call` occurs outside tests in the crate's sources, each read

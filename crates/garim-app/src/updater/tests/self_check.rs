@@ -66,14 +66,10 @@ fn product_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// `text`'s lines above its first line that is exactly `#[cfg(test)]`, as
-/// the crate's other source-text tests split a file; CRLF read as LF.
+/// `text`'s product code by lines, comments gone and test items removed
+/// wherever they stand ([`crate::window::test_support::product_lines`]).
 fn product_lines(text: &str) -> Vec<String> {
-    text.replace("\r\n", "\n")
-        .lines()
-        .take_while(|line| line.trim() != "#[cfg(test)]")
-        .map(str::to_owned)
-        .collect()
+    crate::window::test_support::product_lines(text)
 }
 
 /// `SelfCheck::set` is exported only because the check at start, in
@@ -82,8 +78,11 @@ fn product_lines(text: &str) -> Vec<String> {
 fn only_the_check_at_start_sets_the_verdict() {
     // Built in pieces, so this test's own text is not a match.
     let calls = [concat!("holder", ".set("), concat!(".set(", "SelfVerdict")];
-    let split = product_lines("a\r\nholder.set(x);\r\n#[cfg(test)]\r\nb.set(y);\r\n");
-    assert_eq!(split, ["a", "holder.set(x);"]);
+    let split =
+        product_lines("a\r\nholder.set(x);\r\n#[cfg(test)]\r\nfn t() { b.set(y); }\r\nc();\r\n");
+    let has = |text: &str| split.iter().any(|line| line.contains(text));
+    assert!(has("holder.set(x);") && has("c();"), "{split:?}");
+    assert!(!has("b.set(y);"), "{split:?}");
 
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();

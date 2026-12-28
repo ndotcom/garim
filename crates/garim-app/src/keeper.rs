@@ -4427,14 +4427,13 @@ mod tests {
     /// predicates are called in `shown_now` and nowhere else.
     #[test]
     fn only_shown_now_decides_whether_the_window_is_shown() {
-        let compact: String = include_str!("keeper.rs")
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .collect::<String>()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        let outside_tests = compact.split("#[cfg(test)]").next().unwrap_or("");
+        let outside_tests = crate::window::test_support::product_compact(include_str!("keeper.rs"));
+        // The sentinel: this test's own function stands only in the test
+        // module, so a needle below cannot be met by test code.
+        assert!(
+            !outside_tests.contains("fnonly_shown_now_decides_whether_the_window_is_shown("),
+            "keeper.rs's test module was read as product code"
+        );
         let start = outside_tests.find("fnshown_now(").unwrap();
         let length = outside_tests[start..].find("}}").unwrap();
         let body = &outside_tests[start..start + length];
