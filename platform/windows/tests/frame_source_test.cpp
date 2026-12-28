@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,13 @@ struct Sample {
     fill_neutral(Format::I420, neutral.data());
     return bytes == neutral;
   }
+  // The "Garim is not running" picture, as convert's draw_not_running
+  // writes it.
+  bool is_not_running() const {
+    std::vector<uint8_t> picture(bytes.size());
+    draw_not_running(Format::I420, picture.data());
+    return bytes == picture;
+  }
 };
 
 const uint8_t *map_nothing(HANDLE) { return nullptr; }
@@ -99,7 +107,7 @@ void an_absent_name_gives_the_placeholder() {
   Sample sample;
   CHECK(source.fill(Format::I420, sample.data(), state) ==
         Delivered::NotRunning);
-  CHECK(sample.is_neutral());
+  CHECK(sample.is_not_running());
   CHECK(source.counters().opened == 0 && !source.counters().holding);
 }
 
@@ -114,7 +122,7 @@ void check_refused(const std::wstring &name, const wchar_t *what) {
   if (counters.refused_trust != 1) {
     std::printf("  %ls was not refused for its descriptor\n", what);
   }
-  CHECK(got == Delivered::NotRunning && sample.is_neutral());
+  CHECK(got == Delivered::NotRunning && sample.is_not_running());
   CHECK(counters.refused_trust == 1 && counters.opened == 0 &&
         !counters.holding);
 }
@@ -325,7 +333,7 @@ void a_section_smaller_than_the_layout_is_refused() {
   Sample sample;
   CHECK(source.fill(Format::I420, sample.data(), state) ==
         Delivered::NotRunning);
-  CHECK(sample.is_neutral());
+  CHECK(sample.is_not_running());
   CHECK(source.counters().refused_map == 1 && !source.counters().holding);
 }
 
@@ -339,7 +347,7 @@ void a_view_that_cannot_be_mapped_gives_the_placeholder() {
   Sample sample;
   CHECK(source.fill(Format::I420, sample.data(), state) ==
         Delivered::NotRunning);
-  CHECK(sample.is_neutral());
+  CHECK(sample.is_not_running());
   CHECK(source.counters().refused_map == 1 && !source.counters().holding);
 }
 
@@ -354,9 +362,11 @@ void nothing_fresh_closes_the_section_and_a_later_tick_opens_it_again() {
     FrameSource source(name.c_str(), clock.clock);
     CHECK(source.fill(Format::I420, sample.data(), state) ==
           Delivered::HostFrame);
+    // Stale after a frame: inside that frame's allowance, the neutral frame.
     clock.now += limit_ticks(kFrequency);
     CHECK(source.fill(Format::I420, sample.data(), state) ==
-          Delivered::NotRunning);
+          Delivered::Neutral);
+    CHECK(sample.is_neutral());
     CHECK(!source.counters().holding);
     host.publish(clock.now);
     CHECK(source.fill(Format::I420, sample.data(), state) ==
@@ -372,7 +382,8 @@ void nothing_fresh_closes_the_section_and_a_later_tick_opens_it_again() {
 }
 
 // A host that says "stopping" and one that is killed (its handle simply
-// closes): either way a new host's section is read at a later tick.
+// closes): either way a new host's section is read at a later tick, and in
+// between, inside the allowance of the last frame, the neutral frame shows.
 void a_new_hosts_section_is_picked_up_without_the_consumer_doing_anything() {
   const std::wstring name = test::test_name(L"restart");
   FakeClock clock;
@@ -386,7 +397,8 @@ void a_new_hosts_section_is_picked_up_without_the_consumer_doing_anything() {
           Delivered::HostFrame);
     test::set_state(first.section.view, GARIM_HOST_STOPPING);
     CHECK(source.fill(Format::I420, sample.data(), state) ==
-          Delivered::NotRunning);
+          Delivered::Neutral);
+    CHECK(sample.is_neutral());
   }
   {
     Host second(name);
@@ -397,8 +409,7 @@ void a_new_hosts_section_is_picked_up_without_the_consumer_doing_anything() {
     second.section.close(); // killed: no "stopping"
   }
   clock.now += limit_ticks(kFrequency);
-  CHECK(source.fill(Format::I420, sample.data(), state) ==
-        Delivered::NotRunning);
+  CHECK(source.fill(Format::I420, sample.data(), state) == Delivered::Neutral);
   CHECK(sample.is_neutral());
   Host third(name);
   CHECK(third.section.ok);
@@ -458,7 +469,7 @@ void a_null_or_overlong_name_opens_nothing() {
     Sample sample;
     CHECK(source.fill(Format::I420, sample.data(), state) ==
           Delivered::NotRunning);
-    CHECK(sample.is_neutral() && source.counters().opened == 0);
+    CHECK(sample.is_not_running() && source.counters().opened == 0);
   }
 }
 
@@ -561,6 +572,19 @@ struct Reader {
     clock.now += ticks;
     source.beat(0);
     return source.fill(Format::I420, sample.data(), state);
+  }
+  // The clock moved to `to` with the streaming thread beating at least every
+  // beat period on the way (no gap); `beating`, when given, beats before
+  // each look, as a live host does.
+  void walk_to(uint64_t to, Table *beating = nullptr) {
+    while (clock.now + kPeriod < to) {
+      if (beating != nullptr) {
+        beating->beat();
+      }
+      clock.now += kPeriod;
+      source.beat(0);
+    }
+    clock.now = to;
   }
 };
 
@@ -1338,7 +1362,9 @@ void a_wish_is_not_taken_for_an_older_generation() {
 // Frames only once its camera is open. A run's first look at a held table
 // withholds a tick that would say "not running", for at most the freshness
 // limit; a change of the beat while the run is not served counts the
-// start-up allowance from that first look, once in the run.
+// start-up allowance from that first look, once in the run. A test that
+// moves the clock by more than the beat timeout over a run that would arm a
+// gap walks it (Reader::walk_to) unless the gap is what it tests.
 
 constexpr uint64_t kTick = 33333; // 30 frames a second
 const uint64_t kLimit = limit_ticks(kFrequency);
@@ -1375,7 +1401,7 @@ void a_dead_table_is_withheld_for_the_bound_then_says_not_running() {
   }
   reader.clock.now = t0 + kLimit;
   CHECK(reader.tick() == Delivered::NotRunning);
-  CHECK(reader.sample.is_neutral());
+  CHECK(reader.sample.is_not_running());
 }
 
 void a_proof_after_the_bound_still_shows_neutral_from_the_first_look() {
@@ -1388,8 +1414,8 @@ void a_proof_after_the_bound_still_shows_neutral_from_the_first_look() {
   CHECK(reader.tick() == Delivered::NotRunning);
   table.beat();
   CHECK(reader.tick(kTick) == Delivered::Neutral);
+  reader.walk_to(t0 + kAllowanceTicks - 1, &table);
   table.beat();
-  reader.clock.now = t0 + kAllowanceTicks - 1;
   CHECK(reader.tick() == Delivered::Neutral);
   table.beat();
   reader.clock.now = t0 + kAllowanceTicks;
@@ -1457,19 +1483,24 @@ void a_stream_restarted_inside_a_run_gets_no_second_first_look() {
   CHECK(reader.tick() == Delivered::NotRunning);
 }
 
-void a_host_that_dies_after_its_proof_says_not_running_after_the_let_go() {
+// The let-go (the beat stood still past its timeout) changes nothing: the
+// count from the proof runs from the first look to its end.
+void a_host_that_dies_after_its_proof_says_not_running_one_allowance_after_the_first_look() {
   const Names names(L"p-dies");
   Table table(names);
   Reader reader(names);
+  const uint64_t t0 = reader.clock.now;
   CHECK(reader.tick() == Delivered::Nothing);
   table.beat();
   CHECK(reader.tick(kTick) == Delivered::Neutral);
-  const uint64_t last_beat = reader.clock.now;
-  while (reader.clock.now + kTick - last_beat <= kBeatTimeout) {
+  bool let_go = false;
+  while (reader.clock.now + kTick < t0 + kAllowanceTicks) {
     CHECK(reader.tick(kTick) == Delivered::Neutral);
+    let_go = let_go || !reader.source.counters().table_held;
   }
+  CHECK(let_go);
   CHECK(reader.tick(kTick) == Delivered::NotRunning);
-  CHECK(!reader.source.counters().table_held);
+  CHECK(reader.sample.is_not_running());
   for (int i = 0; i < 3; ++i) {
     CHECK(reader.tick(kTick) == Delivered::NotRunning);
   }
@@ -1484,31 +1515,39 @@ void tick_until_let_go(Reader &reader) {
   CHECK(!reader.source.counters().table_held);
 }
 
-void a_host_restarted_mid_run_says_not_running_until_its_frames_appear() {
+// A camera change under a reader: the host's loop says "stopping", its
+// section goes, and a new loop says "starting" and feeds, while the host's
+// beat goes on. Every tick in between shows the neutral frame.
+void a_served_run_whose_host_stops_and_restarts_shows_the_neutral_frame_not_the_picture() {
   const Names names(L"p-mid-restart");
+  Table table(names);
   Reader reader(names);
   {
-    Table first(names);
-    CHECK(reader.tick() == Delivered::Nothing);
-    first.beat();
+    Host first(names.frames);
+    first.publish(reader.clock.now);
+    table.beat();
+    CHECK(reader.tick() == Delivered::HostFrame);
+    test::set_state(first.section.view, GARIM_HOST_STOPPING);
+    table.beat();
     CHECK(reader.tick(kTick) == Delivered::Neutral);
-    for (int i = 0; i < 100 && reader.source.counters().table_held; ++i) {
-      reader.tick(kTick);
-    }
-    CHECK(reader.tick(kTick) == Delivered::NotRunning);
+    CHECK(reader.sample.is_neutral());
   }
-  reader.tick(kPeriod); // the table's name is free: the host is gone
-  Table second(names);  // started again by something else
-  for (int i = 0; i < 3; ++i) {
-    second.beat();
+  const uint64_t gone = reader.clock.now;
+  while (reader.clock.now < gone + 3 * kFrequency) {
+    table.beat();
+    CHECK(reader.tick(kPeriod) == Delivered::Neutral);
+    CHECK(reader.sample.is_neutral());
   }
-  for (int i = 0; i < 12; ++i) {
-    CHECK(reader.tick(kTick) == Delivered::NotRunning);
-  }
-  CHECK(reader.source.counters().table_held);
-  Host host(names.frames);
-  test::set_state(host.section.view, GARIM_HOST_STARTING);
+  Host second(names.frames);
+  test::set_state(second.section.view, GARIM_HOST_STARTING);
+  table.beat();
   CHECK(reader.tick(kTick) == Delivered::Neutral);
+  CHECK(reader.sample.is_neutral());
+  test::set_state(second.section.view, GARIM_HOST_RUNNING);
+  reader.clock.now += kTick;
+  second.publish(reader.clock.now);
+  table.beat();
+  CHECK(reader.tick() == Delivered::HostFrame);
 }
 
 void a_run_that_joined_a_feeding_host_shows_neutral_from_a_restarted_hosts_starting_header() {
@@ -1524,8 +1563,9 @@ void a_run_that_joined_a_feeding_host_shows_neutral_from_a_restarted_hosts_start
 }
 
 // The frames stop inside the bound counted from the first look: the run
-// was served, so the tick says "not running" and is not withheld.
-void frames_that_stop_for_a_run_that_joined_a_feeding_host_say_not_running() {
+// was served, so the tick is not withheld; the last frame's allowance holds
+// the neutral frame.
+void frames_that_stop_for_a_run_that_joined_a_feeding_host_show_the_neutral_frame() {
   const Names names(L"p-joined-stop");
   Table table(names);
   Host host(names.frames);
@@ -1536,37 +1576,27 @@ void frames_that_stop_for_a_run_that_joined_a_feeding_host_say_not_running() {
     table.beat();
     CHECK(reader.tick() == Delivered::HostFrame);
   }
-  CHECK(reader.tick(kTick) == Delivered::NotRunning);
+  CHECK(reader.tick(kTick) == Delivered::Neutral);
+  CHECK(reader.sample.is_neutral());
 }
 
+// A served run keeps no proof: the host's beats give no sign, and the run
+// says "not running" one allowance after its frame.
 void a_proof_after_the_run_was_served_changes_nothing() {
   const Names names(L"p-served");
   Table table(names);
   Host host(names.frames);
   Reader reader(names);
-  host.publish(reader.clock.now);
+  const uint64_t fed = reader.clock.now;
+  host.publish(fed);
   CHECK(reader.tick() == Delivered::HostFrame);
   table.beat();
-  CHECK(reader.tick(kLimit) == Delivered::NotRunning);
+  CHECK(reader.tick(kLimit) == Delivered::Neutral);
+  reader.walk_to(fed + kAllowanceTicks - 1, &table);
   table.beat();
-  CHECK(reader.tick(kTick) == Delivered::NotRunning);
-}
-
-void a_starting_header_after_the_proofs_allowance_ran_out_says_not_running() {
-  const Names names(L"p-over");
-  Table table(names);
-  Reader reader(names);
-  const uint64_t t0 = reader.clock.now;
-  CHECK(reader.tick() == Delivered::Nothing);
+  CHECK(reader.tick() == Delivered::Neutral);
   table.beat();
-  CHECK(reader.tick(kTick) == Delivered::Neutral);
-  table.beat();
-  reader.clock.now = t0 + kAllowanceTicks;
-  CHECK(reader.tick() == Delivered::NotRunning);
-  Host host(names.frames);
-  test::set_state(host.section.view, GARIM_HOST_STARTING);
-  table.beat();
-  CHECK(reader.tick(kTick) == Delivered::NotRunning);
+  CHECK(reader.tick(1) == Delivered::NotRunning);
 }
 
 // "Stopping": never withheld, and a proof under it begins no count, then or
@@ -1650,12 +1680,12 @@ void a_reclaim_does_not_restart_the_allowance() {
   CHECK(reader.tick(kTick) == Delivered::Neutral);
   test::store32(table.section.view,
                 Table::record_at(0) + GARIM_RECORD_OFFSET_TOKEN, 0); // freed
+  reader.walk_to(t0 + 5 * kFrequency, &table);
   table.beat();
-  reader.clock.now = t0 + 5 * kFrequency;
   CHECK(reader.tick() == Delivered::Neutral);
   CHECK(table.claimed() == 1 && table.wake.was_set());
+  reader.walk_to(t0 + kAllowanceTicks - 1, &table);
   table.beat();
-  reader.clock.now = t0 + kAllowanceTicks - 1;
   CHECK(reader.tick() == Delivered::Neutral);
   table.beat();
   reader.clock.now = t0 + kAllowanceTicks;
@@ -1684,7 +1714,9 @@ void a_lapped_reader_is_never_withheld() {
   CHECK(reader.tick(kTick) == Delivered::Neutral);
 }
 
-void a_proof_while_host_frames_flow_leaves_the_run_fresh() {
+// Beats while the host feeds are no proof: the run counts from its last
+// frame and from nothing the beat said.
+void a_proof_while_host_frames_flow_takes_no_sign() {
   const Names names(L"p-flowing");
   Table table(names);
   Host host(names.frames);
@@ -1695,8 +1727,12 @@ void a_proof_while_host_frames_flow_leaves_the_run_fresh() {
     table.beat();
     CHECK(reader.tick() == Delivered::HostFrame);
   }
+  const uint64_t last = reader.clock.now;
   table.beat();
-  CHECK(reader.tick(kLimit) == Delivered::NotRunning);
+  CHECK(reader.tick(kLimit) == Delivered::Neutral);
+  reader.walk_to(last + kAllowanceTicks, &table);
+  table.beat();
+  CHECK(reader.tick() == Delivered::NotRunning);
 }
 
 // At one frame a second the slices of the wait beat in between: the first
@@ -1750,7 +1786,7 @@ void a_dead_hosts_table_held_by_others_never_shows_neutral() {
 }
 
 // Tick 1 delivers a host frame already limit - 1 old; tick 2 finds the same
-// slot stale inside the bound and says "not running".
+// slot stale inside the bound: the neutral frame, delivered, not withheld.
 void a_stale_host_frame_after_a_served_first_tick_is_never_withheld() {
   const Names names(L"p-stale-served");
   Table table(names);
@@ -1758,37 +1794,45 @@ void a_stale_host_frame_after_a_served_first_tick_is_never_withheld() {
   Reader reader(names);
   host.publish(reader.clock.now - kLimit + 1);
   CHECK(reader.tick() == Delivered::HostFrame);
-  CHECK(reader.tick(1) == Delivered::NotRunning);
+  CHECK(reader.tick(1) == Delivered::Neutral);
+  CHECK(reader.sample.is_neutral());
 }
 
-// The run counts from another filter's start, a proof comes (used up, no
-// count of its own), then that start fails: "not running", not withheld.
-void a_word_cleared_inside_the_bound_after_a_proof_is_not_withheld() {
+// The run counts from another filter's start, a proof comes and counts
+// beside it from the first look, then that start fails: the cleared word
+// ends only its own count, and the proof's holds to its end.
+void a_word_cleared_inside_the_bound_after_a_proof_leaves_the_proofs_count() {
   const Names names(L"p-word-cleared");
   Table table(names);
   Reader reader(names);
-  reader.word = reader.clock.now;
+  const uint64_t t0 = reader.clock.now;
+  reader.word = t0;
   CHECK(reader.tick() == Delivered::Neutral);
   table.beat();
   CHECK(reader.tick(kTick) == Delivered::Neutral);
   reader.word = 0;
-  CHECK(reader.tick(kTick) == Delivered::NotRunning);
-  // The resting host's next beat is a proof the run has not spent.
-  table.beat();
   CHECK(reader.tick(kTick) == Delivered::Neutral);
+  reader.walk_to(t0 + kAllowanceTicks - 1, &table);
+  CHECK(reader.tick() == Delivered::Neutral);
+  CHECK(reader.tick(1) == Delivered::NotRunning);
 }
 
-// No fill between the beat that saw the change and the let-go (a tick whose
-// GetBuffer failed): the proof is dropped with the let-go.
-void a_proof_pending_at_a_let_go_is_dropped() {
+// No fill between the beat that saw the change and the let-go (ticks whose
+// GetBuffer failed): the let-go does not drop the proof, which still counts
+// once, from the first look, inside that allowance only.
+void a_proof_pending_at_a_let_go_still_counts_from_the_first_look() {
   const Names names(L"p-pending");
   Table table(names);
   Reader reader(names);
+  const uint64_t t0 = reader.clock.now;
   CHECK(reader.tick() == Delivered::Nothing);
   table.beat();
   reader.beat_after(kPeriod); // the proof, not yet taken by a fill
-  reader.beat_after(kBeatTimeout + 1);
+  reader.walk_to(reader.clock.now + kBeatTimeout + 2 * kPeriod);
   CHECK(!reader.source.counters().table_held);
+  CHECK(reader.source.fill(Format::I420, reader.sample.data(), reader.state) ==
+        Delivered::Neutral);
+  reader.walk_to(t0 + kAllowanceTicks);
   CHECK(reader.source.fill(Format::I420, reader.sample.data(), reader.state) ==
         Delivered::NotRunning);
 }
@@ -1815,8 +1859,8 @@ void a_restarted_host_after_a_dead_first_look_counts_its_proof_from_the_first_lo
   }
   CHECK(reader.source.counters().table_held);
   CHECK(held == Delivered::Neutral);
+  reader.walk_to(t0 + kAllowanceTicks - 1, &restarted);
   restarted.beat();
-  reader.clock.now = t0 + kAllowanceTicks - 1;
   CHECK(reader.tick() == Delivered::Neutral);
   restarted.beat();
   reader.clock.now = t0 + kAllowanceTicks;
@@ -1824,30 +1868,38 @@ void a_restarted_host_after_a_dead_first_look_counts_its_proof_from_the_first_lo
 }
 
 // Through the glue: changes, stands still past the timeout, changes again
-// on the same table. The second change is held again and counts nothing.
+// on the same table, again and again. The count from the first look holds
+// through the let-gos and ends at its end; the later changes count nothing.
 void a_flapping_beat_on_one_table_gets_one_allowance() {
   const Names names(L"p-flap");
   Table table(names);
   Reader reader(names);
+  const uint64_t t0 = reader.clock.now;
   CHECK(reader.tick() == Delivered::Nothing);
   table.beat();
   CHECK(reader.tick(kTick) == Delivered::Neutral);
-  Delivered last = Delivered::Neutral;
-  for (int i = 0; i < 100 && reader.source.counters().table_held; ++i) {
-    last = reader.tick(kTick);
+  bool let_go = false;
+  for (int i = 1; reader.clock.now + kPeriod < t0 + kAllowanceTicks; ++i) {
+    if (i % 6 == 0) {
+      table.beat(); // a change every 1.5 s: held, let go, held again
+    }
+    CHECK(reader.tick(kPeriod) == Delivered::Neutral);
+    let_go = let_go || !reader.source.counters().table_held;
   }
-  CHECK(!reader.source.counters().table_held);
-  CHECK(last == Delivered::NotRunning);
-  table.beat();
-  CHECK(reader.tick(kPeriod) == Delivered::NotRunning);
-  CHECK(reader.source.counters().table_held);
-  for (int i = 0; i < 5; ++i) {
-    CHECK(reader.tick(kTick) == Delivered::NotRunning);
+  CHECK(let_go);
+  reader.clock.now = t0 + kAllowanceTicks;
+  CHECK(reader.tick() == Delivered::NotRunning);
+  for (int i = 0; i < 12; ++i) {
+    if (i % 6 == 0) {
+      table.beat();
+    }
+    CHECK(reader.tick(kPeriod) == Delivered::NotRunning);
   }
 }
 
 // The run was served; the stream ends and starts again inside the bound
-// and finds no Frames: "not running", not withheld.
+// and finds no Frames: delivered, not withheld; the frame's allowance holds
+// the neutral frame.
 void a_stream_restarted_inside_a_served_run_is_never_withheld() {
   const Names names(L"p-served-restart");
   Table table(names);
@@ -1858,7 +1910,8 @@ void a_stream_restarted_inside_a_served_run_is_never_withheld() {
     CHECK(reader.tick() == Delivered::HostFrame);
     reader.source.close(0);
   }
-  CHECK(reader.tick(kTick) == Delivered::NotRunning);
+  CHECK(reader.tick(kTick) == Delivered::Neutral);
+  CHECK(reader.sample.is_neutral());
   CHECK(reader.source.counters().table_held);
 }
 
@@ -1909,6 +1962,363 @@ void a_tick_of_an_older_generations_thread_after_stop_and_run_follows_the_new_ru
   reader.source.beat(2); // the new run's proof
   CHECK(reader.source.fill(Format::I420, reader.sample.data(), older) ==
         Delivered::Neutral);
+}
+
+// --- What a delivered tick carries (ADR-0012 rule 1) ----------------------
+//
+// A NotRunning tick of a running graph carries the "Garim is not running"
+// picture; a Neutral tick, a withheld tick and a tick while paused, the
+// neutral frame; a host frame is never drawn over.
+
+void a_delivered_not_running_tick_carries_the_picture() {
+  const Names names(L"d-not-running");
+  Reader reader(names);
+  CHECK(reader.tick() == Delivered::NotRunning);
+  CHECK(reader.sample.is_not_running());
+  CHECK(!reader.sample.is_neutral());
+}
+
+void a_neutral_tick_carries_the_neutral_frame() {
+  const Names names(L"d-neutral");
+  Reader reader(names);
+  reader.word = reader.clock.now; // a start under way
+  CHECK(reader.tick() == Delivered::Neutral);
+  CHECK(reader.sample.is_neutral());
+}
+
+void a_withheld_tick_leaves_the_neutral_frame() {
+  const Names names(L"d-withheld");
+  Table table(names);
+  Reader reader(names);
+  CHECK(reader.tick() == Delivered::Nothing);
+  CHECK(reader.sample.is_neutral());
+}
+
+void a_host_frame_is_never_drawn_over() {
+  const Names names(L"d-host-frame");
+  Host host(names.frames);
+  Reader reader(names);
+  host.publish(reader.clock.now);
+  CHECK(reader.tick() == Delivered::HostFrame);
+  std::vector<uint8_t> expected(reader.sample.bytes.size());
+  convert_bgra(Format::I420,
+               host.section.view + test::slot_offset(host.published) +
+                   GARIM_SLOT_HEADER_SIZE,
+               expected.data());
+  CHECK(reader.sample.bytes == expected);
+  CHECK(!reader.sample.is_not_running());
+}
+
+// A paused renderer may keep the last sample it was handed as its still
+// frame: such a sample is never the picture, also when the run's allowance
+// had ended before the Pause.
+void a_tick_while_paused_delivers_the_neutral_frame_never_the_picture() {
+  {
+    const Names names(L"d-paused");
+    Reader reader(names);
+    reader.source.suspend();
+    CHECK(reader.tick() == Delivered::NotRunning);
+    CHECK(reader.sample.is_neutral());
+  }
+  const Names names(L"d-paused-fed");
+  Host host(names.frames);
+  Reader reader(names);
+  const uint64_t fed = reader.clock.now;
+  host.publish(fed);
+  CHECK(reader.tick() == Delivered::HostFrame);
+  reader.walk_to(fed + kAllowanceTicks);
+  CHECK(reader.tick() == Delivered::NotRunning);
+  CHECK(reader.sample.is_not_running());
+  reader.source.suspend();
+  CHECK(reader.tick(kTick) == Delivered::NotRunning);
+  CHECK(reader.sample.is_neutral());
+}
+
+// A served run whose host died: the table stands still (held, let go,
+// reopened on the same beat) and the frames name goes. The neutral frame
+// until one allowance after the last frame, then the picture.
+void a_host_gone_shows_the_picture_one_allowance_after_its_last_frame() {
+  const Names names(L"d-host-gone");
+  Table table(names);
+  Reader reader(names);
+  uint64_t last = 0;
+  {
+    Host host(names.frames);
+    for (int i = 0; i < 5; ++i) {
+      reader.clock.now += i == 0 ? 0 : kTick;
+      host.publish(reader.clock.now);
+      table.beat();
+      CHECK(reader.tick() == Delivered::HostFrame);
+    }
+    last = reader.clock.now;
+  }
+  // The view still held shows the last frame while it is fresh; each such
+  // tick delivers it and is a sign.
+  while (reader.tick(kTick) == Delivered::HostFrame) {
+    last = reader.clock.now;
+  }
+  CHECK(reader.clock.now == last + kTick);
+  CHECK(reader.sample.is_neutral());
+  bool let_go = false;
+  while (reader.clock.now + kTick < last + kAllowanceTicks) {
+    CHECK(reader.tick(kTick) == Delivered::Neutral);
+    CHECK(reader.sample.is_neutral());
+    let_go = let_go || !reader.source.counters().table_held;
+  }
+  CHECK(let_go);
+  CHECK(reader.tick(kTick) == Delivered::NotRunning);
+  CHECK(reader.sample.is_not_running());
+}
+
+// --- Gaps: a sleep, a suspended process, a stalled machine ----------------
+//
+// A step more than the beat timeout after the run's last one gives a sign,
+// once per arm (a host frame, a new "starting", a changed beat, the run's
+// first look).
+
+void a_step_after_a_gap_shows_the_neutral_frame_not_the_picture() {
+  const Names names(L"g-beat-first");
+  Table table(names);
+  Host host(names.frames);
+  Reader reader(names);
+  host.publish(reader.clock.now);
+  table.beat();
+  CHECK(reader.tick() == Delivered::HostFrame);
+  reader.clock.now += 30 * kFrequency; // the machine slept
+  table.beat();                        // the host beats again on waking
+  reader.source.beat(0);
+  CHECK(reader.source.counters().table_held);
+  CHECK(reader.source.fill(Format::I420, reader.sample.data(), reader.state) ==
+        Delivered::Neutral);
+  CHECK(reader.sample.is_neutral());
+}
+
+void a_fill_that_comes_first_after_a_gap_is_neutral_not_the_picture() {
+  const Names names(L"g-fill-first");
+  Table table(names);
+  Host host(names.frames);
+  Reader reader(names);
+  host.publish(reader.clock.now);
+  table.beat();
+  CHECK(reader.tick() == Delivered::HostFrame);
+  reader.clock.now += 30 * kFrequency;
+  CHECK(reader.source.fill(Format::I420, reader.sample.data(), reader.state) ==
+        Delivered::Neutral);
+  CHECK(reader.sample.is_neutral());
+}
+
+void a_wake_before_the_first_frame_of_a_proved_run_shows_the_neutral_frame() {
+  const Names names(L"g-proved");
+  Table table(names);
+  Reader reader(names);
+  CHECK(reader.tick() == Delivered::Nothing);
+  table.beat();
+  CHECK(reader.tick(kTick) == Delivered::Neutral);
+  table.beat();
+  CHECK(reader.tick(30 * kFrequency) == Delivered::Neutral);
+  CHECK(reader.sample.is_neutral());
+}
+
+void a_wake_after_the_first_look_and_before_any_beat_change_shows_the_neutral_frame() {
+  const Names names(L"g-first-look");
+  Table table(names);
+  Reader reader(names);
+  CHECK(reader.tick() == Delivered::Nothing);
+  table.beat();
+  CHECK(reader.tick(30 * kFrequency) == Delivered::Neutral);
+  CHECK(reader.sample.is_neutral());
+}
+
+void two_wakes_with_a_live_beat_and_no_frame_between_show_the_neutral_frame() {
+  const Names names(L"g-two-wakes");
+  Table table(names);
+  Reader reader(names);
+  CHECK(reader.tick() == Delivered::Nothing);
+  table.beat();
+  CHECK(reader.tick(kTick) == Delivered::Neutral);
+  for (int wake = 0; wake < 2; ++wake) {
+    table.beat();
+    CHECK(reader.tick(30 * kFrequency) == Delivered::Neutral);
+    CHECK(reader.sample.is_neutral());
+  }
+}
+
+// Steps 1.5 s apart (a consumer that holds the streaming thread for longer
+// than the beat timeout in every call) over a host whose process is gone.
+// The host's beat stops with its last frame (both on the same tick).
+void gaps_on_every_step_over_a_dead_table_give_one_allowance() {
+  const Names names(L"g-dead");
+  Table table(names);
+  Reader reader(names);
+  uint64_t last = 0;
+  {
+    Host host(names.frames);
+    host.publish(reader.clock.now);
+    table.beat();
+    CHECK(reader.tick() == Delivered::HostFrame);
+    last = reader.clock.now;
+  }
+  const uint64_t step = kBeatTimeout + kBeatTimeout / 2;
+  // The first step after the last frame is a gap armed by it; no later step
+  // is armed: the picture from the first step at or after last + step +
+  // the allowance.
+  const uint64_t picture_from = last + step + kAllowanceTicks;
+  for (int i = 0; i < 12; ++i) {
+    const Delivered got = reader.tick(step);
+    const bool neutral = reader.clock.now < picture_from;
+    CHECK(got == (neutral ? Delivered::Neutral : Delivered::NotRunning));
+    CHECK(neutral ? reader.sample.is_neutral()
+                  : reader.sample.is_not_running());
+  }
+}
+
+// The host beat once more after the reader's last look and then died: that
+// change arms one more gap, and no more.
+void a_beat_after_the_last_frame_of_a_dead_host_gives_at_most_one_more_gap_sign() {
+  const Names names(L"g-dead-late-beat");
+  Table table(names);
+  Reader reader(names);
+  uint64_t last = 0;
+  {
+    Host host(names.frames);
+    host.publish(reader.clock.now);
+    table.beat();
+    CHECK(reader.tick() == Delivered::HostFrame);
+    last = reader.clock.now;
+  }
+  table.beat(); // the host's last beat, after its last frame
+  const uint64_t step = kBeatTimeout + kBeatTimeout / 2;
+  const uint64_t picture_from = last + 2 * step + kAllowanceTicks;
+  for (int i = 0; i < 12; ++i) {
+    const Delivered got = reader.tick(step);
+    CHECK(got == (reader.clock.now < picture_from ? Delivered::Neutral
+                                                  : Delivered::NotRunning));
+  }
+}
+
+void a_gap_in_a_run_that_never_held_a_table_shows_the_picture() {
+  const Names names(L"g-no-table");
+  Reader reader(names);
+  CHECK(reader.tick() == Delivered::NotRunning);
+  CHECK(reader.tick(30 * kFrequency) == Delivered::NotRunning);
+  CHECK(reader.sample.is_not_running());
+}
+
+// The gap is judged by beat() before its name check and before a refused
+// open, so a reader refused the table counts from the beat that saw the
+// gap, armed by its host frame alone.
+void a_reader_refused_the_table_gets_a_gap_sign_from_a_host_frame_alone() {
+  const Names names(L"g-refused");
+  Table table(names);
+  Reader reader(names, refuse_open);
+  {
+    Host host(names.frames);
+    host.publish(reader.clock.now);
+    CHECK(reader.tick() == Delivered::HostFrame);
+  }
+  reader.clock.now += 30 * kFrequency;
+  reader.source.beat(0);
+  const uint64_t woke = reader.clock.now;
+  reader.clock.now += kPeriod;
+  CHECK(reader.source.fill(Format::I420, reader.sample.data(), reader.state) ==
+        Delivered::Neutral);
+  reader.walk_to(woke + kAllowanceTicks - 1);
+  CHECK(reader.tick() == Delivered::Neutral);
+  CHECK(reader.tick(1) == Delivered::NotRunning);
+  CHECK(!reader.source.counters().counted);
+}
+
+// --- The "starting" bit across sections ------------------------------------
+
+// The first host was killed while it said "starting"; its frames name went.
+// The next host's "starting" is a new start.
+void a_new_host_after_one_killed_while_starting_counts_from_its_own_starting() {
+  const Names names(L"s-killed");
+  Reader reader(names);
+  const uint64_t t0 = reader.clock.now;
+  {
+    Host first(names.frames);
+    test::set_state(first.section.view, GARIM_HOST_STARTING);
+    CHECK(reader.tick() == Delivered::Neutral);
+  }
+  CHECK(reader.tick(kPeriod) == Delivered::Neutral); // the name is gone
+  reader.walk_to(t0 + kAllowanceTicks);
+  CHECK(reader.tick() == Delivered::NotRunning);
+  Host second(names.frames);
+  CHECK(second.section.ok);
+  test::set_state(second.section.view, GARIM_HOST_STARTING);
+  CHECK(reader.tick(kPeriod) == Delivered::Neutral);
+  CHECK(reader.sample.is_neutral());
+}
+
+// A section present under the name but refused for its label does not say
+// the name is gone: "starting" read before and after it is one start.
+void a_refused_section_does_not_clear_the_starting_bit() {
+  const Names names(L"s-refused");
+  Reader reader(names);
+  const uint64_t t0 = reader.clock.now;
+  auto first = std::make_unique<Host>(names.frames);
+  test::set_state(first->section.view, GARIM_HOST_STARTING);
+  CHECK(reader.tick() == Delivered::Neutral);
+  first.reset();
+  auto low = std::make_unique<Host>(
+      names.frames,
+      test::frames_sddl(test::user_sid_text(), L"S:(ML;;NW;;;LW)"));
+  CHECK(low->section.ok);
+  CHECK(reader.tick(kPeriod) == Delivered::Neutral);
+  CHECK(reader.source.counters().refused_trust >= 1);
+  reader.walk_to(t0 + kAllowanceTicks);
+  CHECK(reader.tick() == Delivered::NotRunning);
+  low.reset();
+  Host again(names.frames);
+  CHECK(again.section.ok);
+  test::set_state(again.section.view, GARIM_HOST_STARTING);
+  CHECK(reader.tick(kPeriod) == Delivered::NotRunning);
+}
+
+// An event that holds the frames name makes the open fail with another
+// error than ERROR_FILE_NOT_FOUND: not an absent section.
+void an_event_under_the_frames_name_is_not_an_absent_section() {
+  const Names names(L"s-event");
+  Reader reader(names);
+  const uint64_t t0 = reader.clock.now;
+  {
+    Host first(names.frames);
+    test::set_state(first.section.view, GARIM_HOST_STARTING);
+    CHECK(reader.tick() == Delivered::Neutral);
+  }
+  {
+    test::NamedEvent squatter(
+        names.frames, test::wake_sddl(test::user_sid_text(), medium_label()));
+    CHECK(squatter.ok);
+    CHECK(reader.tick(kPeriod) == Delivered::Neutral);
+    reader.walk_to(t0 + kAllowanceTicks);
+    CHECK(reader.tick() == Delivered::NotRunning);
+  }
+  Host again(names.frames);
+  CHECK(again.section.ok);
+  test::set_state(again.section.view, GARIM_HOST_STARTING);
+  CHECK(reader.tick(kPeriod) == Delivered::NotRunning);
+}
+
+// The filter reopens Frames on every tick while nothing is fresh, so a
+// header frozen in "starting" is read from a freshly opened view each tick:
+// still one start.
+void a_frozen_starting_header_shows_the_picture_after_one_allowance() {
+  const Names names(L"s-frozen");
+  Host host(names.frames);
+  test::set_state(host.section.view, GARIM_HOST_STARTING);
+  Reader reader(names);
+  const uint64_t t0 = reader.clock.now;
+  CHECK(reader.tick() == Delivered::Neutral);
+  while (reader.clock.now + kPeriod < t0 + kAllowanceTicks) {
+    CHECK(reader.tick(kPeriod) == Delivered::Neutral);
+    CHECK(!reader.source.counters().holding);
+  }
+  reader.clock.now = t0 + kAllowanceTicks;
+  CHECK(reader.tick() == Delivered::NotRunning);
+  CHECK(reader.sample.is_not_running());
+  CHECK(reader.source.counters().opened >= 40);
 }
 
 } // namespace
@@ -1983,12 +2393,11 @@ int main() {
   RUN(no_table_is_never_withheld);
   RUN(a_table_first_held_mid_run_is_withheld_once);
   RUN(a_stream_restarted_inside_a_run_gets_no_second_first_look);
-  RUN(a_host_that_dies_after_its_proof_says_not_running_after_the_let_go);
-  RUN(a_host_restarted_mid_run_says_not_running_until_its_frames_appear);
+  RUN(a_host_that_dies_after_its_proof_says_not_running_one_allowance_after_the_first_look);
+  RUN(a_served_run_whose_host_stops_and_restarts_shows_the_neutral_frame_not_the_picture);
   RUN(a_run_that_joined_a_feeding_host_shows_neutral_from_a_restarted_hosts_starting_header);
-  RUN(frames_that_stop_for_a_run_that_joined_a_feeding_host_say_not_running);
+  RUN(frames_that_stop_for_a_run_that_joined_a_feeding_host_show_the_neutral_frame);
   RUN(a_proof_after_the_run_was_served_changes_nothing);
-  RUN(a_starting_header_after_the_proofs_allowance_ran_out_says_not_running);
   RUN(a_stopping_header_is_never_withheld);
   RUN(a_withheld_tick_over_a_torn_frames_slot_leaves_the_neutral_frame_in_the_buffer);
   RUN(a_run_with_a_proof_still_starts_the_host_when_the_table_goes);
@@ -1997,17 +2406,36 @@ int main() {
   RUN(a_reclaim_does_not_restart_the_allowance);
   RUN(a_fresh_host_frame_on_the_first_tick_is_never_withheld);
   RUN(a_lapped_reader_is_never_withheld);
-  RUN(a_proof_while_host_frames_flow_leaves_the_run_fresh);
+  RUN(a_proof_while_host_frames_flow_takes_no_sign);
   RUN(at_one_frame_a_second_the_first_sample_comes_on_the_second_tick);
   RUN(two_sources_on_one_table_each_get_their_proof);
   RUN(a_dead_hosts_table_held_by_others_never_shows_neutral);
   RUN(a_stale_host_frame_after_a_served_first_tick_is_never_withheld);
-  RUN(a_word_cleared_inside_the_bound_after_a_proof_is_not_withheld);
-  RUN(a_proof_pending_at_a_let_go_is_dropped);
+  RUN(a_word_cleared_inside_the_bound_after_a_proof_leaves_the_proofs_count);
+  RUN(a_proof_pending_at_a_let_go_still_counts_from_the_first_look);
   RUN(a_restarted_host_after_a_dead_first_look_counts_its_proof_from_the_first_look);
   RUN(a_flapping_beat_on_one_table_gets_one_allowance);
   RUN(a_stream_restarted_inside_a_served_run_is_never_withheld);
   RUN(a_withheld_tick_over_a_stale_frames_slot_leaves_the_neutral_frame_in_the_buffer);
   RUN(a_tick_of_an_older_generations_thread_after_stop_and_run_follows_the_new_runs_state);
+  RUN(a_delivered_not_running_tick_carries_the_picture);
+  RUN(a_neutral_tick_carries_the_neutral_frame);
+  RUN(a_withheld_tick_leaves_the_neutral_frame);
+  RUN(a_host_frame_is_never_drawn_over);
+  RUN(a_tick_while_paused_delivers_the_neutral_frame_never_the_picture);
+  RUN(a_host_gone_shows_the_picture_one_allowance_after_its_last_frame);
+  RUN(a_step_after_a_gap_shows_the_neutral_frame_not_the_picture);
+  RUN(a_fill_that_comes_first_after_a_gap_is_neutral_not_the_picture);
+  RUN(a_wake_before_the_first_frame_of_a_proved_run_shows_the_neutral_frame);
+  RUN(a_wake_after_the_first_look_and_before_any_beat_change_shows_the_neutral_frame);
+  RUN(two_wakes_with_a_live_beat_and_no_frame_between_show_the_neutral_frame);
+  RUN(gaps_on_every_step_over_a_dead_table_give_one_allowance);
+  RUN(a_beat_after_the_last_frame_of_a_dead_host_gives_at_most_one_more_gap_sign);
+  RUN(a_gap_in_a_run_that_never_held_a_table_shows_the_picture);
+  RUN(a_reader_refused_the_table_gets_a_gap_sign_from_a_host_frame_alone);
+  RUN(a_new_host_after_one_killed_while_starting_counts_from_its_own_starting);
+  RUN(a_refused_section_does_not_clear_the_starting_bit);
+  RUN(an_event_under_the_frames_name_is_not_an_absent_section);
+  RUN(a_frozen_starting_header_shows_the_picture_after_one_allowance);
   return TEST_EXIT_CODE();
 }

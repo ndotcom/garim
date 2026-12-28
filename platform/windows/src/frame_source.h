@@ -35,14 +35,20 @@
 // neither while the filter does not start the host (host_start.h), so the
 // wish is only recorded and cleared with each run; the tests call both.
 // Which placeholder a tick shows follows the run's wait state
-// (frame_reader.h), the process's "start under way" word and the host's
-// beat, which beat() hands to the wait state; a tick of a run not yet
-// served may be withheld at the run's first look at the table. A run is
-// counted apart from the generation, which survives a Pause and Run.
+// (frame_reader.h): its latest sign that a host may feed soon and the
+// process's "start under way" word. beat() hands the wait state each step
+// (a gap is judged there), the run's first look at a table and a changed
+// beat; fill() hands it the tick's own signs and draws the "Garim is not
+// running" picture over the neutral frame on a delivered NotRunning tick of
+// a running graph, never while paused. A tick of a run not yet served may
+// be withheld at the run's first look at the table. A run is counted apart
+// from the generation, which survives a Pause and Run.
 //
 // One lock guards the handles, the views, the record and the suspended
 // flag. A tick holds it for at most one open and one conversion (page-ins
-// included), a beat for at most the two opens of the table and the event
+// included; a NotRunning tick's neutral frame and the picture's region,
+// which converts about an eighth of a host frame's pixels, are less), a
+// beat for at most the two opens of the table and the event
 // (open, the owner and label read, a 288-byte map, close); neither holds it
 // across GetBuffer or Receive, so Pause and Stop wait at most that long.
 // beat() never takes the filter's own lock and is never called with it
@@ -78,10 +84,11 @@ inline constexpr DWORD kReadersAccess =
 // user 0x00020002 (objects.rs, wake_sddl).
 inline constexpr DWORD kWakeAccess = EVENT_MODIFY_STATE | READ_CONTROL;
 
-// The start-up allowance of ADR-0012 rule 1. Not measured: it has no
-// visible effect until the "Garim is not running" picture of issue #163
-// exists, since both placeholders are the neutral frame until then; it is
-// set from phase 2's start-up measurement before that picture ships.
+// The start-up allowance of ADR-0012 rule 1: how long a streaming run shows
+// the neutral frame after its latest sign that a host may feed soon (or the
+// word's stamp; frame_reader.h) before the "Garim is not running" picture.
+// 10 s is the macOS camera extension's measured start-up allowance (ADR-0012
+// rule 1); Windows' own start-up time is not yet measured against it.
 inline constexpr uint64_t kStartAllowanceMs = 10000;
 
 // One start per pacing gap means a stamp in the process's word is never
@@ -150,12 +157,16 @@ public:
   // Writes every byte of the format's picture unless it returns Nothing; a
   // withheld tick returns Nothing with the neutral frame written. Which
   // placeholder follows the run's wait state and the process's "start
-  // under way" word.
+  // under way" word: a NotRunning tick carries the "Garim is not running"
+  // picture, a Neutral one the neutral frame; while suspended the neutral
+  // frame whatever kind is returned. A host frame is never drawn over.
   Delivered fill(Format format, uint8_t *dst, ReaderState &state) noexcept;
   // One look at the readers table for run `run` (the filter's
   // generation), on every wake-up of the streaming thread: once per frame
-  // tick and on every slice of the wait. Does nothing while suspended or
-  // when `run` is not the current run.
+  // tick and on every slice of the wait. Each is a step of the run's wait
+  // state, also when there is no table name or the open is paced or
+  // refused. Does nothing while suspended or when `run` is not the current
+  // run.
   void beat(uint64_t run) noexcept;
   // Lets go of all three, clearing the record, and opens nothing until
   // resume (Pause, Stop).
@@ -184,7 +195,11 @@ public:
   Counters counters() const noexcept;
 
 private:
-  bool open_locked() noexcept;
+  // Yes: a view is held. NoSection: no object of that name exists. No:
+  // anything else (no name, another error, a refused, unmappable or
+  // wrong-header section).
+  enum class Opened { Yes, NoSection, No };
+  Opened open_locked() noexcept;
   void close_locked() noexcept;
   bool trusted_locked(HANDLE object) noexcept;
   // ERROR_SUCCESS, the system's error, or ERROR_ACCESS_DENIED for a table
@@ -196,7 +211,7 @@ private:
   void close_table_locked() noexcept;
   // Clears the record with the table open, closes the table, forgets.
   void release_record_locked() noexcept;
-  // Hands a step's first look, proof and let-go to the run's wait state.
+  // Hands a step's first look and changed beat to the run's wait state.
   void note_step_locked(bool reopened, const StepResult &result,
                         uint64_t now) noexcept;
 
