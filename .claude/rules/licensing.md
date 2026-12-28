@@ -81,6 +81,27 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   `license-auditor` review the change before it is reported as done. Any
   other model: stop and ask.
 
+## Pictures in documents (`docs/images/`)
+- A picture shown in the README or a document, and never packaged, may be
+  made from a stock photograph under a licence that is not GPL-compatible
+  when that licence, read at its source and quoted in
+  `docs/images/SOURCES.md`, allows modified copies to be redistributed.
+  `SOURCES.md` gives the photograph's page, its author as the page names
+  them, the licence's name and address, the day it was fetched, the
+  original file's size and SHA-256, the crop taken, how the picture was
+  made (Garim's version, the style, the command), and says that these
+  pictures are not under GPL-3.0-or-later and that the person shown is
+  from a stock photograph, not a user of Garim. The original photograph
+  is not committed, only pictures of Garim's window made from it; nothing
+  under `docs/images/` is copied into `assets/` or a package; the
+  README's licence line says that `docs/images/` has its own terms. A
+  licence covers the photographer's rights and not the rights of the
+  person shown; the maintainer decided to use such photographs knowing
+  that (2026-12-28). (Entered by the coordinator on 2026-12-28 on the
+  maintainer's word of that day, `engineering.md`, "Development with a
+  real camera"; the licence auditor's conditions of that day; wording to
+  be reviewed by the maintainer.)
+
 ## Generated images (`assets/`)
 - An image made with a generation tool may be bundled when that tool's
   terms, read at their source and quoted where the asset's `SOURCES.md`
