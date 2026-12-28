@@ -567,8 +567,10 @@ that has not fed it shows the picture from its open until "starting" or
 frames. With no Garim at a reader's open the picture shows at once, also
 after a wake (the macOS extension shows it after 10 s, since it cannot tell
 whether a host is coming). A Garim that quits or is killed under a reader:
-the neutral frame for 10 s from its last frame, then the picture; its
-process gone, it gets that allowance and at most two more from gaps (one
+the neutral frame for 10 s from the last frame shown, then the picture (a
+view still held shows the last frame again while it is fresh, up to the
+freshness limit after the host's last publish, and each such tick is a
+sign); its process gone, it gets that allowance and at most two more from gaps (one
 for its last frame, one for a beat after the reader's last look); a host
 frozen while "starting" gets one in a run (a Pause and Run begins a new
 run). A loop restarted within one tick gives no new sign; the count runs

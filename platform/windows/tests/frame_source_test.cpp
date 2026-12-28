@@ -2076,6 +2076,8 @@ void a_host_gone_shows_the_picture_one_allowance_after_its_last_frame() {
 // once per arm (a host frame, a new "starting", a changed beat, the run's
 // first look).
 
+// The beat that sees the gap takes the sign, at its own time: the fill a
+// beat period later counts from the beat, not from itself.
 void a_step_after_a_gap_shows_the_neutral_frame_not_the_picture() {
   const Names names(L"g-beat-first");
   Table table(names);
@@ -2087,10 +2089,47 @@ void a_step_after_a_gap_shows_the_neutral_frame_not_the_picture() {
   reader.clock.now += 30 * kFrequency; // the machine slept
   table.beat();                        // the host beats again on waking
   reader.source.beat(0);
+  const uint64_t woke = reader.clock.now;
   CHECK(reader.source.counters().table_held);
+  reader.clock.now += kPeriod;
   CHECK(reader.source.fill(Format::I420, reader.sample.data(), reader.state) ==
         Delivered::Neutral);
   CHECK(reader.sample.is_neutral());
+  reader.walk_to(woke + kAllowanceTicks - 1, &table);
+  CHECK(reader.source.fill(Format::I420, reader.sample.data(), reader.state) ==
+        Delivered::Neutral);
+  reader.clock.now += 1;
+  CHECK(reader.source.fill(Format::I420, reader.sample.data(), reader.state) ==
+        Delivered::NotRunning);
+  CHECK(reader.sample.is_not_running());
+}
+
+// A frames-only source (no readers name) steps on every beat too, so a gap
+// seen first by a beat counts from that beat.
+void a_source_with_no_readers_name_steps_on_every_beat() {
+  const std::wstring name = test::test_name(L"g-no-readers-name");
+  FakeClock clock;
+  Host host(name);
+  FrameSource source(name.c_str(), clock.clock);
+  ReaderState state;
+  Sample sample;
+  host.publish(clock.now);
+  CHECK(source.fill(Format::I420, sample.data(), state) ==
+        Delivered::HostFrame);
+  clock.now += 30 * kFrequency;
+  source.beat(0);
+  const uint64_t woke = clock.now;
+  clock.now += kPeriod;
+  CHECK(source.fill(Format::I420, sample.data(), state) == Delivered::Neutral);
+  while (clock.now + kPeriod < woke + kAllowanceTicks) {
+    clock.now += kPeriod;
+    source.beat(0);
+  }
+  clock.now = woke + kAllowanceTicks - 1;
+  CHECK(source.fill(Format::I420, sample.data(), state) == Delivered::Neutral);
+  clock.now += 1;
+  CHECK(source.fill(Format::I420, sample.data(), state) ==
+        Delivered::NotRunning);
 }
 
 void a_fill_that_comes_first_after_a_gap_is_neutral_not_the_picture() {
@@ -2112,8 +2151,13 @@ void a_wake_before_the_first_frame_of_a_proved_run_shows_the_neutral_frame() {
   Table table(names);
   Reader reader(names);
   CHECK(reader.tick() == Delivered::Nothing);
+  // The first look's arm is spent by this gap (the beat stands still, so the
+  // table is let go), so the arm the wake below uses is the proof's beat.
+  CHECK(reader.tick(2 * kBeatTimeout) == Delivered::Neutral);
+  CHECK(!reader.source.counters().table_held);
   table.beat();
-  CHECK(reader.tick(kTick) == Delivered::Neutral);
+  CHECK(reader.tick(kPeriod) == Delivered::Neutral); // the proof
+  CHECK(reader.source.counters().table_held);
   table.beat();
   CHECK(reader.tick(30 * kFrequency) == Delivered::Neutral);
   CHECK(reader.sample.is_neutral());
@@ -2170,6 +2214,61 @@ void gaps_on_every_step_over_a_dead_table_give_one_allowance() {
     CHECK(neutral ? reader.sample.is_neutral()
                   : reader.sample.is_not_running());
   }
+}
+
+// The host's loop starts ("starting") and feeds for longer than the
+// allowance, then stops (its section goes) while its beat goes on; a new
+// "starting" header after the last frame's allowance ran out is a new sign: the
+// neutral frame for one allowance from that header's tick.
+void a_run_fed_past_the_allowance_counts_again_from_a_starting_header() {
+  const Names names(L"g-fed-then-starting");
+  Table table(names);
+  Reader reader(names);
+  const uint64_t t0 = reader.clock.now;
+  uint64_t shown = t0;
+  {
+    Host host(names.frames);
+    test::set_state(host.section.view, GARIM_HOST_STARTING);
+    table.beat();
+    CHECK(reader.tick() == Delivered::Neutral); // the loop's first start
+    test::set_state(host.section.view, GARIM_HOST_RUNNING);
+    for (uint64_t at = kPeriod; at <= kAllowanceTicks + kPeriod;
+         at += kPeriod) {
+      reader.clock.now = t0 + at;
+      host.publish(reader.clock.now);
+      table.beat();
+      CHECK(reader.tick() == Delivered::HostFrame);
+      shown = reader.clock.now;
+    }
+  }
+  for (;;) {
+    table.beat();
+    if (reader.tick(kPeriod) != Delivered::HostFrame) {
+      break;
+    }
+    shown = reader.clock.now;
+  }
+  while (reader.clock.now + kPeriod < shown + kAllowanceTicks) {
+    table.beat();
+    CHECK(reader.tick(kPeriod) == Delivered::Neutral);
+  }
+  reader.clock.now = shown + kAllowanceTicks;
+  table.beat();
+  CHECK(reader.tick() == Delivered::NotRunning);
+  Host again(names.frames);
+  test::set_state(again.section.view, GARIM_HOST_STARTING);
+  table.beat();
+  CHECK(reader.tick(kPeriod) == Delivered::Neutral);
+  const uint64_t header = reader.clock.now;
+  while (reader.clock.now + kPeriod < header + kAllowanceTicks) {
+    table.beat();
+    CHECK(reader.tick(kPeriod) == Delivered::Neutral);
+    CHECK(reader.sample.is_neutral());
+  }
+  reader.clock.now = header + kAllowanceTicks;
+  table.beat();
+  CHECK(reader.tick() == Delivered::NotRunning);
+  CHECK(reader.sample.is_not_running());
 }
 
 // The host beat once more after the reader's last look and then died: that
@@ -2425,11 +2524,13 @@ int main() {
   RUN(a_tick_while_paused_delivers_the_neutral_frame_never_the_picture);
   RUN(a_host_gone_shows_the_picture_one_allowance_after_its_last_frame);
   RUN(a_step_after_a_gap_shows_the_neutral_frame_not_the_picture);
+  RUN(a_source_with_no_readers_name_steps_on_every_beat);
   RUN(a_fill_that_comes_first_after_a_gap_is_neutral_not_the_picture);
   RUN(a_wake_before_the_first_frame_of_a_proved_run_shows_the_neutral_frame);
   RUN(a_wake_after_the_first_look_and_before_any_beat_change_shows_the_neutral_frame);
   RUN(two_wakes_with_a_live_beat_and_no_frame_between_show_the_neutral_frame);
   RUN(gaps_on_every_step_over_a_dead_table_give_one_allowance);
+  RUN(a_run_fed_past_the_allowance_counts_again_from_a_starting_header);
   RUN(a_beat_after_the_last_frame_of_a_dead_host_gives_at_most_one_more_gap_sign);
   RUN(a_gap_in_a_run_that_never_held_a_table_shows_the_picture);
   RUN(a_reader_refused_the_table_gets_a_gap_sign_from_a_host_frame_alone);

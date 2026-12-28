@@ -955,6 +955,43 @@ void a_gap_inside_a_tick_takes_one_sign_for_one_arm() {
   }
 }
 
+// The gap is judged at the tick's first clock read, before the header's
+// sign arms: a first "starting" after a long silence keeps its own arm for
+// the next gap.
+void a_gap_before_a_first_starting_header_leaves_the_headers_arm() {
+  Rig rig;
+  CHECK(rig.tick().delivered == Delivered::NotRunning); // an unarmed step
+  test::set_state(rig.view, GARIM_HOST_STARTING);
+  rig.now += 30 * kFrequency;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.armed);
+  test::set_state(rig.view, GARIM_HOST_RUNNING);
+  rig.now += 30 * kFrequency;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.sign == rig.now);
+}
+
+// The lapped path notes its step before the lap's sign: a lap after a long
+// silence spends the old arm on that step and keeps its own. A tick inside
+// the beat timeout after it is no gap, so the lap's arm waits for the next.
+void a_gap_before_a_lap_leaves_the_laps_arm() {
+  Rig rig;
+  CHECK(rig.tick().delivered == Delivered::NotRunning); // an unarmed step
+  rig.now += 33333;
+  rig.publish(rig.now, 5);
+  CHECK(rig.tick(Rig::lap).delivered == Delivered::Neutral); // arms
+  rig.now += 30 * kFrequency;
+  const uint64_t lapped = rig.now;
+  CHECK(rig.tick(Rig::lap).delivered == Delivered::Neutral);
+  CHECK(rig.wait.armed && rig.wait.sign == lapped);
+  rig.now = lapped + kLimit; // the lap's frames are stale: no frame
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.armed && rig.wait.sign == lapped);
+  rig.now += 30 * kFrequency;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.sign == rig.now);
+}
+
 // --- A resting host's beat (ADR-0021, "Freshness": a resting host's beat
 // is proof of a start) --------------------------------------------------------
 //
@@ -1234,6 +1271,8 @@ int main() {
   RUN(only_the_first_look_arms_a_gap);
   RUN(a_host_frame_on_the_step_after_a_gap_arms_the_next_gap);
   RUN(a_gap_inside_a_tick_takes_one_sign_for_one_arm);
+  RUN(a_gap_before_a_first_starting_header_leaves_the_headers_arm);
+  RUN(a_gap_before_a_lap_leaves_the_laps_arm);
   RUN(a_proof_inside_the_allowance_counts_from_the_first_look);
   RUN(a_proof_after_the_allowance_takes_no_sign);
   RUN(the_allowance_counts_from_the_first_look_not_from_the_proof);
