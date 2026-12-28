@@ -256,11 +256,14 @@ echo 'fixture icon' >"$good/Contents/Resources/Garim.icns"
 # for the "Garim is not running" picture, made with printf alone.
 png_header() {
     printf '\211PNG\r\n\032\n\000\000\000\rIHDR'
-    printf "\\$(printf %03o $(($1 >> 24 & 255)))\\$(printf %03o $(($1 >> 16 & 255)))"
-    printf "\\$(printf %03o $(($1 >> 8 & 255)))\\$(printf %03o $(($1 & 255)))"
-    printf "\\$(printf %03o $(($2 >> 24 & 255)))\\$(printf %03o $(($2 >> 16 & 255)))"
-    printf "\\$(printf %03o $(($2 >> 8 & 255)))\\$(printf %03o $(($2 & 255)))"
-    printf "\\$(printf %03o "$3")\\$(printf %03o "$4")"
+    png_bytes "$(($1 >> 24 & 255))" "$(($1 >> 16 & 255))" "$(($1 >> 8 & 255))" "$(($1 & 255))" \
+        "$(($2 >> 24 & 255))" "$(($2 >> 16 & 255))" "$(($2 >> 8 & 255))" "$(($2 & 255))" "$3" "$4"
+}
+# png_bytes <value 0 to 255>...: each value as one byte (`%b` reads \0NNN
+# as an octal byte, so the format string stays a constant).
+png_bytes() {
+    local value
+    for value; do printf '%b' "\\0$(printf %03o "$value")"; done
 }
 picture_place=Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Resources/not-running.png
 mkdir -p "$(dirname "$good/$picture_place")"
@@ -1858,7 +1861,10 @@ run_check
 verdict a_picture_that_is_no_png_fails 1 "check-bundle: not-running: $picture_place is not a PNG of 1280x720"
 
 fresh a_picture_shorter_than_its_header_fails
-png_header 1280 720 8 2 | head -c 25 >"$app/$picture_place"
+# Written whole and then cut, not piped into head: head leaves after 25
+# bytes, and the writer's last byte would then end it with SIGPIPE.
+png_header 1280 720 8 2 >"$tmp/cases/a_picture_shorter_than_its_header_fails/header"
+head -c 25 "$tmp/cases/a_picture_shorter_than_its_header_fails/header" >"$app/$picture_place"
 run_check
 verdict a_picture_shorter_than_its_header_fails 1 "check-bundle: not-running: $picture_place is not a PNG of 1280x720"
 
