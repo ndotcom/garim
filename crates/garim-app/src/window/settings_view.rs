@@ -78,6 +78,7 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     TITLE_ID,
     CAMERA_ID,
     CAMERA_DEFAULT_ID,
+    CAMERA_UNNAMED_ID,
     CAMERA_NOTE_ID,
     FACE_LOST_ID,
     FACE_LOST[0].label_id,
@@ -116,6 +117,8 @@ const CAMERA_DEFAULT_ID: &str = "settings-camera-default";
 const CAMERA_DEFAULT_NAMED_ID: &str = "settings-camera-default-named";
 /// Takes the absent camera's stored name as `$name`.
 const CAMERA_ABSENT_ID: &str = "settings-camera-absent";
+/// In place of a camera's name that draws nothing.
+const CAMERA_UNNAMED_ID: &str = "settings-camera-unnamed";
 const CAMERA_NOTE_ID: &str = "settings-camera-note-in-use";
 const FACE_LOST_ID: &str = "settings-face-lost";
 /// Under the face-lost rows while covering is off: the setting is kept and
@@ -866,6 +869,7 @@ pub(crate) fn camera_items(
     view_model::camera_items(
         list,
         stored,
+        &strings.label(CAMERA_UNNAMED_ID),
         |resolved| match resolved {
             Some(name) => strings.with_camera_name(CAMERA_DEFAULT_NAMED_ID, name),
             None => strings.label(CAMERA_DEFAULT_ID),

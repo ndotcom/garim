@@ -45,7 +45,7 @@
 //! | `language` | `system`, `en`, `ko` |
 //! | `auto-update` | `on`, `off`; a missing key reads as `on`, any other value (another string, or not a string) as `off`; read and written on every system; shown and in effect on macOS only |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
-//! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
+//! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, the id non-empty, the name possibly empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
 //!
 //! `language` is read once, at start, to choose the window's locale; a
 //! change is used from the next start and is not part of
@@ -359,8 +359,9 @@ pub fn load(path: &Path) -> UserSettings {
 /// a missing or unreadable file, or no key, gives
 /// [`CameraChoice::Automatic`] silently ([`load`] has already said what is
 /// wrong with a file it could not read); a value that is not a table with a
-/// non-empty `id` and `name`, each at most [`MAX_CAMERA_BYTES`] bytes,
-/// gives it with one warning naming only the key. Removes no temp files:
+/// non-empty `id` and a `name` (which may be empty: a device's name can be),
+/// each a string of at most [`MAX_CAMERA_BYTES`] bytes, gives it with one
+/// warning naming only the key. Removes no temp files:
 /// [`load`] does that once.
 pub fn load_camera(path: &Path) -> CameraChoice {
     match read_table(path) {
@@ -379,10 +380,12 @@ fn camera_from(table: &Table) -> CameraChoice {
             stored
                 .get(key)
                 .and_then(Value::as_str)
-                .filter(|text| !text.is_empty() && text.len() <= MAX_CAMERA_BYTES)
+                .filter(|text| text.len() <= MAX_CAMERA_BYTES)
         };
         Some(CameraChoice::Chosen {
-            id: DeviceId(text("id")?.to_owned()),
+            // An id identifies the device; an empty one identifies none.
+            id: DeviceId(text("id").filter(|id| !id.is_empty())?.to_owned()),
+            // A name is what the system called the device, and may be empty.
             name: text("name")?.to_owned(),
         })
     });

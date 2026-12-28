@@ -1780,9 +1780,27 @@ fn a_missing_or_unreadable_file_reads_as_the_default_camera() {
     assert_eq!(camera, CameraChoice::Automatic);
 }
 
+/// A device's name can be empty (a name the system could not read); the
+/// choice is still the device, so it is kept as written.
+#[test]
+fn a_chosen_camera_with_an_empty_name_round_trips() {
+    let scratch = Scratch::new("camera-unnamed");
+    let camera = chosen("cam-1", "");
+    super::save(&scratch.file(), &UserSettings::default(), &camera).unwrap();
+    let written = table_of(&scratch.file());
+    let name = written["camera"].get("name").and_then(toml::Value::as_str);
+    assert_eq!(name, Some(""), "the empty name is written: {written:?}");
+    let (read, warnings) = warnings_during(|| load_camera(&scratch.file()));
+    assert_eq!(read, camera);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (inline, warnings) = camera_from_text("camera = { id = \"a\", name = \"\" }\n");
+    assert_eq!(inline, chosen("a", ""));
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
 #[test]
 fn a_malformed_camera_value_reads_as_the_default_and_warns_by_key_only() {
-    let text = "camera = { id = \"secret-id-91c\", name = \"\" }\n";
+    let text = "camera = { id = \"secret-id-91c\", name = 4 }\n";
     let (camera, warnings) = camera_from_text(text);
     assert_eq!(camera, CameraChoice::Automatic);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -1794,10 +1812,9 @@ fn a_malformed_camera_value_reads_as_the_default_and_warns_by_key_only() {
 }
 
 #[test]
-fn a_camera_value_with_an_empty_id_or_name_reads_as_the_default() {
+fn a_camera_value_with_an_empty_id_or_a_missing_name_reads_as_the_default() {
     for text in [
         "camera = { id = \"\", name = \"Desk\" }\n",
-        "camera = { id = \"a\", name = \"\" }\n",
         "camera = { id = \"a\" }\n",
         "camera = { name = \"Desk\" }\n",
         "camera = { id = 4, name = \"Desk\" }\n",

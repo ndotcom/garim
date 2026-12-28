@@ -833,6 +833,7 @@ mod tests {
         for (id, text) in [
             ("settings-camera", "카메라"),
             ("settings-camera-default", "기본 카메라"),
+            ("settings-camera-unnamed", "이름 없는 카메라"),
             (
                 "settings-camera-note-in-use",
                 "지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요",
@@ -845,6 +846,7 @@ mod tests {
             "settings-camera-default",
             "settings-camera-default-named",
             "settings-camera-absent",
+            "settings-camera-unnamed",
             "settings-camera-note-in-use",
         ] {
             assert!(marked_camera_draft(EN_SETTINGS, id), "en {id}");

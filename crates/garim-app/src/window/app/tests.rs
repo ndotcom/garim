@@ -12544,6 +12544,56 @@ fn choosing_a_camera_tells_the_keeper_and_saves() {
     assert_eq!(choices, [chosen_camera("b", "Cam")]);
 }
 
+/// A camera whose name is empty is offered under the window's word,
+/// chosen like any other, handed to the start with its own empty name,
+/// and read back from the file.
+#[test]
+fn a_camera_with_no_name_is_chosen_handed_to_the_start_and_read_back() {
+    let scratch = Scratch::new("camera-unnamed");
+    let cams = vec![("cam-0", "Desk"), ("cam-1", "")];
+    let (mut app, seen) = cams_app(cams, CameraChoice::Automatic, Some(scratch.file()));
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    let word = app.strings.label("settings-camera-unnamed");
+    assert_eq!(word, "Unnamed camera");
+    let at = camera_option_at(&ctx, &mut app, &word);
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.saved.camera, chosen_camera("cam-1", ""));
+    let tree = pass_of(&ctx, &mut app);
+    let combo = camera_combo(&tree, &app).expect("no camera select");
+    assert_eq!(combo.value(), Some(word.as_str()));
+    logic_at(&ctx, &mut app, Some(true), rig_now() + SAVE_AFTER);
+    assert_eq!(
+        crate::settings::load_camera(&scratch.file()),
+        chosen_camera("cam-1", "")
+    );
+    app.set_screen(&ctx, Screen::Main);
+    pass_of(&ctx, &mut app);
+    let failed = app
+        .keeper
+        .wait_for_view(|view| view.start_error.is_some(), 100);
+    assert!(failed.is_some(), "no start");
+    let choices = seen.choices.lock().expect("the choices").clone();
+    assert_eq!(choices, [chosen_camera("cam-1", "")]);
+}
+
+/// A camera chosen while it had no name, listed later with one, is not
+/// that choice: its row reads the word and "not connected".
+#[test]
+fn an_unnamed_choice_whose_camera_later_lists_a_name_reads_as_not_connected() {
+    let stored = chosen_camera("cam-1", "");
+    let cams = vec![("cam-0", "Desk"), ("cam-1", "Logi")];
+    let (mut app, _) = cams_app(cams, stored.clone(), None);
+    let ctx = themed();
+    let tree = settings_listed(&ctx, &mut app);
+    let combo = camera_combo(&tree, &app).expect("no camera select");
+    let absent = app
+        .strings
+        .with_camera_name("settings-camera-absent", "Unnamed camera");
+    assert_eq!(combo.value(), Some(absent.as_str()));
+    assert_eq!(app.saved.camera, stored);
+}
+
 #[test]
 fn choosing_the_default_removes_the_key() {
     let scratch = Scratch::new("camera-default");
