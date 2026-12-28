@@ -36,17 +36,24 @@ x64**. Linux is not released.
    `Get-FileHash garim-0.1.0-windows-x64-setup.exe` prints the SHA-256 the
    checksum file holds (upper or lower case makes no difference).
    <!-- pending: 0.1.0 published -->
-2. Run Setup. It is **not signed** in this release, so Windows may warn that
-   the publisher is unknown, and Smart App Control, where it is on, may block
-   it. <!-- pending: what SmartScreen and Smart App Control show for the published file -->
+2. Run Setup. It is **not signed** in this release. Where Smart App Control
+   is on, Windows blocks an unsigned program it does not know, and Garim
+   cannot be installed. Elsewhere it takes four deliberate steps, as seen
+   with an earlier rehearsal's Setup in Microsoft Edge on Windows 11: in
+   Edge's download list, the "…" menu and **Keep**, then the arrow beside
+   Delete and **Keep anyway**; when the file is opened, "Windows protected
+   your PC": **More info**, then **Run anyway**; then **Yes** to Windows'
+   question about an unknown publisher.
+   <!-- pending: restated for the published 0.1.0 file; Smart App Control's block not seen -->
    Setup asks for administrator rights, installs Garim for the whole computer
    in `C:\Program Files\Garim`, and registers Garim Camera. If the Microsoft
    Visual C++ runtime is missing or too old, Setup offers to download it from
    Microsoft and install it; nothing is downloaded until you press the
    button.
-3. Open Garim from the Start menu. If the camera does not open, turn on
-   camera access for desktop apps in Windows Settings (Privacy & security >
-   Camera). <!-- pending: the UI lane confirms what Garim shows then -->
+3. Open Garim from the Start menu. If camera access for desktop apps is off
+   in Windows Settings, Garim's window says "Camera access is off" with
+   **Open camera settings**; the picture comes by itself when you return
+   to Garim after switching it on.
 4. In your meeting app or browser, choose **Garim Camera** as the camera.
 
 What to know on Windows:
@@ -54,7 +61,8 @@ What to know on Windows:
 - **Garim needs OpenGL 2.0.** On a computer whose graphics driver does not
   provide it (a PC without its graphics driver, some virtual machines, some
   remote-desktop sessions), Garim says that it cannot open its window and
-  does not run; Garim Camera then shows only its plain grey picture.
+  does not run; Garim Camera then shows only its picture for "Garim is not
+  running" (below).
   Updating the graphics driver, or turning on the virtual machine's 3D
   acceleration, may fix it.
 - **If the window opens but stays empty or black**, the graphics driver is
@@ -66,26 +74,30 @@ What to know on Windows:
   window you cannot see). If the window stays empty with a current driver,
   please tell us the graphics hardware and the driver's version in an
   issue.
-- **Closing Garim's window quits Garim.** If an app is known to be using
-  Garim Camera, Garim asks first ("Quit Garim?"); after a quit that app gets
-  the plain grey picture. Keep the window open or minimised while you are in
-  a call. An app that starts using Garim Camera while Garim's main screen is
-  not shown (the window minimised, or open on Settings) gets the plain grey
-  picture until the main screen is shown.
-- While the window is not shown, **Show as is** acts as **Blur the whole
-  picture**, and **Off** as the cover style you chose before.
+- **Closing Garim's window hides it to the notification area.** Garim keeps
+  running there, and an app that opens Garim Camera gets Garim's picture
+  (nothing is started for an app while the screen is locked). An app left
+  reading Garim Camera keeps your camera on for as long as it reads; the
+  tray icon shows it. For the first seconds after Garim starts, until
+  Windows has confirmed the tray icon, closing the window quits Garim
+  instead.
+- While the window is minimised, closed to the notification area, or shows
+  Settings, Help or a screen opened from Settings, and until Windows has
+  confirmed the tray icon, **Show as is** and **Off** are not used: soon
+  **Blur the whole picture** is used in place of **Show as is**, and faces
+  are covered in place of **Off**.
 - A left click on the tray icon opens the window; a right click opens the
   menu.
 - ARM64 PCs are not supported in 0.1.0: Setup refuses them.
-- **What was and was not tried before this release.** Setup was installed,
-  upgraded and removed only on automated test machines running Windows
-  Server 2022 and 2025. Garim's window and picture were looked at in a
-  Windows 11 virtual machine on ARM64 (the x64 program under emulation, on
-  the virtual machine's own graphics), with Edge and Chrome and one camera.
-  No Windows 10 PC and no x64 Windows 11 PC ran this release before it was
-  published, so no graphics driver of Intel, AMD or NVIDIA has been seen to
-  draw Garim's window; neither was it tried by a user who is not an
-  administrator, or with Teams or Zoom.
+- **What was and was not tried before this release.** Setup was built and
+  tested on GitHub's Windows machines and looked at in a Windows 11
+  virtual machine on ARM64 (the x64 program under emulation, on the virtual
+  machine's own graphics). There Edge, Firefox and Zoom listed Garim Camera
+  and showed its picture, with nobody in view. The project has not run
+  Garim on an x64 PC or on Windows 10, so no graphics driver of Intel, AMD
+  or NVIDIA has been seen to draw Garim's window; nor with a standard
+  (non-administrator) account, with Teams, or with a covered face seen in
+  a meeting app on Windows.
   <!-- pending: restated when an x64 PC has run the released files -->
 - To remove Garim, use **Installed apps** (Windows 11) or **Apps &
   features** (Windows 10) in Windows Settings. The uninstaller refuses while
@@ -102,8 +114,9 @@ What to know on Windows:
 - **Mosaic**: the face pixelated; fine, medium or coarse.
 - **Emoji**: the face covered by one of six emoji, or by **My picture**, a
   PNG or JPEG you choose.
-- **Off**: faces are not covered. Garim does not keep this choice: it ends
-  when you choose another style or start Garim again.
+- **Off**: faces are not covered. Garim does not ask before this choice
+  and does not keep it: it ends when you choose another style or start
+  Garim again.
 
 **Background**: as is, blurred, or replaced by a picture (24 come with
 Garim). The person's outline is drawn a little inside the person, so that
@@ -116,14 +129,21 @@ own colours stays round the outline.
 Settings has what happens when no face is found, the cover size (roomy,
 snug, very roomy), the camera, the language and automatic updates.
 
-**Which faces are covered.** Faces already in the picture when the camera
-starts are covered at once (under Mask, blurred until the first mask).
-After that Garim covers a face once it has found it steadily (about a third
-of a second). So a face that appears later (someone who comes into the
-picture, or your own face after a quick move) may not be covered for a
-moment, and a face Garim finds only now and then may stay uncovered.
-Meanwhile Garim goes on saying that faces are covered. This holds under
-every cover style.
+**Which faces are covered.** Garim treats something as a face only once
+its detector is fairly sure of it (a score of 0.45). Faces already in the
+picture when the camera starts are covered as soon as they are detected so
+(under Mask, blurred until the first mask). After that Garim covers a face
+once it has found it steadily (about a third of a second). So a face that
+appears later (someone who comes into the picture, or your own face after
+a quick move) may not be covered for a moment, and a face Garim finds only
+now and then may stay uncovered. A face whose detections all score lower
+(seen in hard cases: a far face partly hidden, a face lying sideways, a
+small face at the picture's edge) is not covered until one reaches that
+score, also at the start: alone in the
+picture, it gets the "When no face is found" picture; beside a covered
+face, it is sent uncovered. Meanwhile Garim goes on saying that faces are
+covered. This holds under every cover style. The other way round, an
+object the detector takes for a face (seen: hands) is covered.
 
 **When no face is found**, the output follows the setting of that name:
 
@@ -140,8 +160,9 @@ gets the "When no face is found" picture (by default, the whole picture
 blurred).
 
 Start-up, a camera change and any error send a plain grey picture, never the
-raw camera picture. While Garim is not running, Garim Camera shows a plain
-grey picture with no explanation.
+raw camera picture. While Garim is not running, an app reading Garim
+Camera sees a plain grey picture for up to ten seconds and then a picture
+without words: Garim's icon and a crossed-out camera.
 
 **The Mask style** works differently from the others, on purpose. When the
 camera starts, a face is blurred until its first mask is drawn. From then
@@ -151,7 +172,8 @@ faces), a face turned too far, a face that has just appeared, or a face
 that comes back after being out of sight. When your own mask cannot be trusted, the
 picture first stands still on an earlier frame for up to 11 seconds (1
 second when another face is masked); after that the face shows without its
-mask until Garim can place it again. Once that has lasted a second, Garim's
+mask until Garim can place it again. Once such a face has shown for about a
+second in all, Garim's
 window says "A face isn't masked right now, so it is showing", and only
 while the window shows the picture; nothing says it while the window is
 closed, and the rest of the window and the tray go on saying faces are
@@ -167,6 +189,16 @@ macOS a click on the icon opens the menu, and Garim opens your camera only
 while an app is reading Garim Camera or Garim's window shows its main
 screen.
 
+**On macOS an app can start Garim.** Once you have opened Garim's window
+yourself with Garim Camera switched on, an app that opens Garim Camera
+starts Garim when it is not running. That Garim has no window (its icon is
+in the menu bar), sends its picture a few seconds later, and quits by
+itself about 30 seconds after the last app stops reading; once you open
+its window it stays. For this macOS keeps a background item for Garim and
+shows its own notice about it once; you can switch it off under System
+Settings > General > Login Items & Extensions. Without camera access
+granted, such a start sends nothing and ends after 30 seconds.
+
 ## Updates
 
 Garim updates itself, and this is **on by default**, also on a fresh
@@ -174,6 +206,8 @@ install before you have opened Settings. About once a day, and shortly after
 it starts, Garim asks GitHub whether a newer version exists; GitHub and the
 services that vouch for its certificate can see your computer's IP address,
 and your network's name service can see which site is asked. Garim sends no identifier and nothing about you or your camera.
+A Garim that an app started on macOS asks nothing until you open its
+window.
 
 - What it downloads is checked against release information signed with
   Garim's update key before it is used. On macOS the new app must also be
@@ -187,8 +221,9 @@ and your network's name service can see which site is asked. Garim sends no iden
   the new version's number) for eight seconds, with **Skip this version**;
   then Setup starts and Windows asks for administrator rights. Setup closes
   Garim and starts it again afterwards. Each version is tried by itself
-  once; if it was not installed, the Version screen says so and offers
-  **Install now** (nothing on the main screen says it). This was measured
+  once; if it was not installed and Garim still runs, the strip under the
+  picture says "The update was not installed. Settings, then Version, says
+  what to do", and the Version screen offers **Install now**. This was measured
   for a user who is an administrator of the PC, also with Windows 11's
   Administrator protection on; it has not been tried for a standard user
   who approves with an administrator's password.
@@ -234,13 +269,15 @@ Setup and use
   <!-- pending: restated from the set-up screens as released -->
 - A camera that has not been used for a while may send nothing for a few
   seconds right after it starts. Garim shows its grey picture until frames
-  come.
+  come; after ten seconds with no picture the window shows the camera row
+  with **Try again**.
 - If the other side sees grey while Garim's window says the face is covered,
   quit Garim and open it again. Where Garim can see that Garim Camera is not
   taking its frames, the window says **Not connected**.
 - macOS: to remove Garim, move it from Applications to the Trash; macOS then
   asks to remove Garim Camera too. Settings stay in
-  `~/Library/Application Support/garim/`.
+  `~/Library/Application Support/garim/`, and macOS keeps its record of
+  Garim's background item.
   <!-- pending: verified on the published 0.1.0 -->
 - Not in 0.1.0: Intel Macs, Windows on ARM64, Linux, person detection, a
   high-contrast theme, text that follows the display scaling.
