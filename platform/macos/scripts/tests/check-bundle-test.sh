@@ -251,6 +251,23 @@ printf '%s v0.0.1\n' "$repository_url" >"$good/Contents/Resources/licenses/SOURC
 cp -R "$extension_src" "$good/Contents/Library/SystemExtensions/"
 # A stand-in for the app icon; the check reads only that it is there and not empty.
 echo 'fixture icon' >"$good/Contents/Resources/Garim.icns"
+# png_header <width> <height> <bit depth> <colour type>: the 26 bytes of a
+# PNG's signature and header, all the rule `not-running` reads; a stand-in
+# for the "Garim is not running" picture, made with printf alone.
+png_header() {
+    printf '\211PNG\r\n\032\n\000\000\000\rIHDR'
+    png_bytes "$(($1 >> 24 & 255))" "$(($1 >> 16 & 255))" "$(($1 >> 8 & 255))" "$(($1 & 255))" \
+        "$(($2 >> 24 & 255))" "$(($2 >> 16 & 255))" "$(($2 >> 8 & 255))" "$(($2 & 255))" "$3" "$4"
+}
+# png_bytes <value 0 to 255>...: each value as one byte (`%b` reads \0NNN
+# as an octal byte, so the format string stays a constant).
+png_bytes() {
+    local value
+    for value; do printf '%b' "\\0$(printf %03o "$value")"; done
+}
+picture_place=Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Resources/not-running.png
+mkdir -p "$(dirname "$good/$picture_place")"
+png_header 1280 720 8 2 >"$good/$picture_place"
 # The extension's usage text, as bundle-host.sh sets it, and a fluent
 # directory holding it for check-bundle.sh --i18n.
 extension_text='Fixture extension text.'
@@ -1802,6 +1819,89 @@ source_case source_txt_without_its_newline_fails 1 "$repository_url v0.0.1"
 source_case source_txt_with_a_third_field_fails 1 "$repository_url v0.0.1 extra\n"
 source_case an_empty_source_txt_fails 1 ""
 
+# ---- cases: the "not running" picture in the extension ------------------
+
+fresh a_picture_with_an_alpha_channel_passes
+png_header 1280 720 8 6 >"$app/$picture_place"
+run_check
+verdict a_picture_with_an_alpha_channel_passes 0 '!check-bundle: not-running:'
+
+fresh a_missing_picture_fails
+rm "$app/$picture_place"
+run_check
+verdict a_missing_picture_fails 1 "check-bundle: not-running: $picture_place is missing"
+
+fresh a_picture_that_is_a_directory_fails
+rm "$app/$picture_place"
+mkdir "$app/$picture_place"
+run_check
+verdict a_picture_that_is_a_directory_fails 1 "check-bundle: not-running: $picture_place is not a regular file"
+
+fresh a_linked_picture_fails
+mv "$app/$picture_place" "$ext/Contents/Resources/other.png"
+ln -s other.png "$app/$picture_place"
+run_check
+verdict a_linked_picture_fails 1 "check-bundle: not-running: $picture_place is not a regular file" \
+    'check-bundle: layout: symbolic link'
+
+for picture_case in 'a_picture_of_another_size_fails 640 720 8 2' 'a_picture_of_another_height_fails 1280 721 8 2' \
+    'a_palette_picture_fails 1280 720 8 3' 'a_sixteen_bit_picture_fails 1280 720 16 2' \
+    'a_grey_scale_picture_fails 1280 720 8 0' 'a_grey_scale_picture_with_alpha_fails 1280 720 8 4'; do
+    read -r picture_name width height depth colour <<<"$picture_case"
+    fresh "$picture_name"
+    png_header "$width" "$height" "$depth" "$colour" >"$app/$picture_place"
+    run_check
+    verdict "$picture_name" 1 \
+        "check-bundle: not-running: $picture_place is not a PNG of 1280x720, 8-bit RGB or RGBA (colour type 2 or 6)"
+done
+
+fresh a_picture_that_is_no_png_fails
+printf 'GIF89a fixture bytes, more than twenty-six of them' >"$app/$picture_place"
+run_check
+verdict a_picture_that_is_no_png_fails 1 "check-bundle: not-running: $picture_place is not a PNG of 1280x720"
+
+fresh a_picture_shorter_than_its_header_fails
+# Written whole and then cut, not piped into head: head leaves after 25
+# bytes, and the writer's last byte would then end it with SIGPIPE.
+png_header 1280 720 8 2 >"$tmp/cases/a_picture_shorter_than_its_header_fails/header"
+head -c 25 "$tmp/cases/a_picture_shorter_than_its_header_fails/header" >"$app/$picture_place"
+run_check
+verdict a_picture_shorter_than_its_header_fails 1 "check-bundle: not-running: $picture_place is not a PNG of 1280x720"
+
+fresh a_picture_equal_to_the_given_file_passes
+png_header 1280 720 8 2 >"$tmp/cases/a_picture_equal_to_the_given_file_passes/given.png"
+run_check --not-running "$tmp/cases/a_picture_equal_to_the_given_file_passes/given.png"
+verdict a_picture_equal_to_the_given_file_passes 0 '!check-bundle: not-running:'
+
+fresh a_picture_other_than_the_given_file_fails
+{ png_header 1280 720 8 2; printf 'more'; } >"$tmp/cases/a_picture_other_than_the_given_file_fails/given.png"
+run_check --not-running "$tmp/cases/a_picture_other_than_the_given_file_fails/given.png"
+verdict a_picture_other_than_the_given_file_fails 1 \
+    "check-bundle: not-running: $picture_place is not the file --not-running names"
+
+fresh a_missing_given_picture_is_bad_usage
+run_check --not-running "$tmp/cases/a_missing_given_picture_is_bad_usage/no-such.png"
+verdict a_missing_given_picture_is_bad_usage 64
+
+fresh a_given_picture_without_a_value_is_bad_usage
+run_check --not-running
+verdict a_given_picture_without_a_value_is_bad_usage 64
+
+# The picture's camera-off glyph is Lucide's `video-off`: a bundle that carries it
+# carries Lucide's licence and THIRD_PARTY.md.
+for picture_licence in assets/icons/LICENSE THIRD_PARTY.md; do
+    fresh "the_picture_needs_its_licence_${picture_licence//\//_}"
+    rm "$app/Contents/Resources/licenses/$picture_licence"
+    run_check
+    verdict "the_picture_needs_its_licence ($picture_licence missing)" 1 \
+        "check-bundle: not-running: the extension carries the not-running picture, so Contents/Resources/licenses/$picture_licence must be there and not empty"
+    fresh "the_picture_needs_its_licence_${picture_licence//\//_}_empty"
+    : >"$app/Contents/Resources/licenses/$picture_licence"
+    run_check
+    verdict "the_picture_needs_its_licence ($picture_licence empty)" 1 \
+        "check-bundle: not-running: the extension carries the not-running picture, so Contents/Resources/licenses/$picture_licence must be there and not empty"
+done
+
 # ---- cases: bundle-host.sh, with the real repository's model and licences --
 
 bundle=$scripts/bundle-host.sh
@@ -1824,6 +1924,18 @@ if [[ $status -eq 0 ]]; then
         status=$?
 fi
 verdict the_assembled_fixture_passes_the_check 0 '!check-bundle: note: usage:'
+
+# The assembled extension holds the repository's picture, byte for byte,
+# and the check with --not-running (release.sh's) passes on it.
+status=0
+out=""
+cmp -s "$repository/assets/not-running/not-running.png" "$tmp/HostBundle/Garim.app/$picture_place" || status=999
+[[ ! -e $extension_src/Contents/Resources ]] || status=998
+if [[ $status -eq 0 ]]; then
+    out=$("$check" "$tmp/HostBundle/Garim.app" --manifest "$repository/models/MANIFEST.toml" \
+        --not-running "$repository/assets/not-running/not-running.png" 2>&1) || status=$?
+fi
+verdict bundle_host_copies_the_not_running_picture_into_the_extension 0
 
 # The licence page and the source line are inputs given to the assembly;
 # the model cards come from the repository.
@@ -2654,7 +2766,7 @@ verdict a_mistyped_bundle_with_the_host_option_is_not_the_host_bundle 64 'not th
     echo "FAIL no assembled host bundle at $host_app; the sign.sh --host cases cannot run"
     failures=$((failures + 1))
 }
-rule_ids=(layout agent runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool version licences developer-team attributes)
+rule_ids=(layout agent runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool version licences developer-team attributes not-running)
 no_rule_fails=()
 for rule in "${rule_ids[@]}"; do no_rule_fails+=("!check-bundle: $rule:"); done
 
@@ -2696,6 +2808,16 @@ no_identity_was_read
 first_line_is "$host_line"
 verdict sign_host_refuses_a_bundle_whose_extension_kept_the_literal 1 \
     "$extension_unlike" 'nothing was signed'
+
+# sign.sh's check compares the extension's picture with the repository's
+# file, so a bundle carrying another picture (well formed) is refused.
+copy_bundle sign_host_refuses_a_bundle_whose_picture_is_not_the_repositorys "$host_app"
+png_header 1280 720 8 2 >"$app/$picture_place"
+run_sign none --host "$app" "${profiles[@]}"
+no_identity_was_read
+first_line_is "$host_line"
+verdict sign_host_refuses_a_bundle_whose_picture_is_not_the_repositorys 1 \
+    "check-bundle: not-running: $picture_place is not the file --not-running names" 'nothing was signed'
 
 # ---- cases: sign.sh --host, run to its end with the stand-ins -------------
 

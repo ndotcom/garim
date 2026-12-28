@@ -538,8 +538,9 @@ if ((!unsigned && !sign_only)); then
 fi
 
 # check_the_bundle <Garim.app>: check-bundle.sh, with the repository's i18n
-# directory (the extension's usage text is the fluent text) and the
-# extension's VERSION file, with --developer-team required when signed and
+# directory (the extension's usage text is the fluent text), the
+# extension's VERSION file and the repository's "not running" picture (the
+# extension's copy must be that file, byte for byte), with --developer-team required when signed and
 # with --release at the tag. Off the tag the plain check only notes a
 # missing page or SOURCE.txt and does not compare the host's
 # CFBundleVersion with the version, so this does, and the extension's with
@@ -548,7 +549,8 @@ check_the_bundle() {
     local licenses=$1/Contents/Resources/licenses plist
     "$scripts/check-bundle.sh" "$1" --manifest "$repository/models/MANIFEST.toml" \
         --workspace-manifest "$repository/Cargo.toml" --i18n "$repository/i18n" \
-        --extension-version "$extension_file" ${team_check[@]+"${team_check[@]}"} ${release_check[@]+"${release_check[@]}"}
+        --extension-version "$extension_file" --not-running "$repository/assets/not-running/not-running.png" \
+        ${team_check[@]+"${team_check[@]}"} ${release_check[@]+"${release_check[@]}"}
     ((!at_tag)) || return 0
     [[ -f $licenses/THIRD_PARTY_LICENSES.html && -s $licenses/THIRD_PARTY_LICENSES.html ]] ||
         fail "the bundle carries no licence page (Contents/Resources/licenses/THIRD_PARTY_LICENSES.html)"

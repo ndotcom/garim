@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/// The source stream's placeholder until ADR-0012's "Garim is not running"
-/// picture exists (issue #163): every pixel the neutral colour of
+/// The source stream's neutral frame, its placeholder while a host may still
+/// be starting and in place of ADR-0012's "Garim is not running" picture
+/// when that cannot be loaded or sent: every pixel the neutral colour of
 /// garim-core's `NEUTRAL_BGRA` (crates/garim-core/src/frame/neutral.rs),
 /// which the Windows filter copies as `kNeutralBgra`
 /// (platform/windows/src/convert.h), so every driver shows the same grey.

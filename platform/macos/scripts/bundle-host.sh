@@ -10,8 +10,10 @@
 # directory holds one, the licences, the app icon (assets/icon/,
 # see its SOURCES.md), the camera usage description
 # (i18n/<language>/macos.ftl) and the extension's usage description
-# (i18n/en/macos-extension.ftl), both read by usage-string.sh, come from this
-# repository. Builds nothing, signs nothing, runs nothing of what it copies.
+# (i18n/en/macos-extension.ftl), both read by usage-string.sh, and the
+# camera extension's "Garim is not running" picture
+# (assets/not-running/, see its SOURCES.md) come from this repository.
+# Builds nothing, signs nothing, runs nothing of what it copies.
 # Check the result with check-bundle.sh. Called by CMake's GarimHostBundle
 # target.
 #
@@ -156,6 +158,10 @@ ditto "$extension" "$contents/Library/SystemExtensions/$(basename "$extension")"
 # development sentence.
 embedded=$contents/Library/SystemExtensions/$(basename "$extension")
 plutil -replace NSSystemExtensionUsageDescription -string "$extension_text" "$embedded/Contents/Info.plist"
+# The "Garim is not running" picture the extension sends when no host feeds
+# it (ADR-0012 rule 1); extension-inputs.sh hashes the file.
+mkdir -p "$embedded/Contents/Resources"
+cp "$repository/assets/not-running/not-running.png" "$embedded/Contents/Resources/not-running.png"
 # extension-inputs: end
 
 # The host's launch agent (ADR-0012 item 2), outside the marked block: it is

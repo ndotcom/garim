@@ -165,7 +165,7 @@ run() {
 fresh() {
     root=$tmp/$1
     local m=$root/platform/macos
-    mkdir -p "$m/CameraExtension" "$m/scripts" "$root/i18n/en"
+    mkdir -p "$m/CameraExtension" "$m/scripts" "$root/i18n/en" "$root/assets/not-running"
     cat >"$m/CMakeLists.txt" <<'EOF'
 cmake_minimum_required(VERSION 3.28)
 project(GarimCamera LANGUAGES Swift)
@@ -207,6 +207,9 @@ EOF
     printf 'extension-usage-description = Garim Camera shows the covered picture.\n' \
         >"$root/i18n/en/macos-extension.ftl"
     printf '#!/usr/bin/env bash\necho "the usage text"\n' >"$m/scripts/usage-string.sh"
+    # Any few bytes: extension-inputs.sh hashes the picture, it does not read
+    # its format.
+    printf 'picture' >"$root/assets/not-running/not-running.png"
     cat >"$m/scripts/bundle-host.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "before the extension"
@@ -358,6 +361,11 @@ changes a_changed_line_inside_the_marked_bundle_host_block \
 changes a_changed_deployment_target \
     'replace_line "$m/scripts/release.sh" "    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 -DGARIM_RELEASE=ON" "    -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DGARIM_RELEASE=ON"
      replace_line "$m/scripts/build.sh" "    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 \\" "    -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \\"'
+changes a_changed_not_running_picture 'printf "another picture" >"$root/assets/not-running/not-running.png"'
+changes a_not_running_picture_of_one_more_byte 'printf "picture\n" >"$root/assets/not-running/not-running.png"'
+# The same seven bytes' length as the fresh tree's "picture": the content
+# counts, not the size.
+changes a_not_running_picture_of_the_same_length 'printf "Picture" >"$root/assets/not-running/not-running.png"'
 changes a_changed_message_id_of_the_extension_text \
     'replace_line "$m/scripts/bundle-host.sh" "extension_text=\$(\"\$(dirname \"\$0\")/usage-string.sh\" --message extension-usage-description \\" "extension_text=\$(\"\$(dirname \"\$0\")/usage-string.sh\" --message other-description \\"'
 changes a_changed_fluent_file_of_the_extension_text \
@@ -366,6 +374,8 @@ unchanged a_changed_line_outside_the_marked_cmake_block_changes_nothing \
     'replace_line "$m/CMakeLists.txt" "  ContainerApp/main.swift)" "  ContainerApp/main.swift" "  ContainerApp/Other.swift)"'
 unchanged a_changed_line_outside_the_marked_bundle_host_block_changes_nothing \
     'replace_line "$m/scripts/bundle-host.sh" "echo \"after the extension\"" "echo \"after\""'
+# The digest names repository paths only, never where the checkout is.
+unchanged the_same_tree_at_another_path_gives_the_same_digest ':'
 unchanged an_unlisted_source_changes_nothing 'echo "let more = 2" >>"$m/CameraExtension/Extra.swift"'
 # The end marker as the last line, without a newline: a loop that dropped a
 # last line without one would miss the marker and refuse the tree.
@@ -576,6 +586,31 @@ refused another_deployment_target_in_build_sh_fails \
 
 # The allowed mentions outside the block are in every fresh tree; a fresh
 # tree passing (a_clean_tree_gives_a_digest) is that case.
+
+# The picture is binary: its bytes go into the digest as one hash line, so
+# a NUL, a CR or no final newline neither breaks the digest nor prints.
+fresh a_binary_not_running_picture_gives_the_digest_alone
+printf '\211PNG\r\n\032\n\000\000\000\rIHDR' >"$root/assets/not-running/not-running.png"
+prints_the_digest_alone a_binary_not_running_picture_gives_the_digest_alone
+
+refused a_missing_not_running_picture_fails 'rm "$root/assets/not-running/not-running.png"' \
+    'assets/not-running/not-running.png is missing or cannot be read'
+refused a_not_running_picture_that_is_a_directory_fails \
+    'rm "$root/assets/not-running/not-running.png"; mkdir "$root/assets/not-running/not-running.png"' \
+    'assets/not-running/not-running.png is missing or cannot be read'
+# The picture enters the bundled extension only inside the marked block.
+refused a_copy_of_the_picture_after_the_block_fails \
+    'echo "cp \"\$repository/assets/not-running/not-running.png\" \"\$out/x.png\"" >>"$m/scripts/bundle-host.sh"' \
+    'bundle-host.sh:9: the not-running picture is named outside the marked block'
+refused a_copy_of_the_picture_before_the_block_fails \
+    'replace_line "$m/scripts/bundle-host.sh" "echo \"before the extension\"" "cp \"\$repository/assets/not-running/\"* x"' \
+    'bundle-host.sh:2: the not-running picture is named outside the marked block'
+accepted a_whole_line_comment_naming_the_picture_after_the_block_passes \
+    'echo "  # assets/not-running/not-running.png is copied in the block above" >>"$m/scripts/bundle-host.sh"'
+accepted the_picture_copied_inside_the_block_passes \
+    'replace_line "$m/scripts/bundle-host.sh" "# extension-inputs: end" \
+         "cp \"\$repository/assets/not-running/not-running.png\" \"\$embedded/Contents/Resources/not-running.png\"" \
+         "# extension-inputs: end"'
 
 # ---- cases: what extension-inputs.sh prints ------------------------------
 
