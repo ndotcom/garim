@@ -122,7 +122,8 @@ face is found:
 
 **Languages.** Garim's window follows your system language, and Settings
 can fix another. English and Korean are written by the maintainer. The
-other languages (German so far) are machine-made translations that no
+other languages (German, French, Spanish and Brazilian Portuguese so far)
+are machine-made translations that no
 native speaker has read: corrections are welcome as
 [issues](https://github.com/ndotcom/garim/issues) or pull requests. The
 macOS camera prompt and the Windows Setup may still be in English where the
