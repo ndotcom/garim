@@ -57,6 +57,9 @@ macro_rules! files {
 const EN_FILES: [&str; 9] = files!("en");
 const KO_FILES: [&str; 9] = files!("ko");
 const DE_FILES: [&str; 9] = files!("de");
+const FR_FILES: [&str; 9] = files!("fr");
+const ES_FILES: [&str; 9] = files!("es");
+const PT_BR_FILES: [&str; 9] = files!("pt-BR");
 
 // The files by name, for the tests that read one of them.
 #[cfg(test)]
@@ -120,6 +123,12 @@ pub enum Locale {
     Ko,
     /// German.
     De,
+    /// French.
+    Fr,
+    /// Spanish.
+    Es,
+    /// Portuguese as written in Brazil.
+    PtBr,
     /// `en` through the pseudo transform (accents, longer text, brackets);
     /// for tests and debug builds only.
     Pseudo,
@@ -138,13 +147,26 @@ pub enum LanguageChoice {
     Ko,
     /// German, whatever the system says.
     De,
+    /// French, whatever the system says.
+    Fr,
+    /// Spanish, whatever the system says.
+    Es,
+    /// Portuguese as written in Brazil, whatever the system says.
+    PtBr,
 }
 
 impl Locale {
     /// The shipped languages in the order the Language select lists them:
     /// by their own names in code-point order. [`Locale::Pseudo`] is not
     /// among them.
-    pub const SHIPPED: [Locale; 3] = [Locale::De, Locale::En, Locale::Ko];
+    pub const SHIPPED: [Locale; 6] = [
+        Locale::De,
+        Locale::En,
+        Locale::Es,
+        Locale::Fr,
+        Locale::PtBr,
+        Locale::Ko,
+    ];
 
     /// The BCP 47 tag: the directory under `i18n/`, the value stored in
     /// the settings file and the language an accessibility node carries.
@@ -154,6 +176,9 @@ impl Locale {
             Locale::En => "en",
             Locale::Ko => "ko",
             Locale::De => "de",
+            Locale::Fr => "fr",
+            Locale::Es => "es",
+            Locale::PtBr => "pt-BR",
             Locale::Pseudo => "en-XA",
         }
     }
@@ -166,6 +191,9 @@ impl Locale {
             Locale::En | Locale::Pseudo => "language-name-en",
             Locale::Ko => "language-name-ko",
             Locale::De => "language-name-de",
+            Locale::Fr => "language-name-fr",
+            Locale::Es => "language-name-es",
+            Locale::PtBr => "language-name-pt-br",
         }
     }
 
@@ -175,6 +203,9 @@ impl Locale {
             Locale::En | Locale::Pseudo => &EN_FILES,
             Locale::Ko => &KO_FILES,
             Locale::De => &DE_FILES,
+            Locale::Fr => &FR_FILES,
+            Locale::Es => &ES_FILES,
+            Locale::PtBr => &PT_BR_FILES,
         }
     }
 
@@ -196,6 +227,9 @@ impl LanguageChoice {
             LanguageChoice::En => Some(Locale::En),
             LanguageChoice::Ko => Some(Locale::Ko),
             LanguageChoice::De => Some(Locale::De),
+            LanguageChoice::Fr => Some(Locale::Fr),
+            LanguageChoice::Es => Some(Locale::Es),
+            LanguageChoice::PtBr => Some(Locale::PtBr),
         }
     }
 
@@ -205,6 +239,9 @@ impl LanguageChoice {
             Locale::En => Some(LanguageChoice::En),
             Locale::Ko => Some(LanguageChoice::Ko),
             Locale::De => Some(LanguageChoice::De),
+            Locale::Fr => Some(LanguageChoice::Fr),
+            Locale::Es => Some(LanguageChoice::Es),
+            Locale::PtBr => Some(LanguageChoice::PtBr),
             Locale::Pseudo => None,
         }
     }
@@ -824,6 +861,9 @@ mod tests {
             Locale::En | Locale::Pseudo => [("installer", EN_INSTALLER), ("macos", EN_MACOS)],
             Locale::Ko => [("installer", KO_INSTALLER), ("macos", KO_MACOS)],
             Locale::De => [("installer", DE_INSTALLER), ("macos", DE_MACOS)],
+            Locale::Fr => [("installer", FR_INSTALLER), ("macos", FR_MACOS)],
+            Locale::Es => [("installer", ES_INSTALLER), ("macos", ES_MACOS)],
+            Locale::PtBr => [("installer", PT_BR_INSTALLER), ("macos", PT_BR_MACOS)],
         }
     }
 
@@ -1444,6 +1484,9 @@ mod tests {
     const EN_MACOS: &str = include_str!("../../../i18n/en/macos.ftl");
     const KO_MACOS: &str = include_str!("../../../i18n/ko/macos.ftl");
     const DE_MACOS: &str = include_str!("../../../i18n/de/macos.ftl");
+    const FR_MACOS: &str = include_str!("../../../i18n/fr/macos.ftl");
+    const ES_MACOS: &str = include_str!("../../../i18n/es/macos.ftl");
+    const PT_BR_MACOS: &str = include_str!("../../../i18n/pt-BR/macos.ftl");
     const MACOS_USAGE_ID: &str = "camera-usage-description";
 
     #[test]
@@ -1512,6 +1555,9 @@ mod tests {
     const EN_INSTALLER: &str = include_str!("../../../i18n/en/installer.ftl");
     const KO_INSTALLER: &str = include_str!("../../../i18n/ko/installer.ftl");
     const DE_INSTALLER: &str = include_str!("../../../i18n/de/installer.ftl");
+    const FR_INSTALLER: &str = include_str!("../../../i18n/fr/installer.ftl");
+    const ES_INSTALLER: &str = include_str!("../../../i18n/es/installer.ftl");
+    const PT_BR_INSTALLER: &str = include_str!("../../../i18n/pt-BR/installer.ftl");
     const INSTALLER_IDS: [&str; 33] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
@@ -3018,8 +3064,124 @@ mod tests {
                     "überwach",
                 ],
             },
+            Locale::Fr => FR_FORBIDDEN,
+            Locale::Es => Forbidden {
+                words: &[],
+                parts: ES_FORBIDDEN_PARTS,
+            },
+            Locale::PtBr => Forbidden {
+                words: &["epi"],
+                parts: PT_BR_FORBIDDEN_PARTS,
+            },
         }
     }
+
+    /// French's forbidden wording, from the French glossary's "Forbidden
+    /// word stems". Whole words where a part would catch an allowed word:
+    /// `cach…` (not "cachet"), the verb `masquer` (the noun "masque" is
+    /// allowed) and `voil…`. `surveill` is left out: French Help names
+    /// "surveillance d’examen", the proctoring software the story is about,
+    /// not anything Garim does.
+    const FR_FORBIDDEN: Forbidden = Forbidden {
+        words: &[
+            "cache",
+            "cacher",
+            "caché",
+            "cachée",
+            "cachés",
+            "cachées",
+            "cachez",
+            "cachent",
+            "masquer",
+            "masqué",
+            "masquée",
+            "masqués",
+            "masquées",
+            "masquant",
+            "masquage",
+            "masquez",
+            "masquent",
+            "masquera",
+            "masquait",
+            "voiler",
+            "voilé",
+            "voilée",
+            "voilés",
+            "voilées",
+        ],
+        parts: &[
+            "anonym",
+            "identit",
+            "identifi",
+            "dissimul",
+            "reconna",
+            "protég",
+            "proteg",
+            "protèg",
+            "protect",
+            "chirurg",
+            "ffp",
+            "respirat",
+            "vie privée",
+            "camoufl",
+            "déguis",
+            "incognito",
+            "confidentialit",
+        ],
+    };
+
+    /// Spanish's forbidden parts, from the Spanish glossary's "Forbidden
+    /// stems" (`an[oó]nim` as its two spellings, `privad[oa]` as `privad`).
+    const ES_FORBIDDEN_PARTS: &[&str] = &[
+        "anonim",
+        "anónim",
+        "identidad",
+        "identific",
+        "ocult",
+        "escond",
+        "reconoc",
+        "mascarilla",
+        "cubreboca",
+        "tapaboca",
+        "barbijo",
+        "respirador",
+        "ffp",
+        "n95",
+        "protec",
+        "proteg",
+        "vigila",
+        "enmascar",
+        "disfraz",
+        "camufl",
+        "privacidad",
+        "privad",
+    ];
+
+    /// Brazilian Portuguese's forbidden parts, from its glossary's
+    /// "Forbidden stems"; `EPI` is a whole word, in [`forbidden`].
+    const PT_BR_FORBIDDEN_PARTS: &[&str] = &[
+        "anônim",
+        "anonim",
+        "identidade",
+        "identific",
+        "ocult",
+        "escond",
+        "disfarç",
+        "camufl",
+        "reconhec",
+        "proteg",
+        "proteç",
+        "protet",
+        "máscara de prote",
+        "máscara cirúrg",
+        "máscara facial",
+        "máscara médic",
+        "respirador",
+        "pff",
+        "n95",
+        "vigil",
+        "privacidade",
+    ];
 
     /// Each forbidden word or part `texts` hold in `locale`, with its text.
     fn forbidden_problems(locale: Locale, texts: &[String]) -> Vec<String> {
@@ -3095,6 +3257,20 @@ mod tests {
         assert_eq!(forbidden_problems(Locale::De, &german).len(), 1);
         let german = texts(&["Garim deckt Ihr Gesicht ab."]);
         assert!(forbidden_problems(Locale::De, &german).is_empty());
+        let french = texts(&["Garim peut masquer le visage."]);
+        assert_eq!(forbidden_problems(Locale::Fr, &french).len(), 1);
+        let french = texts(&["Garim pose le masque sur le visage."]);
+        assert!(forbidden_problems(Locale::Fr, &french).is_empty());
+        let spanish = texts(&["Garim oculta su cara."]);
+        assert_eq!(forbidden_problems(Locale::Es, &spanish).len(), 1);
+        let spanish = texts(&["Garim cubre su cara con la máscara."]);
+        assert!(forbidden_problems(Locale::Es, &spanish).is_empty());
+        let portuguese = texts(&["Garim esconde seu rosto."]);
+        assert_eq!(forbidden_problems(Locale::PtBr, &portuguese).len(), 1);
+        let portuguese = texts(&["A máscara não é um EPI."]);
+        assert_eq!(forbidden_problems(Locale::PtBr, &portuguese).len(), 1);
+        let portuguese = texts(&["Garim cobre seu rosto com a máscara."]);
+        assert!(forbidden_problems(Locale::PtBr, &portuguese).is_empty());
     }
 
     /// The sentence the confirmation adds after its body where "show as
@@ -3131,11 +3307,18 @@ mod tests {
 
     /// How one language marks a quoted name: its opening and closing marks
     /// and the system terms it may quote that are no message of Garim's.
-    /// The platform terms pair across languages by position: the first is
-    /// the macOS alert's word for a blocked extension in every language.
+    /// Only the alert's word pairs across languages, by its own field; the
+    /// other platform terms pair with nothing.
     struct Quotes {
         open: char,
         close: char,
+        /// The word macOS's alert shows for "blocked" in this language, which
+        /// the two set-up sentences quote; `None` where the system's own
+        /// string shows no such word (then those sentences quote nothing in
+        /// its place).
+        alert_blocked: Option<&'static str>,
+        /// The other platform terms this language may quote, each with its
+        /// source.
         platform: &'static [&'static str],
     }
 
@@ -3147,13 +3330,15 @@ mod tests {
             Locale::En | Locale::Pseudo => Quotes {
                 open: '"',
                 close: '"',
-                platform: &["blocked"],
+                alert_blocked: Some("blocked"),
+                platform: &[],
             },
             // '차단됨': the same alert's word in Korean (`ko/setup.ftl`).
             Locale::Ko => Quotes {
                 open: '\'',
                 close: '\'',
-                platform: &["차단됨"],
+                alert_blocked: Some("차단됨"),
+                platform: &[],
             },
             // German marks a name „so“ where its English may leave it bare
             // (Apple's German strings; Microsoft's German style guide,
@@ -3162,11 +3347,11 @@ mod tests {
             Locale::De => Quotes {
                 open: '„',
                 close: '“',
+                // macOS 26 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable, "System software from developer
+                // “%@” was blocked from loading."
+                alert_blocked: Some("blockiert"),
                 platform: &[
-                    // macOS 26 loctable: SecurityPrivacyExtension.appex
-                    // Localizable.loctable, "System software from developer
-                    // “%@” was blocked from loading."
-                    "blockiert",
                     // macOS 26 loctable: System Settings.app InfoPlist.loctable
                     // CFBundleName (soft hyphen dropped).
                     "Systemeinstellungen",
@@ -3192,6 +3377,55 @@ mod tests {
                     // Inno Setup German.isl (jrsoftware/issrc,
                     // Files/Languages/German.isl): ButtonInstall=&Installieren.
                     "Installieren",
+                ],
+            },
+            // French marks « so », with no-break spaces inside, read as
+            // spaces by `spaced`. The terms and their sources are the
+            // translators' `quotes.txt`.
+            Locale::Fr => Quotes {
+                open: '«',
+                close: '»',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (fr), "System software from developer
+                // “%@” was blocked from loading." -> "Le chargement du
+                // logiciel système du développeur « %@ » a été bloqué."
+                alert_blocked: Some("bloqué"),
+                platform: &[
+                    // Inno Setup French.isl (jrsoftware/issrc main,
+                    // Files/Languages/French.isl, official):
+                    // ButtonInstall=&Installer.
+                    "Installer",
+                ],
+            },
+            Locale::Es => Quotes {
+                open: '“',
+                close: '”',
+                // macOS 26.6.2 loctable, table "es": SecurityPrivacyExtension.appex
+                // Localizable.loctable "System software from the following
+                // developers was blocked from loading. …" -> "Se ha bloqueado la
+                // carga del software del sistema …". A Latin-American Mac's
+                // (es_419) says "Se impidió la carga…": the stated limit.
+                alert_blocked: Some("bloqueado"),
+                // Spanish writes the system's names unquoted; its quoted
+                // pieces are Garim's own labels.
+                platform: &[],
+            },
+            // macOS 26's pt_BR string reads "Os softwares de sistema dos
+            // desenvolvedores a seguir não puderam ser carregados."
+            // (SecurityPrivacyExtension Localizable.loctable), so there is
+            // no word to quote.
+            Locale::PtBr => Quotes {
+                open: '“',
+                close: '”',
+                alert_blocked: None,
+                platform: &[
+                    // macOS: SystemFolderLocalizations/pt.lproj
+                    // SystemFolderLocalizations.strings "Applications".
+                    "Aplicativos",
+                    // Inno Setup BrazilianPortuguese.isl (jrsoftware/issrc
+                    // main, Files/Languages/BrazilianPortuguese.isl):
+                    // ButtonInstall=&Instalar.
+                    "Instalar",
                 ],
             },
         }
@@ -3266,8 +3500,8 @@ mod tests {
     }
 
     /// Each quoted piece in `sources` that is neither the value of one of
-    /// their messages nor one of `locale`'s platform terms, and each
-    /// message whose marks do not pair.
+    /// their messages nor one of `locale`'s platform terms nor its alert's
+    /// word, and each message whose marks do not pair.
     fn quotation_problems(locale: Locale, sources: &[&str]) -> Vec<String> {
         let marks = quotes(locale);
         let values = values_by_id(locale, sources);
@@ -3282,6 +3516,7 @@ mod tests {
                             .iter()
                             .filter(|piece| !known.contains(piece.as_str()))
                             .filter(|piece| !marks.platform.contains(&piece.as_str()))
+                            .filter(|piece| marks.alert_blocked != Some(piece.as_str()))
                             .map(|piece| format!("{id}: {piece}")),
                     ),
                 }
@@ -3306,11 +3541,43 @@ mod tests {
         assert!(problems.is_empty(), "{problems:#?}");
     }
 
-    /// Each label or platform term English quotes in a message that
+    /// Each of `locale`'s listed platform terms that no message of its
+    /// eleven files (the window's nine, the installer's and macOS's) quotes.
+    fn unquoted_platform_terms(locale: Locale) -> Vec<&'static str> {
+        let marks = quotes(locale);
+        let sources: Vec<&str> = all_files_of(locale).into_iter().map(|(_, s)| s).collect();
+        let quoted: BTreeSet<String> = values_by_id(locale, &sources)
+            .values()
+            .flatten()
+            .filter_map(|text| quoted_pieces(text, &marks).ok())
+            .flatten()
+            .collect();
+        marks
+            .platform
+            .iter()
+            .copied()
+            .filter(|term| !quoted.contains(*term))
+            .collect()
+    }
+
+    /// Every listed platform term is quoted by some message of its
+    /// language: a term nobody quotes only widens what the quotation check
+    /// lets through.
+    #[test]
+    fn every_listed_platform_term_is_quoted_somewhere() {
+        let mut problems = Vec::new();
+        for locale in Locale::SHIPPED {
+            let found = unquoted_platform_terms(locale);
+            problems.extend(found.into_iter().map(|term| format!("{locale:?} {term}")));
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// Each label or alert's word English quotes in a message that
     /// `other`'s same message does not quote as its own value of that
-    /// label (any message English gives that text) or as its platform
-    /// term at the same position. A language may quote more than English,
-    /// never less.
+    /// label (any message English gives that text) or as its own alert's
+    /// word. A language may quote more than English, never less; where it
+    /// has no alert's word, English's is not wanted of it.
     fn dropped_quotes(english: &[&str], other: Locale, sources: &[&str]) -> Vec<String> {
         let (en_marks, marks) = (quotes(Locale::En), quotes(other));
         let en_values = values_by_id(Locale::En, english);
@@ -3324,7 +3591,10 @@ mod tests {
                 let ours = quoted_pieces(text, &en_marks).unwrap_or_default();
                 let quoted = quoted_pieces(&theirs[at], &marks).unwrap_or_default();
                 for piece in ours {
-                    let wanted = wanted_quotes(&piece, at, &en_values, &values, &marks);
+                    let Some(wanted) = wanted_quotes(&piece, at, &en_values, &values, &marks)
+                    else {
+                        continue;
+                    };
                     if !wanted.iter().any(|want| quoted.contains(want)) {
                         problems.push(format!("{id}: {piece}, wanted one of {wanted:?}"));
                     }
@@ -3337,29 +3607,26 @@ mod tests {
     }
 
     /// What the other language must quote where English quotes `piece` on
-    /// system number `at`: its platform term at the same position, or its
-    /// value of each message whose English value is `piece`.
+    /// system number `at`: its alert's word where `piece` is English's, or
+    /// its value of each message whose English value is `piece`. `None`
+    /// where nothing is wanted: `piece` is English's alert's word and the
+    /// other language's system shows no such word.
     fn wanted_quotes(
         piece: &str,
         at: usize,
         en_values: &BTreeMap<String, Vec<String>>,
         values: &BTreeMap<String, Vec<String>>,
         marks: &Quotes,
-    ) -> Vec<String> {
-        let en_platform = quotes(Locale::En).platform;
-        if let Some(term) = en_platform.iter().position(|term| *term == piece) {
-            return marks
-                .platform
-                .get(term)
-                .map(|t| (*t).to_owned())
-                .into_iter()
-                .collect();
+    ) -> Option<Vec<String>> {
+        if quotes(Locale::En).alert_blocked == Some(piece) {
+            return marks.alert_blocked.map(|word| vec![word.to_owned()]);
         }
-        en_values
+        let wanted = en_values
             .iter()
             .filter(|(_, texts)| texts[at] == piece)
             .filter_map(|(id, _)| values.get(id).map(|texts| texts[at].clone()))
-            .collect()
+            .collect();
+        Some(wanted)
     }
 
     /// No language drops a quote English makes: each label English quotes
@@ -3416,6 +3683,136 @@ mod tests {
             dropped_quotes(&[english], Locale::De, &[&unmarked]).len(),
             1
         );
+        // A language with no alert's word is not asked for one, and is still
+        // asked for every label English quotes; one with a word is asked
+        // for it.
+        let english = "off = Off\nhelp = Choose \"Off\". A \"blocked\" alert.\n";
+        let portuguese = "off = Nenhuma\nhelp = Escolha “Nenhuma”. Um aviso de bloqueio.\n";
+        assert!(dropped_quotes(&[english], Locale::PtBr, &[portuguese]).is_empty());
+        let bare = "off = Nenhuma\nhelp = Escolha Nenhuma. Um aviso de bloqueio.\n";
+        assert_eq!(dropped_quotes(&[english], Locale::PtBr, &[bare]).len(), 1);
+        let spanish = "off = Ninguna\nhelp = Elija “Ninguna”. Algo bloqueado.\n";
+        assert_eq!(dropped_quotes(&[english], Locale::Es, &[spanish]).len(), 1);
+    }
+
+    /// The two set-up sentences that quote the macOS alert's word.
+    const ALERT_SENTENCES: [&str; 2] = ["setup-install-body-15", "setup-install-body-14"];
+
+    /// What is wrong with [`ALERT_SENTENCES`] in `values` under `marks`: a
+    /// sentence that is missing, whose marks do not pair, that does not
+    /// quote the alert's word where the language has one, or that quotes
+    /// anything where it has none (English quotes nothing else there, so
+    /// nothing may stand in the word's place).
+    fn alert_problems(marks: &Quotes, values: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+        let mut problems = Vec::new();
+        for id in ALERT_SENTENCES {
+            let Some(texts) = values.get(id) else {
+                problems.push(format!("{id}: missing"));
+                continue;
+            };
+            for text in texts {
+                let fits = match (quoted_pieces(text, marks), marks.alert_blocked) {
+                    (Err(_), _) => false,
+                    (Ok(pieces), Some(word)) => pieces.iter().any(|piece| piece == word),
+                    (Ok(pieces), None) => pieces.is_empty(),
+                };
+                if !fits {
+                    problems.push(format!("{id}: {text}"));
+                }
+            }
+        }
+        problems.dedup();
+        problems
+    }
+
+    /// Where a language's macOS alert shows a word for "blocked", both set-up
+    /// sentences quote it between that language's marks; where it shows
+    /// none, they quote nothing.
+    #[test]
+    fn the_set_up_sentences_quote_the_alerts_word_where_the_system_shows_one() {
+        let mut problems = Vec::new();
+        for locale in Locale::SHIPPED {
+            let values = values_by_id(locale, &[file_of(locale, "setup")]);
+            let found = alert_problems(&quotes(locale), &values);
+            problems.extend(found.into_iter().map(|p| format!("{locale:?} {p}")));
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+        let with_word = Quotes {
+            open: '"',
+            close: '"',
+            alert_blocked: Some("blocked"),
+            platform: &[],
+        };
+        let without_word = Quotes {
+            open: '«',
+            close: '»',
+            alert_blocked: None,
+            platform: &["Installer"],
+        };
+        let sentences = |body: &str| {
+            let source =
+                format!("setup-install-body-15 = {body}\nsetup-install-body-14 = {body}\n");
+            values_by_id(Locale::En, &[&source])
+        };
+        assert!(alert_problems(&with_word, &sentences("A \"blocked\" alert.")).is_empty());
+        assert_eq!(
+            alert_problems(&with_word, &sentences("A blocked alert.")).len(),
+            2
+        );
+        assert!(alert_problems(&without_word, &sentences("Une alerte.")).is_empty());
+        assert_eq!(
+            alert_problems(&without_word, &sentences("Une « bloquée ».")).len(),
+            2
+        );
+        assert_eq!(
+            alert_problems(&without_word, &sentences("« Installer ».")).len(),
+            2
+        );
+        assert_eq!(alert_problems(&with_word, &BTreeMap::new()).len(), 2);
+        assert_eq!(
+            alert_problems(&with_word, &sentences("A \"blocked\" \"alert.")).len(),
+            2
+        );
+    }
+
+    /// Each file of `files` (its name and its text) that holds a narrow
+    /// no-break space (U+202F), which Apple writes before French marks: the
+    /// window's line breaker takes it for whitespace and may break a line
+    /// there, unlike U+00A0, so a line could begin with a closing mark or a
+    /// colon.
+    fn narrow_space_problems(files: &[(String, String)]) -> Vec<String> {
+        files
+            .iter()
+            .filter(|(_, text)| text.contains('\u{202F}'))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// No `.ftl` file of any directory under `i18n/` holds a narrow no-break
+    /// space; the check fails a file that does.
+    #[test]
+    fn no_translation_holds_a_narrow_no_break_space() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../i18n");
+        let files: Vec<(String, String)> = i18n_directories()
+            .into_iter()
+            .flat_map(|(dir, names)| names.into_iter().map(move |name| format!("{dir}/{name}")))
+            .map(|path| {
+                let text = std::fs::read_to_string(root.join(&path)).unwrap();
+                (path, text)
+            })
+            .collect();
+        assert!(
+            files.len() >= Locale::SHIPPED.len() * 11,
+            "{} files",
+            files.len()
+        );
+        let problems = narrow_space_problems(&files);
+        assert!(problems.is_empty(), "{problems:#?}");
+        let fixture = [
+            ("a.ftl".to_owned(), "a = «\u{202F}b\u{202F}»\n".to_owned()),
+            ("b.ftl".to_owned(), "a = «\u{00A0}b\u{00A0}»\n".to_owned()),
+        ];
+        assert_eq!(narrow_space_problems(&fixture), ["a.ftl"]);
     }
 
     /// The labels the Windows sentences quote are the Settings strings they
@@ -3581,18 +3978,60 @@ mod tests {
         }
     }
 
+    /// A French, Spanish or Portuguese system gets that language whatever
+    /// its region or form: Brazilian Portuguese is the one Portuguese Garim
+    /// ships, so a Portuguese system of any region gets it. Between it and
+    /// another shipped language the system's order decides.
+    #[test]
+    fn resolve_finds_french_spanish_and_portuguese_for_their_regions() {
+        let cases = [
+            (Locale::Fr, &["fr", "fr-CA", "fr-BE", "fr_FR.UTF-8"][..]),
+            (Locale::Es, &["es", "es-ES", "es-MX", "es-419", "es-US"][..]),
+            (
+                Locale::PtBr,
+                &["pt-BR", "pt", "pt-PT", "pt-AO", "pt_BR.UTF-8"][..],
+            ),
+        ];
+        for (expected, tags) in cases {
+            for tag in tags {
+                let found = resolve(LanguageChoice::System, &system(&[tag]));
+                assert_eq!(found, expected, "{tag}");
+            }
+        }
+        let tags = system(&["pt-PT", "de"]);
+        assert_eq!(resolve(LanguageChoice::System, &tags), Locale::PtBr);
+        let tags = system(&["de", "pt-PT"]);
+        assert_eq!(resolve(LanguageChoice::System, &tags), Locale::De);
+    }
+
     /// Every language but the pseudo locale is shipped, once, and its tag
     /// and its choice lead back to it.
     #[test]
     fn shipped_holds_every_language_but_pseudo_once() {
         let must_ship = |locale: Locale| match locale {
-            Locale::En | Locale::Ko | Locale::De => true,
+            Locale::En | Locale::Ko | Locale::De | Locale::Fr | Locale::Es | Locale::PtBr => true,
             Locale::Pseudo => false,
         };
-        for locale in [Locale::En, Locale::Ko, Locale::De, Locale::Pseudo] {
+        // Every variant by hand: `must_ship` cannot be left incomplete, and
+        // the array is held to `SHIPPED` below, so a variant missing from
+        // either is noticed.
+        let every = [
+            Locale::De,
+            Locale::En,
+            Locale::Es,
+            Locale::Fr,
+            Locale::PtBr,
+            Locale::Ko,
+            Locale::Pseudo,
+        ];
+        for locale in every {
             let count = Locale::SHIPPED.iter().filter(|l| **l == locale).count();
             assert_eq!(count, usize::from(must_ship(locale)), "{locale:?}");
         }
+        for locale in Locale::SHIPPED {
+            assert!(every.contains(&locale), "{locale:?} is not in the array");
+        }
+        assert_eq!(every.len(), Locale::SHIPPED.len() + 1);
         for locale in Locale::SHIPPED {
             assert_eq!(Locale::from_tag(locale.tag()), Some(locale));
             let choice = LanguageChoice::fixed(locale);
@@ -3656,10 +4095,13 @@ mod tests {
         assert_eq!(LanguageChoice::default(), LanguageChoice::System);
     }
 
-    const LANGUAGE_NAMES: [(&str, &str); 3] = [
+    const LANGUAGE_NAMES: [(&str, &str); 6] = [
         ("language-name-de", "Deutsch"),
         ("language-name-en", "English"),
+        ("language-name-es", "Español"),
+        ("language-name-fr", "Français"),
         ("language-name-ko", "한국어"),
+        ("language-name-pt-br", "Português (Brasil)"),
     ];
 
     /// Each language is named in its own language whatever the window's

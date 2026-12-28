@@ -7,7 +7,7 @@
 //! starts with the cat.
 //!
 //! Options may stand beside the style word, in any order, each at
-//! most once. `--language de`, `en` or `ko` sets the language the
+//! most once. `--language de`, `en`, `es`, `fr`, `pt-BR` or `ko` sets the language the
 //! window starts in, as Settings' 언어 would; without it the window
 //! follows the system. `--setup <screen>` starts the window on one setup
 //! screen (the screens are macOS's; on other systems the example draws
@@ -82,8 +82,8 @@
 //! stores the 64-character one; `absent` lists two and stores a camera it
 //! does not hold, which the group shows as not connected; `short` lists
 //! two with short names that read like real devices and name no maker, in
-//! the window's starting language ("USB Camera" and "Built-in Camera", or
-//! "USB 카메라" and "내장 카메라"), and stores the first (a change of
+//! the window's starting language ("USB 카메라" and "내장 카메라" in Korean,
+//! "USB Camera" and "Built-in Camera" in every other), and stores the first (a change of
 //! language in Settings while it runs does not rename them). The harness's
 //! feed starts the loop whatever is chosen. `--screen picker` needs
 //! `--background image --model present`, where the main screen draws the
@@ -230,7 +230,7 @@ const FRAME: Duration = Duration::from_millis(33);
 
 const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | still-missing | restart-mac | move | blocked | failed | finding | unreadable] \
-    [--language de | en | ko] [--update idle | checking | uptodate | newer | failed] \
+    [--language de | en | es | fr | pt-BR | ko] [--update idle | checking | uptodate | newer | failed] \
     [--install nothing | not-this-mac | not-applications | camera-off | cannot-change | not-this-copy | offered | downloading | ready | ready-held | installing | failed-again | failed-by-hand | fetch-failed-again | fetch-failed-by-hand] \
     [--background none | blur | image] [--model present | missing] \
     [--screen main | settings | settings-end | picker | story | maker | version | licences | licence-text | help | language | language-row | camera | camera-row] \
@@ -635,11 +635,14 @@ fn long_name() -> String {
 
 /// `short`'s two names in `locale`: development tool text, not the
 /// product's strings, so not in the translations. Korean has its own
-/// names; every other language, German included, shows the English ones.
+/// names; every other language (German, French, Spanish and Brazilian
+/// Portuguese included) shows the English ones.
 fn short_names(locale: Locale) -> [&'static str; 2] {
     match locale {
         Locale::Ko => ["USB 카메라", "내장 카메라"],
-        Locale::En | Locale::De | Locale::Pseudo => ["USB Camera", "Built-in Camera"],
+        Locale::En | Locale::De | Locale::Fr | Locale::Es | Locale::PtBr | Locale::Pseudo => {
+            ["USB Camera", "Built-in Camera"]
+        }
     }
 }
 
@@ -1925,6 +1928,9 @@ mod tests {
         let wanted = [
             (Locale::En, ["USB Camera", "Built-in Camera"]),
             (Locale::Ko, ["USB 카메라", "내장 카메라"]),
+            (Locale::Fr, ["USB Camera", "Built-in Camera"]),
+            (Locale::Es, ["USB Camera", "Built-in Camera"]),
+            (Locale::PtBr, ["USB Camera", "Built-in Camera"]),
             (Locale::Pseudo, ["USB Camera", "Built-in Camera"]),
         ];
         for (locale, names) in wanted {

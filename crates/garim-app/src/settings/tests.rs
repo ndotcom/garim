@@ -360,7 +360,13 @@ fn variant_counts() -> [(usize, usize); 13] {
         | BackgroundPicture::UnderwaterWindow => 24,
     };
     let language = |it: LanguageChoice| match it {
-        LanguageChoice::System | LanguageChoice::En | LanguageChoice::Ko | LanguageChoice::De => 4,
+        LanguageChoice::System
+        | LanguageChoice::En
+        | LanguageChoice::Ko
+        | LanguageChoice::De
+        | LanguageChoice::Fr
+        | LanguageChoice::Es
+        | LanguageChoice::PtBr => 7,
     };
     let guide = |it: Guide| match it {
         Guide::Pending | Guide::Done => 2,
@@ -615,7 +621,10 @@ fn file_names_match_the_module_doc() {
         ("face-lost", "freeze"),
         ("language", "de"),
         ("language", "en"),
+        ("language", "es"),
+        ("language", "fr"),
         ("language", "ko"),
+        ("language", "pt-BR"),
         ("language", "system"),
         ("margin", "generous"),
         ("margin", "snug"),
@@ -1025,6 +1034,8 @@ fn language_round_trips_and_an_unknown_value_is_system() {
         "3",
         "\"de-DE\"",
         "\"en-XA\"",
+        "\"pt-br\"",
+        "\"es-MX\"",
     ] {
         fs::write(
             scratch.file(),

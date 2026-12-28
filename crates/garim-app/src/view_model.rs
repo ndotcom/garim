@@ -8869,25 +8869,57 @@ mod tests {
         }
     }
 
-    /// The byte and side limits the refusal sentences name are the
-    /// reader's own (`MAX_BYTES` as MB, `MAX_SIDE`), in every shipped
-    /// language. The size is compared on the sentence with its whitespace
+    /// Whether `sentence` names the reader's byte limit (`MAX_BYTES` in
+    /// megabytes) with `locale`'s unit, compared with its whitespace
     /// removed, so a language may write a space or a no-break space between
     /// the number and the unit (German writes „15 MB“, English "15MB").
+    fn names_the_byte_limit(locale: crate::i18n::Locale, sentence: &str) -> bool {
+        use crate::i18n::Locale;
+        let unit = match locale {
+            // French systems show megabytes as "Mo" (mégaoctet).
+            Locale::Fr => "Mo",
+            Locale::En | Locale::Ko | Locale::De | Locale::Es | Locale::PtBr | Locale::Pseudo => {
+                "MB"
+            }
+        };
+        let megabytes = format!("{}{unit}", crate::own_cover::MAX_BYTES / (1024 * 1024));
+        // `char::is_whitespace` covers U+00A0 and U+202F too.
+        let packed: String = sentence.chars().filter(|c| !c.is_whitespace()).collect();
+        packed.contains(&megabytes)
+    }
+
+    /// The byte and side limits the refusal sentences name are the
+    /// reader's own (`MAX_BYTES` as megabytes in each language's unit,
+    /// `MAX_SIDE`), in every shipped language; a sentence in another
+    /// language's unit does not count.
     #[test]
     fn the_refusal_sentences_name_the_readers_limits() {
         use crate::i18n::{Locale, Strings};
-        let megabytes = format!("{}MB", crate::own_cover::MAX_BYTES / (1024 * 1024));
         let side = crate::own_cover::MAX_SIDE.to_string();
+        let mut problems = Vec::new();
         for locale in Locale::SHIPPED {
             let strings = Strings::new(locale);
             let large = strings.label("state-strip-own-too-large");
-            // `char::is_whitespace` covers U+00A0 and U+202F too.
-            let packed: String = large.chars().filter(|c| !c.is_whitespace()).collect();
-            assert!(packed.contains(&megabytes), "{locale:?}: {large}");
+            if !names_the_byte_limit(locale, &large) {
+                problems.push(format!("{locale:?} state-strip-own-too-large: {large}"));
+            }
             let wide = strings.label("state-strip-own-too-wide");
-            assert!(wide.contains(&side), "{locale:?}: {wide}");
+            if !wide.contains(&side) {
+                problems.push(format!("{locale:?} state-strip-own-too-wide: {wide}"));
+            }
         }
+        assert!(problems.is_empty(), "{problems:#?}");
+        let french = "Les images de plus de 15\u{a0}Mo ne peuvent pas être utilisées";
+        assert!(names_the_byte_limit(Locale::Fr, french));
+        assert!(!names_the_byte_limit(
+            Locale::Fr,
+            "Les images de plus de 15 MB"
+        ));
+        assert!(!names_the_byte_limit(Locale::Fr, "Les images trop lourdes"));
+        assert!(!names_the_byte_limit(
+            Locale::En,
+            "Pictures larger than 15 Mo"
+        ));
     }
 
     // The setup steps (ui-spec 4.1).
