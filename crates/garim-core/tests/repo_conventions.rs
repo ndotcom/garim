@@ -1605,10 +1605,12 @@ fn windows_builds_link_the_c_runtime_statically_in_config_and_ci()
 
 /// ci.yml's `windows-dshow-format` job builds cbindgen with the Rust the
 /// runner image ships: rustup's in-place update of a toolchain fails now
-/// and then (issue #165), so the job uses no toolchain action.
+/// and then (issue #165), so the job uses no toolchain action and runs no
+/// rustup command that installs or updates one.
 /// `RUSTUP_TOOLCHAIN` keeps rustup from reading `rust-toolchain.toml`,
-/// whose components the image lacks and rustup would install in place, and
-/// `RUSTUP_AUTO_INSTALL: "0"` makes a missing toolchain a plain failure.
+/// whose `rust-analyzer` component the image lacks and rustup would install
+/// in place, and `RUSTUP_AUTO_INSTALL: "0"` makes a missing toolchain a
+/// plain failure.
 #[test]
 fn the_header_check_builds_cbindgen_with_the_runner_images_rust()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1630,6 +1632,16 @@ fn the_header_check_builds_cbindgen_with_the_runner_images_rust()
     assert!(
         action.is_none(),
         "ci.yml's job windows-dshow-format uses a toolchain action: {action:?}"
+    );
+    let install = [
+        "rustup update",
+        "rustup toolchain install",
+        "rustup component add",
+    ];
+    let update = job.iter().find(|l| install.iter().any(|c| l.contains(c)));
+    assert!(
+        update.is_none(),
+        "ci.yml's job windows-dshow-format installs or updates Rust: {update:?}"
     );
     Ok(())
 }
