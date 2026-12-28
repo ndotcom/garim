@@ -59,9 +59,28 @@ final class SleepCheckTests: XCTestCase {
         XCTAssertFalse(gate.drops(at: 1_000_000_010, frameInterval: interval, delivered: true))
     }
 
-    func test_sleep_found_on_an_empty_answer_drops_nothing_after_it() {
+    func test_an_empty_answer_that_carries_the_sleep_does_not_end_the_drain() {
         var gate = AfterSleepGate(offset: 1_000_000_000)
+        // The empty answer may have been made before the sleep and handled
+        // after the wake: it says nothing about what waited across it.
         XCTAssertFalse(gate.drops(at: 6_000_000_000, frameInterval: interval, delivered: false))
-        XCTAssertFalse(gate.drops(at: 6_000_000_010, frameInterval: interval, delivered: true))
+        XCTAssertTrue(
+            gate.drops(at: 6_000_000_010, frameInterval: interval, delivered: true), "waited")
+        XCTAssertFalse(gate.drops(at: 6_000_000_020, frameInterval: interval, delivered: false))
+        XCTAssertFalse(
+            gate.drops(at: 6_000_000_030, frameInterval: interval, delivered: true),
+            "queued after wake")
+    }
+
+    func test_a_second_sleep_on_an_empty_answer_keeps_the_drain() {
+        var gate = AfterSleepGate(offset: 1_000_000_000)
+        XCTAssertTrue(gate.drops(at: 6_000_000_000, frameInterval: interval, delivered: true))
+        XCTAssertFalse(gate.drops(at: 12_000_000_000, frameInterval: interval, delivered: false))
+        XCTAssertTrue(
+            gate.drops(at: 12_000_000_010, frameInterval: interval, delivered: true), "waited")
+        XCTAssertFalse(gate.drops(at: 12_000_000_020, frameInterval: interval, delivered: false))
+        XCTAssertFalse(
+            gate.drops(at: 12_000_000_030, frameInterval: interval, delivered: true),
+            "queued after wake")
     }
 }

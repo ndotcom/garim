@@ -328,8 +328,10 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     /// sleep offset (`SleepCheck`) computed from that same value, so a wake
     /// is never seen together with a `now` from before it. The uptime clock
     /// is read first: a sleep between the two reads then lands inside the
-    /// offset and is seen at once, with a `now` after the wake.
-    private static func clockReading() -> (now: UInt64, sleepOffset: UInt64) {
+    /// offset and is seen at once, with a `now` after the wake. The sink's
+    /// intake takes its arrival and its sleep offset from the same reading,
+    /// for the same reason.
+    static func clockReading() -> (now: UInt64, sleepOffset: UInt64) {
         let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let now = staleClockNow()
         return (now, SleepCheck.offset(monotonic: now, uptime: uptime))

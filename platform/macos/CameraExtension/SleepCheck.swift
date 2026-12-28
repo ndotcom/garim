@@ -39,8 +39,11 @@ public struct SleepWatch {
 }
 
 /// The sink's sleep rule over completed requests. Once sleep is seen, every
-/// delivered sample is dropped until a request completes empty: only then
-/// has the queue given up everything that may have waited across sleep.
+/// delivered sample is dropped until a LATER request completes empty: only
+/// an empty answer handled with no sleep since the request before it shows
+/// that the queue has given up everything that may have waited across
+/// sleep. The answer that carries the sleep never ends the drain: an empty
+/// answer may have been made before the sleep and handled after the wake.
 public struct AfterSleepGate {
     private var watch: SleepWatch
     private var draining = false
@@ -49,11 +52,15 @@ public struct AfterSleepGate {
         watch = SleepWatch(offset: offset)
     }
 
-    /// Call for every completed request of the current session; true when
-    /// its sample must be dropped. `delivered` is false for an empty answer.
+    /// Call for every completed request of the current session; true only
+    /// for a delivered sample that must be dropped (always false for an
+    /// empty answer, `delivered` false).
     public mutating func drops(at offset: UInt64, frameInterval: UInt64, delivered: Bool) -> Bool {
-        if watch.slept(at: offset, frameInterval: frameInterval) { draining = true }
-        if !delivered { draining = false }
-        return draining
+        if watch.slept(at: offset, frameInterval: frameInterval) {
+            draining = true
+        } else if !delivered {
+            draining = false
+        }
+        return delivered && draining
     }
 }
