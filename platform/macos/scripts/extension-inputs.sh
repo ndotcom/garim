@@ -28,13 +28,19 @@
 #      and the extension's target);
 #   8. the line `deployment-target=<value>`, <value> being the one
 #      -DCMAKE_OSX_DEPLOYMENT_TARGET= of scripts/release.sh, which every
-#      such argument of scripts/build.sh must repeat.
+#      such argument of scripts/build.sh must repeat;
+#   9. assets/not-running/not-running.png, the "Garim is not running"
+#      picture that bundle-host.sh's marked block copies into the bundled
+#      extension: a binary file, so it enters as its SHA-256 alone.
 # The digest is SHA-256 over: for each of inputs 1 to 7 a line "== <path>"
 # ("== <path> (marked)" for 6 and 7) and then the input's lines, each with
-# one trailing CR dropped and a LF added; then the line of input 8. So a
-# CRLF checkout gives the digest of an LF one, and a file added to, removed
-# from or moved in CMake's lists changes it. Each marker must stand once,
-# alone on its line, begin before end.
+# one trailing CR dropped and a LF added; then the line of input 8; then,
+# last, the one line "== assets/not-running/not-running.png (sha256)
+# <64 hex digits>" of input 9 (the hash field only, never the path the
+# hashing tool prints, which differs by checkout). So a CRLF checkout gives
+# the digest of an LF one, the digest does not depend on where the checkout
+# is, and a file added to, removed from or moved in CMake's lists changes
+# it. Each marker must stand once, alone on its line, begin before end.
 #
 # Rules on CMakeLists.txt, so that nothing outside the marked block changes
 # the extension unseen. Whole-line comments (first non-blank character #)
@@ -64,7 +70,8 @@
 # whole-line comments, $embedded, ${embedded} and SystemExtensions (with or
 # without a slash) appear only on the lines of BUNDLE_HOST_MENTIONS (leading
 # blanks aside): the directory made for the extension and the copy that
-# puts the built extension into it.
+# puts the built extension into it; and assets/not-running does not appear
+# at all, so the picture enters only through the block.
 #
 # What the digest does not see, and what therefore needs the version raised
 # by hand when it changes: the toolchain (compiler, SDK, linker); the lines
@@ -102,6 +109,7 @@ cmake_file=platform/macos/CMakeLists.txt
 bundle_host=platform/macos/scripts/bundle-host.sh
 release=platform/macos/scripts/release.sh
 build=platform/macos/scripts/build.sh
+not_running=assets/not-running/not-running.png
 single_inputs=(platform/macos/CameraExtension/Info.plist.in
     platform/macos/CameraExtension/CameraExtension.entitlements
     i18n/en/macos-extension.ftl
@@ -122,7 +130,7 @@ OUTSIDE_MENTIONS=('XCODE_EMBED_PLUGINS CameraExtension'
 
 fail() { echo "extension-inputs: $*" >&2; exit 1; }
 
-for f in "$cmake_file" "$bundle_host" "$release" "$build" "${single_inputs[@]}"; do
+for f in "$cmake_file" "$bundle_host" "$release" "$build" "${single_inputs[@]}" "$not_running"; do
     [[ -f $root/$f && -r $root/$f ]] || fail "$f is missing or cannot be read"
 done
 
@@ -213,9 +221,11 @@ check_bundle_host_rules() {
             continue
         fi
         [[ $state != inside && ! $line =~ ^[[:space:]]*# ]] || continue
+        stripped=${line#"${line%%[![:space:]]*}"}
+        [[ $line != *assets/not-running* ]] ||
+            fail "$bundle_host:$number: the not-running picture is named outside the marked block: $stripped"
         # shellcheck disable=SC2016 # the literal text, never expanded
         [[ $line == *'$embedded'* || $line == *'${embedded'* || $line == *SystemExtensions* ]] || continue
-        stripped=${line#"${line%%[![:space:]]*}"}
         allowed=0
         for mention in "${BUNDLE_HOST_MENTIONS[@]}"; do [[ $stripped != "$mention" ]] || allowed=1; done
         ((allowed)) ||
@@ -315,6 +325,22 @@ sources+=$'\n'$(listed 'add_executable(CameraExtension')
 check_cmake_rules
 target=$(deployment_target)
 
+# sha256 [file]: the SHA-256 of the file, or of standard input, as the
+# hashing tool prints it (the hash, then more).
+sha256() {
+    if command -v shasum >/dev/null; then
+        shasum -a 256 "$@"
+    elif command -v sha256sum >/dev/null; then
+        sha256sum "$@"
+    else
+        fail "neither shasum nor sha256sum is available"
+    fi
+}
+
+picture=$(sha256 "$root/$not_running")
+picture=${picture%% *}
+[[ $picture =~ ^[0-9a-f]{64}$ ]] || fail "the hash of $not_running could not be computed"
+
 stream() {
     local f
     while IFS= read -r f; do
@@ -332,15 +358,10 @@ stream() {
     printf '== %s (marked)\n' "$cmake_file"
     block "$cmake_file" inside
     printf 'deployment-target=%s\n' "$target"
+    printf '== %s (sha256) %s\n' "$not_running" "$picture"
 }
 
-if command -v shasum >/dev/null; then
-    hashed=$(stream | shasum -a 256)
-elif command -v sha256sum >/dev/null; then
-    hashed=$(stream | sha256sum)
-else
-    fail "neither shasum nor sha256sum is available"
-fi
+hashed=$(stream | sha256)
 digest=${hashed%% *}
 [[ $digest =~ ^[0-9a-f]{64}$ ]] || fail "the digest could not be computed"
 echo "$digest"

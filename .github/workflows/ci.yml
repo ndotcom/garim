@@ -881,6 +881,7 @@ jobs:
           platform/macos/scripts/check-bundle.sh platform/macos/build/HostBundle/Garim.app
           --manifest models/MANIFEST.toml --workspace-manifest Cargo.toml
           --extension-version platform/macos/CameraExtension/VERSION --i18n i18n
+          --not-running assets/not-running/not-running.png
       # Loads ONNX Runtime and the models from the bundle's own places and
       # builds the detector, the landmarker and the two background models
       # (the multiclass one on the CPU, as a shape check); no

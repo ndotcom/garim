@@ -28,8 +28,10 @@ paths:
   amendment of 2026-12-03: a late host may send its last frame again
   within its own bound.) The placeholder is the neutral frame while a start of
   the host is under way and its start-up allowance has not ended, and the
-  "Garim is not running" picture otherwise (the neutral frame until
-  issue #163's picture exists; roadmap) (ADR-0012; the clause entered on
+  "Garim is not running" picture otherwise (the bundled
+  `not-running.png`, decoded once at start; a picture that cannot be
+  loaded is the neutral frame; the allowance is 10 s; from the
+  extension's version 1.0.3) (ADR-0012; the clause entered on
   the maintainer's word of 2026-12-08, "응"). On macOS "a start is under
   way" is counted: the placeholder is the neutral frame while within the
   start-up allowance counted from the latest of a host frame, a reader's

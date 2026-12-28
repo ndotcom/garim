@@ -138,14 +138,16 @@ fail() {
 }
 
 # check_bundle <failure message>: check-bundle.sh on $app against the
-# repository's manifest and its i18n directory (the extension's usage
-# text). Its output is shown as it is: it carries no identity (and the team
+# repository's manifest, its i18n directory (the extension's usage text)
+# and its "not running" picture (the extension's copy must be that file).
+# Its output is shown as it is: it carries no identity (and the team
 # is not known yet the first time). Exit 1 when the bundle fails the check,
 # 70 when the check could not run.
 check_bundle() {
     local status=0
     "$root/scripts/check-bundle.sh" "$app" --manifest "$root/../../models/MANIFEST.toml" \
         --i18n "$root/../../i18n" --extension-version "$root/CameraExtension/VERSION" \
+        --not-running "$root/../../assets/not-running/not-running.png" \
         ${minimum:+--minimum "$minimum"} || status=$?
     case $status in
     0) ;;

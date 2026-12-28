@@ -15,15 +15,20 @@ struct PublishedState {
 /// The source stream applications read: 1280x720 BGRA at 30 frames per
 /// second while at least one client reads it. Each tick sends the newest
 /// frame the sink accepted if it arrived within `FramePolicy.timeout`, else
-/// the neutral frame as the placeholder (swift-cmio.md, host absence). Until
-/// the "Garim is not running" picture of issue #163 exists, the neutral
-/// frame stands in for it too, as on Linux and Windows (docs/roadmap.md, the
-/// entry "The drivers' 'not running' pictures are owed"). No camera is
+/// a placeholder (swift-cmio.md, host absence): the neutral frame while
+/// within `FramePolicy.startAllowance` of the latest sign that a host may
+/// feed soon (a tick for which a fresh fed frame was chosen, also when its
+/// send then failed; a reader's stream start; a wake from sleep seen by
+/// these ticks), and the "Garim is not running" picture otherwise
+/// (ADR-0012 rule 1; `HostSigns`). The picture is the bundle's
+/// `not-running.png`, decoded once at start; when it is missing or cannot
+/// be loaded or sent, the neutral frame is sent instead. No camera is
 /// opened.
 final class StreamSource: NSObject, CMIOExtensionStreamSource {
     static let width: Int32 = 1280
     static let height: Int32 = 720
     static let frameDuration = CMTime(value: 1, timescale: 30)
+    private static let frameInterval = HostTime.nanoseconds(frameDuration) ?? 33_333_333
 
     private(set) lazy var stream = CMIOExtensionStream(
         localizedName: "Garim Camera", streamID: streamID, direction: .source,
@@ -45,6 +50,11 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     /// The placeholder for when the pool gives no buffer: filled once at
     /// start-up, outside the pool, and only ever read afterwards.
     private let spare: CVPixelBuffer
+    /// The "Garim is not running" picture, decoded once at start-up outside
+    /// the pool and only ever read afterwards; nil when the bundle's file
+    /// is missing or cannot be loaded, and then the neutral frame is sent
+    /// in its place.
+    private let notRunning: CVPixelBuffer?
 
     /// The one queue for this stream's state, the fed frame and the sink's
     /// consume loop, so none of it needs a lock.
@@ -52,7 +62,13 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     // State below is touched only on `queue`.
     let store = FrameStore()
     private var timer: DispatchSourceTimer?
-    private var showingFed = false
+    /// What the last tick chose: nil for the fed picture, else the
+    /// placeholder; logged on a change only.
+    private var showing: Placeholder? = .neutral
+    /// The signs that a host may feed soon, which decide the placeholder.
+    private var signs = HostSigns()
+    /// Sleep seen by these ticks; its baseline is taken once, at start-up.
+    private var sleepWatch = SleepWatch(offset: StreamSource.clockReading().sleepOffset)
     /// True from the first tick that could send nothing until one sends
     /// again, so a run of skipped ticks logs two lines, not one per tick.
     private var skipping = false
@@ -81,10 +97,16 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         formatDescription = description
         pool = try Self.makePool()
         spare = try Self.makeSpare()
+        notRunning = Bundle.main.url(forResource: "not-running", withExtension: "png")
+            .flatMap { NotRunningPicture.load(from: $0) }
+            .flatMap { BufferCheck.accepts($0, streamFormat: description) ? $0 : nil }
         streamFormat = CMIOExtensionStreamFormat(
             formatDescription: description, maxFrameDuration: Self.frameDuration,
             minFrameDuration: Self.frameDuration, validFrameDurations: nil)
         super.init()
+        if notRunning == nil {
+            logger.error("the not-running picture could not be loaded; the neutral frame stands in")
+        }
         // The header says `streamingClients` is key-value observable; the
         // observer may fire on any thread, so it only hops onto `queue`.
         clientsObservation = stream.observe(\.streamingClients) { [weak self] _, _ in
@@ -198,6 +220,7 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
             if notify_post(StartSignal.name) != 0 {
                 logger.error("the start request could not be posted")
             }
+            signs.readerStarted(at: Self.staleClockNow())
         case .stop:
             timer?.cancel()
             timer = nil
@@ -208,32 +231,44 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     /// On `queue`: ticks every frame interval from now.
     private func startTimer() {
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
-        let interval = HostTime.nanoseconds(Self.frameDuration) ?? 33_333_333
         timer.schedule(
-            deadline: .now(), repeating: .nanoseconds(Int(clamping: interval)),
+            deadline: .now(), repeating: .nanoseconds(Int(clamping: Self.frameInterval)),
             leeway: .nanoseconds(0))
         timer.setEventHandler { [weak self] in self?.tick() }
         self.timer = timer
         timer.resume()
     }
 
-    /// One tick: the fed frame if it is fresh, else the placeholder; each
-    /// attempt falls back to the next (FramePolicy.attempts), and the tick
-    /// is skipped only when all fail. Nothing older than the timeout is
-    /// sent: `.fed` is attempted only when `choose` says so.
+    /// One tick: the fed frame if it is fresh, else the placeholder that
+    /// `HostSigns` decides; each attempt falls back to the next
+    /// (FramePolicy.attempts), and the tick is skipped only when all fail.
+    /// Nothing older than the timeout is sent: `.fed` is attempted only when
+    /// `choose` says so. The sleep is read before the decision, so the first
+    /// tick after a wake (whose `now` jumped by the sleep) shows the neutral
+    /// frame, not the picture. `now` and the sleep offset come from one
+    /// reading of the two clocks (`clockReading`), so a wake is never noted
+    /// at a time before it.
     private func tick() {
         followReaderList()
         guard timer != nil else { return }
-        let now = Self.staleClockNow()
+        let reading = Self.clockReading()
+        let now = reading.now
+        let slept = sleepWatch.slept(at: reading.sleepOffset, frameInterval: Self.frameInterval)
         let choice = FramePolicy.choose(
             now: now, newestArrival: store.frame?.arrival, timeout: FramePolicy.timeout)
-        if (choice == .fed) != showingFed {
-            showingFed = choice == .fed
-            logger.notice("now sending the \(self.showingFed ? "fed picture" : "placeholder")")
+        let placeholder = signs.tick(
+            now: now, fed: choice == .fed, slept: slept, allowance: FramePolicy.startAllowance)
+        if placeholder != showing {
+            showing = placeholder
+            switch placeholder {
+            case nil: logger.notice("now sending the fed picture")
+            case .neutral: logger.notice("now sending the neutral frame")
+            case .notRunning: logger.notice("now sending the not-running picture")
+            }
         }
         let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
         var sent = false
-        for attempt in FramePolicy.attempts(for: choice) where !sent {
+        for attempt in FramePolicy.attempts(for: placeholder) where !sent {
             sent = send(attempt, at: hostTime)
         }
         if sent == skipping {
@@ -256,6 +291,9 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
             return send(buffer, format: formatDescription, at: hostTime)
         case .sparePlaceholder:
             return send(spare, format: formatDescription, at: hostTime)
+        case .notRunningPicture:
+            guard let notRunning else { return false }
+            return send(notRunning, format: formatDescription, at: hostTime)
         }
     }
 
@@ -284,6 +322,17 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         stream.send(
             sample, discontinuity: [], hostTimeInNanoseconds: HostTime.nanoseconds(hostTime) ?? 0)
         return true
+    }
+
+    /// One reading of the two clocks: `now` on the staleness clock, and the
+    /// sleep offset (`SleepCheck`) computed from that same value, so a wake
+    /// is never seen together with a `now` from before it. The uptime clock
+    /// is read first: a sleep between the two reads then lands inside the
+    /// offset and is seen at once, with a `now` after the wake.
+    private static func clockReading() -> (now: UInt64, sleepOffset: UInt64) {
+        let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let now = staleClockNow()
+        return (now, SleepCheck.offset(monotonic: now, uptime: uptime))
     }
 
     /// Fills `buffer` with the neutral picture; false when it cannot be
