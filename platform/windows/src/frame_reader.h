@@ -49,7 +49,9 @@ struct ReaderState {
 //     this reader: that tick;
 //  2. a header that says "starting" on a tick, unless the run's previous
 //     header read also said it and no tick since found the frames name gone
-//     (`starting`): that tick. A host frozen while starting gives one;
+//     (`starting`): that tick. A host frozen while starting gives one such
+//     sign in a run, and at most two more from gaps (the "starting" sign
+//     arms one; a first look not yet made arms another);
 //  3. a resting host's proof (a change of its beat while the run is not
 //     served; ADR-0021, "Freshness": a resting host's beat is proof of a
 //     start): the run's first look at a held table, once in a run
