@@ -981,21 +981,27 @@ tree beside the holders) stands in for Garim in its tests.
   native filter after every check (the installer's tests make
   registration fail that way); without `-TestHooks` it is refused.
   `-NoCompile` stops before Inno
-  Setup is run, and the stage then has no Inno Setup licence file
-  (`licenses\inno-setup\license.txt`); without it the script needs
-  `installer\garim.iss` and `ISCC.exe`.
-- `scripts/installer_messages.ps1` turns `i18n/en/installer.ftl` and
-  `i18n/ko/installer.ftl` into an Inno Setup `[CustomMessages]` include
-  file. It accepts only one-line `key = text` messages (no attribute, no
-  control character, no percent sign, and no placeable except one
-  `{ $names }` in each of `installer-in-use-named` and
-  `installer-in-use-named-more`, written as Inno Setup's `%1`) and exactly
-  the keys of its table, the same in both languages; anything else is an error
-  naming the file and line. Three sentences are also written as
-  preprocessor strings, since `[Messages]` takes no `{cm:...}`: `garim.iss`
-  appends the registration sentence to Inno Setup's own registration error,
-  and each Setup replaces Inno Setup's message for a machine it refuses
-  (`WindowsVersionNotSupported`) with the sentence for its architecture.
+  Setup is run, only checks the sentences (it writes no message include,
+  which needs Inno Setup's language files), and the stage then has no Inno
+  Setup licence file (`licenses\inno-setup\license.txt`); without it the
+  script needs `installer\garim.iss` and `ISCC.exe`.
+- `scripts/installer_messages.ps1` turns `i18n/<tag>/installer.ftl` into
+  the Inno Setup include that carries Setup's languages: a `[Languages]`
+  entry for each directory whose tag Inno Setup ships an official file for
+  (its table `$InstallerLanguages`; the tags of `$EnglishInSetup` get
+  English), `[CustomMessages]` lines for each, and the `[Messages]` lines
+  for Inno Setup's own registration error and its message for a machine it
+  refuses (`WindowsVersionNotSupported`, replaced by the sentence for each
+  architecture), since `[Messages]` takes no `{cm:...}`. It accepts only
+  one-line `key = text` messages (no attribute, no control character, no
+  percent sign, and no placeable except one `{ $names }` in each of
+  `installer-in-use-named` and `installer-in-use-named-more`, written as
+  Inno Setup's `%1`) and exactly the keys of its table, in every language
+  directory; anything else is an error naming the file and line. Given
+  only `-I18nDir` it checks and writes nothing; with `-InnoDir` (the
+  directory of `ISCC.exe`) and `-Out` it also checks the installed Inno
+  Setup's language files against its tables and writes the include
+  (`installer/README.md`, "Languages").
 - `scripts/check_install.ps1 -Mode Installed|Absent|Unchanged` checks the
   machine after Setup or the uninstaller: the installed files against the
   list `package.ps1` wrote, the registration of both registry views, the

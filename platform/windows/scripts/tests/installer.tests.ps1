@@ -26,8 +26,10 @@
 #   installs nothing and fetches nothing.
 # -Only Compile compiles installer\garim.iss against a stage of stand-in
 #   files, then requires the compile to fail for each missing or spoiled
-#   define. It also compiles the other architecture's Setup and runs it
-#   twice, silently, in English and in Korean: each run must be refused
+#   define, and checks the generated ErrorRegSvr32Failed lines against
+#   this machine's Inno Setup files. It also compiles the other
+#   architecture's Setup and runs it silently once in each of Setup's
+#   languages: each run must be refused
 #   with Garim's sentence and install nothing. That needs an elevated shell
 #   and a machine with no Garim (it refuses otherwise and never removes one).
 #   On a machine of the other architecture this one check is skipped.
@@ -1037,7 +1039,7 @@ function Invoke-Compile([string[]]$Defines, [string]$Out, [string]$Name) {
 # A stage ISCC can compile garim.iss against without a build: under $Root
 # (removed first), stage\Garim with an empty file wherever package.ps1 would
 # copy a real one for $ForArch (by default -Arch), and messages.iss.inc
-# generated from the fluent files.
+# generated from the fluent files and this machine's Inno Setup.
 # Returns one object, (Stage, Messages); nothing else reaches the pipeline.
 function New-StandInStage([string]$Root, [string]$ForArch = $Arch) {
     if (Test-Path -LiteralPath $Root) { Remove-Item -LiteralPath $Root -Recurse -Force }
@@ -1050,7 +1052,8 @@ function New-StandInStage([string]$Root, [string]$ForArch = $Arch) {
         [IO.File]::WriteAllText($path, '')
     }
     $messages = Join-Path $Root 'messages.iss.inc'
-    & (Join-Path $Scripts 'installer_messages.ps1') -I18nDir (Join-Path $Repository 'i18n') -Out $messages | Out-Null
+    & (Join-Path $Scripts 'installer_messages.ps1') -I18nDir (Join-Path $Repository 'i18n') `
+        -InnoDir (Split-Path -Parent (Find-Iscc)) -Out $messages | Out-Null
     return [pscustomobject]@{ Stage = $stage; Messages = $messages }
 }
 
@@ -1070,16 +1073,22 @@ function Get-SuppressedBoxText([string]$Log) {
     return $lines[$at[0] + 1].Trim()
 }
 
+# Setup's languages, read from the repository's i18n tree by the generator
+# (Tag, Name, File, Messages), as one object.
+function Get-SetupLanguages {
+    $languages = Get-InstallerLanguages (Join-Path $Repository 'i18n')
+    return , $languages
+}
+
 # Throws unless the box that $Run, which wrote $Log, answered is the
-# sentence of $Language's fluent file for a Setup of $ForArch, as the
-# generator reads it. Every message starts with the run's exit code, so a
-# run that was not refused says how it ended.
-function Assert-RefusalSentence($Run, [string]$Log, [string]$ForArch, [string]$Language) {
-    $fluent = Join-Path $Repository "i18n\$Language\installer.ftl"
-    $expected = (Read-InstallerMessages (Read-SourceLines $fluent) $fluent)["installer-needs-$ForArch"]
+# sentence of $Language's fluent file (an entry of Get-SetupLanguages) for a
+# Setup of $ForArch, as the generator reads it. Every message starts with
+# the run's exit code, so a run that was not refused says how it ended.
+function Assert-RefusalSentence($Run, [string]$Log, [string]$ForArch, $Language) {
+    $expected = $Language.Messages["installer-needs-$ForArch"]
     try { $shown = Get-SuppressedBoxText $Log } catch { throw "exit $($Run.ExitCode): $($_.Exception.Message)" }
     if ($shown -cne $expected) {
-        throw "exit $($Run.ExitCode): the $Language box of the $ForArch Setup: expected '$expected', got '$shown'"
+        throw "exit $($Run.ExitCode): the $($Language.Name) box of the $ForArch Setup: expected '$expected', got '$shown'"
     }
 }
 
@@ -1097,7 +1106,7 @@ function Get-MachineArch {
 
 # Compiles the release Setup of $ForArch, the architecture this machine is
 # not, from stand-in files (a refused Setup unpacks nothing), and runs it
-# silently in English and in Korean. Inno Setup refuses it before any
+# silently in each of Setup's languages. Inno Setup refuses it before any
 # [Code] runs, with exit code 1 and the message garim.iss puts in place of
 # WindowsVersionNotSupported (Setup.MainFunc.pas L3662-3673 at tag
 # is-6_7_1); that text must be the fluent file's sentence, as the generator
@@ -1130,12 +1139,12 @@ function Test-OtherArchitectureRefused([string]$ForArch) {
     # kept and joined to a failed check of the machine.
     $failure = $null
     try {
-        foreach ($language in 'en', 'ko') {
-            $log = New-LogPath "refused-$ForArch-$language"
+        foreach ($language in (Get-SetupLanguages)) {
+            $log = New-LogPath "refused-$ForArch-$($language.Name)"
             # This script's own log path, left by an earlier run into the same
             # -OutDir: the sentence must come from this run.
             if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
-            $run = Invoke-Setup $setup -NoLog -Extra @("/LOG=`"$log`"", "/LANG=$language")
+            $run = Invoke-Setup $setup -NoLog -Extra @("/LOG=`"$log`"", "/LANG=$($language.Name)")
             # The box first: its failure carries the exit code and what the
             # log holds in the box's place.
             Assert-RefusalSentence $run $log $ForArch $language
@@ -1164,6 +1173,25 @@ function Invoke-CompileTests {
         $test = Get-IsccDefines '0.0.0-test' $Arch $standIn.Stage 14 44 $standIn.Messages $true
         $exit = (Invoke-Compile $test $out 'compiled-test').ExitCode
         if ($exit -ne 0) { throw "ISCC exit $exit" }
+    }
+    # The one test that reads this machine's own Inno Setup files: each
+    # language's ErrorRegSvr32Failed line is the installed file's text, a
+    # blank line (%n%n) and Garim's sentence. The installed text is read here
+    # by a reader of its own, not the generator's.
+    Invoke-Test 'the_generated_registration_lines_are_innos_text_then_garims' -NoReset {
+        $inno = Split-Path -Parent (Find-Iscc)
+        $include = [IO.File]::ReadAllLines($standIn.Messages, [Text.UTF8Encoding]::new($false))
+        foreach ($language in (Get-SetupLanguages)) {
+            $file = Join-Path $inno $language.File
+            $own = @([IO.File]::ReadAllLines($file, [Text.UTF8Encoding]::new($false)) |
+                    Where-Object { $_.StartsWith('ErrorRegSvr32Failed=', [StringComparison]::Ordinal) })
+            if ($own.Count -ne 1) { throw "$($own.Count) lines ErrorRegSvr32Failed= in $file, not one" }
+            $text = $own[0].Substring('ErrorRegSvr32Failed='.Length)
+            if ($text -eq '') { throw "ErrorRegSvr32Failed= in $file has no text" }
+            $expected = "$($language.Name).ErrorRegSvr32Failed=$text%n%n$($language.Messages['installer-registration-failed'])"
+            $found = @($include | Where-Object { $_ -ceq $expected })
+            if ($found.Count -ne 1) { throw "the include holds '$expected' $($found.Count) times, not once" }
+        }
     }
     $spoiled = [ordered]@{
         'a_missing_runtime_major_fails_to_compile'     = @($release | Where-Object { $_ -notlike '/DRuntimeMinMajor=*' })
@@ -2112,7 +2140,7 @@ function Invoke-FullRun {
             # sentence tells the machine's refusal apart. /LANG: Setup shows
             # no language dialog and would otherwise follow the runner's.
             $run = Invoke-Setup $cross.Setup -Extra @('/LANG=en')
-            Assert-RefusalSentence $run $run.Log $other 'en'
+            Assert-RefusalSentence $run $run.Log $other (Get-SetupLanguages)[0]
             Assert-ExitCode 1 $run
             Assert-State Absent
         }
@@ -3184,12 +3212,23 @@ function Invoke-FullRun {
         if ((Get-RuntimePageDecision $run) -ne 'offered') { throw 'the page would not be offered' }
     }
 
+    # The one garim-test-does-page line of $Run's log: the language's name
+    # and the length of the page's text.
+    function Get-DoesPageLine($Run) {
+        $messages = Get-LogMessages $Run.Log
+        $values = @($messages | ForEach-Object { if ($_ -match '^garim-test-does-page: (.+)$') { $Matches[1] } })
+        if ($values.Count -ne 1) { throw "expected one garim-test-does-page line in $($Run.Log), found $($values.Count)" }
+        return $values[0]
+    }
+
     # The page that says what Setup does, in each language: the test build
     # logs the length of its text with '|' for each line end, also in a
     # silent run, which has no page. The expected length is that language's
     # five sentences as the generator reads them, four '||' and one '|',
     # and the privacy statement's address as garim.iss defines it. English
-    # text in a Korean run, or a sentence left out, gives another length;
+    # text in another language's run, or a sentence left out, gives another
+    # length (for a language whose sentences are as long as the English
+    # ones, only the logged name tells them apart);
     # their order is held by installer_scripts.tests.ps1. The run is refused
     # for the runtime, so it installs nothing.
     Invoke-Test 'the_page_text_is_each_languages_own' {
@@ -3197,20 +3236,44 @@ function Invoke-FullRun {
                 Where-Object { $_.Success })
         if ($defines.Count -ne 1) { throw "expected one #define PrivacyAddress in $Iss, found $($defines.Count)" }
         $address = $defines[0].Groups[1].Value
-        foreach ($language in 'en', 'ko') {
-            $fluent = Join-Path $Repository "i18n\$language\installer.ftl"
+        foreach ($language in (Get-SetupLanguages)) {
+            $fluent = Join-Path $Repository "i18n\$($language.Tag)\installer.ftl"
             $sentences = Read-InstallerMessages (Read-SourceLines $fluent) $fluent
             $expected = 9 + $address.Length
             foreach ($key in 'files', 'camera', 'remove', 'update', 'privacy') { $expected += $sentences["installer-does-$key"].Length }
             Set-RuntimePrefix $TestRuntimePrefix
-            $run = Invoke-Setup $test.Setup -Extra @("/LANG=$language")
+            $run = Invoke-Setup $test.Setup -Extra @("/LANG=$($language.Name)")
             Assert-Refused 'runtime-missing' $run
             Assert-State Absent
-            $messages = Get-LogMessages $run.Log
-            $values = @($messages | ForEach-Object { if ($_ -match '^garim-test-does-page: (.+)$') { $Matches[1] } })
-            if ($values.Count -ne 1) { throw "expected one garim-test-does-page line in $($run.Log), found $($values.Count)" }
-            if ($values[0] -cne "$language $expected") { throw "the $language run logged '$($values[0])', not '$language $expected'" }
+            $logged = Get-DoesPageLine $run
+            if ($logged -cne "$($language.Name) $expected") { throw "the $($language.Name) run logged '$logged', not '$($language.Name) $expected'" }
         }
+    }
+
+    # Setup shows no language dialog, so a language Inno Setup stored at an
+    # earlier install is not the user's choice: with UsePreviousLanguage=no
+    # every run follows Windows. What this machine's Windows gives is read
+    # first, from a run without /LANG= on a machine with no Garim, so the
+    # test assumes no language of the runner's; then Garim is installed with
+    # /LANG=ko, and a run without /LANG= must take the first run's language
+    # again (with yes it would take ko). The two runs without /LANG= are
+    # refused for the runtime.
+    Invoke-Test 'setup_follows_windows_and_not_an_earlier_install' {
+        Set-RuntimePrefix $TestRuntimePrefix
+        $fresh = Invoke-Setup $test.Setup
+        Assert-Refused 'runtime-missing' $fresh
+        Assert-State Absent
+        $system = (Get-DoesPageLine $fresh).Split(' ')[0]
+        if ($system -ceq 'ko') { throw "this machine's Windows gives Setup ko itself: an install with /LANG=ko cannot be told apart" }
+        Set-RuntimePrefix $RealRuntimePrefix
+        Assert-ExitCode 0 (Invoke-Setup $test.Setup -Extra @('/LANG=ko'))
+        Set-RuntimePrefix $TestRuntimePrefix
+        $run = Invoke-Setup $test.Setup
+        Assert-Refused 'runtime-missing' $run
+        $language = (Get-DoesPageLine $run).Split(' ')[0]
+        if ($language -cne $system) { throw "after an install with /LANG=ko a run without /LANG= took '$language', not this Windows' '$system'" }
+        Assert-ExitCode 0 (Invoke-Uninstall)
+        Assert-State Absent
     }
 
     Invoke-Test 'the_runtime_page_is_not_offered_before_a_downgrade' {

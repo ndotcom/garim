@@ -3,7 +3,8 @@
 # Tests the parts of package.ps1 and installer_messages.ps1 that need no
 # Visual Studio, no dumpbin and no Inno Setup: the stage list against a
 # fake repository, the copy and the list of installed files, the fluent
-# reader, the import rules, the reader of imported functions and the
+# reader and the include it makes (against a stand-in Inno Setup), the
+# import rules, the reader of imported functions and the
 # filters' rule on them, the required runtime version, the version, tag
 # and output names, the PE header reader, the CLSID reader and the reader
 # of garim.iss's runtime address by architecture; check_install.ps1's
@@ -147,6 +148,91 @@ function Get-FluentText([string]$Newline, [string[]]$Skip = @()) {
         $lines += "$key = $(Get-FluentSample $key)"
     }
     return ($lines -join $Newline) + $Newline
+}
+
+# An i18n tree under $scratch\<Name>\i18n with a directory per tag of $Tags,
+# each holding the repository's installer.ftl of that tag, or the English
+# one where the repository has none. Returns the tree's path.
+function New-I18nFixture([string]$Name, [string[]]$Tags) {
+    $root = Join-Path (Join-Path $scratch $Name) 'i18n'
+    foreach ($tag in $Tags) {
+        $source = Join-Path $repository "i18n\$tag\installer.ftl"
+        if (-not (Test-Path -LiteralPath $source)) { $source = Join-Path $repository 'i18n\en\installer.ftl' }
+        Write-TestFile (Join-Path $root "$tag\installer.ftl") ([IO.File]::ReadAllText($source, $utf8))
+    }
+    return $root
+}
+
+# The ErrorRegSvr32Failed text a fixture Inno Setup holds for $Tag: found
+# nowhere else, with %1, and not ASCII for ko and de.
+function Get-InnoFixtureText([string]$Tag) {
+    $own = ''
+    if ($Tag -ceq 'ko') { $own = [string][char]0xC2E4 + [char]0xD328 }
+    if ($Tag -ceq 'de') { $own = 'Fehlschlag ' + [char]0x00FC + [char]0x00DF }
+    return "Fixture $Tag regsvr32 $own code %1"
+}
+
+# A stand-in for Inno Setup's directory at $Root: Default.isl and
+# Languages\<file> for each offered tag of $Tags, each with an [Messages]
+# ErrorRegSvr32Failed line (Get-InnoFixtureText), lines joined by $Newline.
+# Returns $Root.
+function New-InnoFixture([string]$Root, [string[]]$Tags, [string]$Newline = "`r`n") {
+    foreach ($tag in $Tags) {
+        $lines = @('; fixture', '[LangOptions]', "LanguageName=$tag", '[Messages]', 'SetupAppTitle=Setup',
+            "ErrorRegSvr32Failed=$(Get-InnoFixtureText $tag)", '[CustomMessages]', 'NameAndVersion=%1 version %2')
+        Write-TestFile (Join-Path $Root $InstallerLanguages[$tag].File) (($lines -join $Newline) + $Newline)
+    }
+    return $Root
+}
+
+# The languages of the repository's own i18n tree, as one object.
+function Get-RealLanguages {
+    $languages = Get-InstallerLanguages (Join-Path $repository 'i18n')
+    return , $languages
+}
+
+# The include generated from the repository's i18n tree against a fixture
+# Inno Setup under $scratch\<Name> for its offered languages.
+function Get-RealInclude([string]$Name) {
+    $languages = Get-RealLanguages
+    $tags = @($languages | ForEach-Object { $_.Tag })
+    $inno = New-InnoFixture (Join-Path $scratch $Name) $tags
+    return Get-InstallerMessagesInclude (Join-Path $repository 'i18n') $inno
+}
+
+# The lines of one section of a generated include, from the line after
+# $Header to the next section header (an #if line is not one).
+function Get-IncludeSection([string]$Include, [string]$Header) {
+    $lines = @($Include -split '\r?\n')
+    $start = [Array]::IndexOf($lines, $Header)
+    if ($start -lt 0) { throw "the include has no line '$Header'" }
+    $section = New-Object Collections.Generic.List[string]
+    for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\[[A-Za-z]+\]$') { break }
+        if ($lines[$i] -ne '') { $section.Add($lines[$i]) }
+    }
+    return , $section.ToArray()
+}
+
+# The WindowsVersionNotSupported lines of a generated include by Arch branch,
+# as (x64, arm64). Any directive in [Messages] other than the one block is
+# an error: an #else or a nested #if would change which Setup gets which
+# sentence without this walk seeing it.
+function Get-ArchRefusals([string]$Include) {
+    $branch = ''
+    $found = @{ 'x64' = @(); 'arm64' = @() }
+    foreach ($line in (Get-IncludeSection $Include '[Messages]')) {
+        if ($branch -eq '' -and $line -ceq '#if Arch == "x64"') { $branch = 'x64'; continue }
+        if ($branch -eq 'x64' -and $line -ceq '#elif Arch == "arm64"') { $branch = 'arm64'; continue }
+        if ($branch -eq 'arm64' -and $line -ceq '#endif') { $branch = 'done'; continue }
+        Assert-True (-not $line.StartsWith('#')) "a directive in [Messages] other than the one Arch block: $line"
+        if ($line.Contains('WindowsVersionNotSupported')) {
+            Assert-True ($branch -eq 'x64' -or $branch -eq 'arm64') "WindowsVersionNotSupported outside an Arch branch: $line"
+            $found[$branch] += $line
+        }
+    }
+    Assert-Equal 'done' $branch 'the Arch block in [Messages] ends with #endif'
+    return $found
 }
 
 $expectedStage = @(
@@ -335,8 +421,8 @@ Test-Case 'package_requires_a_source_url' {
 Test-Case 'messages_need_equal_keys' {
     $english = Read-InstallerMessages ((Get-FluentText "`n") -split "`n") 'en.ftl'
     $korean = Read-InstallerMessages ((Get-FluentText "`n" @('installer-settings-left')) -split "`n") 'ko.ftl'
-    Assert-Throws { ConvertTo-InnoMessages $english $korean 'en.ftl' 'ko.ftl' } '^ko\.ftl: key installer-settings-left is missing'
-    Assert-Throws { ConvertTo-InnoMessages $korean $english 'en.ftl' 'ko.ftl' } '^en\.ftl: key installer-settings-left is missing'
+    Assert-EveryMessage $english 'en.ftl'
+    Assert-Throws { Assert-EveryMessage $korean 'ko.ftl' } '^ko\.ftl: key installer-settings-left is missing'
     $extra = @((Get-FluentText "`n") -split "`n") + 'installer-something-else = More.'
     Assert-Throws { Read-InstallerMessages $extra 'ko.ftl' } '^ko\.ftl:\d+: unknown key installer-something-else'
     $twice = @((Get-FluentText "`n") -split "`n") + 'installer-downgrade = Again.'
@@ -371,8 +457,13 @@ Test-Case 'messages_take_one_names_placeable_only_in_the_marked_keys' {
     $english = Read-InstallerMessages ((Get-FluentText "`n") -split "`n") 'en.ftl'
     $koreanLines = @((Get-FluentText "`n") -split "`n" | ForEach-Object { $_ -replace '\{ \$names \}', 'names' })
     Assert-Throws { Read-InstallerMessages $koreanLines 'ko.ftl' } '^ko\.ftl:\d+: installer-in-use-named needs exactly one'
-    $include = ConvertTo-InnoMessages $english $english 'en.ftl' 'ko.ftl'
-    $percent = @($include -split '\r?\n' | Where-Object { $_.Contains('%') })
+    $languages = @(foreach ($tag in 'en', 'ko') {
+            [pscustomobject]@{ Tag = $tag; Name = $InstallerLanguages[$tag].Name; File = $InstallerLanguages[$tag].File; Messages = $english }
+        })
+    $include = ConvertTo-InnoMessages $languages (New-InnoFixture (Join-Path $scratch 'inno placeable') @('en', 'ko'))
+    # [CustomMessages] alone: the [Messages] lines hold Inno Setup's own %1.
+    $custom = Get-IncludeSection $include '[CustomMessages]'
+    $percent = @($custom | Where-Object { $_.Contains('%') })
     Assert-Equal 4 $percent.Count "lines with a percent sign: $($percent -join ' | ')"
     foreach ($line in $percent) {
         Assert-True ($line -match '^(en|ko)\.InUseNamed(More)?=[^%]*%1[^%]*$') "one %1 in a marked message only: $line"
@@ -423,9 +514,11 @@ Test-Case 'messages_read_a_file_that_starts_with_a_byte_order_mark' {
 Test-Case 'a_relative_out_lands_under_the_current_location' {
     $here = Join-Path $scratch 'current location'
     New-Item -ItemType Directory -Path $here | Out-Null
+    $languages = Get-RealLanguages
+    $inno = New-InnoFixture (Join-Path $scratch 'inno relative out') @($languages | ForEach-Object { $_.Tag })
     Push-Location -LiteralPath $here
     try {
-        & (Join-Path $scripts 'installer_messages.ps1') -I18nDir (Join-Path $repository 'i18n') -Out 'relative out.iss.inc' | Out-Null
+        & (Join-Path $scripts 'installer_messages.ps1') -I18nDir (Join-Path $repository 'i18n') -InnoDir $inno -Out 'relative out.iss.inc' | Out-Null
     } finally {
         Pop-Location
     }
@@ -433,33 +526,148 @@ Test-Case 'a_relative_out_lands_under_the_current_location' {
 }
 
 Test-Case 'the_real_fluent_files_produce_every_message' {
-    $include = Get-InstallerMessagesInclude (Join-Path $repository 'i18n')
-    $lines = @($include -split '\r?\n')
-    Assert-True ($lines -contains '[CustomMessages]') 'a [CustomMessages] section'
-    foreach ($language in 'en', 'ko') {
+    $languages = Get-RealLanguages
+    $custom = Get-IncludeSection (Get-RealInclude 'inno real files') '[CustomMessages]'
+    foreach ($language in $languages) {
+        $prefix = [regex]::Escape($language.Name)
         # Names may hold digits (NeedsX64).
-        $own = @($lines | Where-Object { $_ -match "^$language\.[A-Za-z0-9]+=\S" })
-        Assert-Equal $InstallerMessageNames.Count $own.Count "$language messages"
+        $own = @($custom | Where-Object { $_ -cmatch "^$prefix\.[A-Za-z0-9]+=\S" })
+        Assert-Equal $InstallerMessageNames.Count $own.Count "$($language.Name) messages"
         foreach ($name in 'InUseNamed', 'InUseNamedMore') {
-            Assert-True (@($own | Where-Object { $_ -match "^$language\.$name=[^%]*%1[^%]*$" }).Count -eq 1) "$language.$name holds one %1"
+            Assert-True (@($own | Where-Object { $_ -cmatch "^$prefix\.$name=[^%]*%1[^%]*$" }).Count -eq 1) "$($language.Name).$name holds one %1"
         }
-        Assert-True (@($own | Where-Object { $_ -match "^$language\.NoCloseApplications=.*/CLOSEAPPLICATIONS" }).Count -eq 1) "$language.NoCloseApplications names the switch"
+        Assert-True (@($own | Where-Object { $_ -cmatch "^$prefix\.NoCloseApplications=.*/CLOSEAPPLICATIONS" }).Count -eq 1) "$($language.Name).NoCloseApplications names the switch"
         foreach ($name in $InstallerMessageNames.Values) {
-            Assert-True (@($own | Where-Object { $_.StartsWith("$language.$name=") }).Count -eq 1) "$language.$name once"
-        }
-        foreach ($name in 'RegistrationFailed', 'NeedsX64', 'NeedsArm64') {
-            $define = @($lines | Where-Object { $_ -match "^#define ${name}_$language `"[^`"]+`"$" })
-            Assert-Equal 1 $define.Count "$language preprocessor string $name"
+            Assert-True (@($own | Where-Object { $_.StartsWith("$($language.Name).$name=", [StringComparison]::Ordinal) }).Count -eq 1) "$($language.Name).$name once"
         }
     }
 }
 
-Test-Case 'a_double_quote_is_refused_where_the_sentence_becomes_a_preprocessor_string' {
-    Assert-Throws { Read-InstallerMessages @('installer-registration-failed = See "README".') 'en.ftl' } '^en\.ftl:1: a double quote'
-    Assert-Throws { Read-InstallerMessages @('installer-needs-x64 = Needs "x64".') 'en.ftl' } '^en\.ftl:1: a double quote'
-    Assert-Throws { Read-InstallerMessages @('installer-needs-arm64 = Needs "ARM64".') 'ko.ftl' } '^ko\.ftl:1: a double quote'
-    $messages = Read-InstallerMessages @('installer-settings-left = Kept "as is".') 'en.ftl'
-    Assert-Equal 'Kept "as is".' $messages['installer-settings-left'] 'a quote elsewhere'
+Test-Case 'the_directories_are_the_languages' {
+    $tree = New-I18nFixture 'languages from directories' @('en', 'ko', 'de', 'zh-Hans')
+    $inno = New-InnoFixture (Join-Path $scratch 'inno languages from directories') @('en', 'ko', 'de')
+    $include = Get-InstallerMessagesInclude $tree $inno
+    $expected = @('Name: "en"; MessagesFile: "compiler:Default.isl"', 'Name: "ko"; MessagesFile: "compiler:Languages\Korean.isl"',
+        'Name: "de"; MessagesFile: "compiler:Languages\German.isl"')
+    Assert-Equal ($expected -join '|') ((Get-IncludeSection $include '[Languages]') -join '|') '[Languages]'
+    $other = @($include -split '\r?\n' | Where-Object { $_.StartsWith('zhHans.') -or $_.StartsWith('zh-Hans.') })
+    Assert-Equal 0 $other.Count "lines for zh-Hans: $($other -join ' | ')"
+}
+
+Test-Case 'english_is_always_the_first_language' {
+    Assert-Equal 'en' (@($InstallerLanguages.Keys)[0]) 'the first tag'
+    Assert-Equal 'en' $InstallerLanguages['en'].Name 'the name of English'
+    Assert-Equal 'Default.isl' $InstallerLanguages['en'].File 'the file of English'
+    $tree = New-I18nFixture 'no english' @('ko', 'de')
+    Assert-Throws { Get-InstallerLanguages $tree } 'no en directory'
+}
+
+Test-Case 'an_unknown_language_directory_stops_the_build' {
+    $tree = New-I18nFixture 'unknown language' @('en', 'xx')
+    Assert-Throws { Get-InstallerLanguages $tree } 'xx: Setup does not know the language xx; add it to \$InstallerLanguages or \$EnglishInSetup'
+    # Tags are compared case-sensitively.
+    $tree = New-I18nFixture 'capital language' @('en', 'KO')
+    Assert-Throws { Get-InstallerLanguages $tree } 'does not know the language KO'
+}
+
+Test-Case 'every_language_directory_needs_every_sentence' {
+    $tree = New-I18nFixture 'missing sentence' @('en', 'zh-Hans')
+    Write-TestFile (Join-Path $tree 'zh-Hans\installer.ftl') (Get-FluentText "`r`n" @('installer-downgrade'))
+    Assert-Throws { Get-InstallerLanguages $tree } 'zh-Hans[\\/]installer\.ftl: key installer-downgrade is missing'
+    $tree = New-I18nFixture 'missing file' @('en', 'de')
+    Remove-Item -LiteralPath (Join-Path $tree 'de\installer.ftl')
+    Assert-Throws { Get-InstallerLanguages $tree } 'de[\\/]installer\.ftl is missing'
+}
+
+Test-Case 'an_offered_language_inno_does_not_ship_stops_the_build' {
+    $tree = New-I18nFixture 'without german' @('en', 'ko', 'de')
+    $inno = New-InnoFixture (Join-Path $scratch 'inno without german') @('en', 'ko')
+    Assert-Throws { Get-InstallerMessagesInclude $tree $inno } 'German\.isl is missing: this Inno Setup does not ship de \(looked in .*ISCC\.exe and Default\.isl'
+}
+
+Test-Case 'an_unshipped_language_appearing_in_inno_stops_the_build' {
+    $withTags = New-I18nFixture 'english in setup with tags' (@('en', 'ko') + @($EnglishInSetup.Keys))
+    $withoutTags = New-I18nFixture 'english in setup without tags' @('en', 'ko')
+    $inno = New-InnoFixture (Join-Path $scratch 'inno with unshipped') @('en', 'ko')
+    $planted = 0
+    foreach ($tag in $EnglishInSetup.Keys) {
+        foreach ($file in $EnglishInSetup[$tag]) {
+            $path = Join-Path $inno $file
+            Write-TestFile $path '[Messages]'
+            $planted++
+            $pattern = "added a file for $([regex]::Escape($tag)) to its Languages folder\. .*move $([regex]::Escape($tag)) to \`$InstallerLanguages.*i18n/$([regex]::Escape($tag))/installer\.ftl.*crates/garim-app/src/i18n\.rs"
+            foreach ($tree in $withTags, $withoutTags) {
+                Assert-Throws { Get-InstallerMessagesInclude $tree $inno } $pattern
+            }
+            Remove-Item -LiteralPath $path
+        }
+    }
+    Assert-Equal 6 $planted 'files planted'
+    # And with none of them planted, both trees generate.
+    foreach ($tree in $withTags, $withoutTags) { Get-InstallerMessagesInclude $tree $inno | Out-Null }
+}
+
+Test-Case 'the_registration_sentence_follows_innos_own_text' {
+    $tree = New-I18nFixture 'registration' @('en', 'ko', 'de')
+    $fluent = Join-Path $tree 'de\installer.ftl'
+    $sentence = (Read-InstallerMessages (Read-SourceLines $fluent) $fluent)['installer-registration-failed']
+    $expected = 'de.ErrorRegSvr32Failed=' + (Get-InnoFixtureText 'de') + '%n%n' + $sentence
+    foreach ($newline in "`r`n", "`n") {
+        $inno = New-InnoFixture (Join-Path $scratch ('inno registration ' + $newline.Length)) @('en', 'ko', 'de') $newline
+        $messages = Get-IncludeSection (Get-InstallerMessagesInclude $tree $inno) '[Messages]'
+        $lines = @($messages | Where-Object { $_.StartsWith('de.ErrorRegSvr32Failed=', [StringComparison]::Ordinal) })
+        Assert-Equal 1 $lines.Count "de.ErrorRegSvr32Failed lines with a newline of length $($newline.Length)"
+        Assert-Equal $expected $lines[0] "de.ErrorRegSvr32Failed with a newline of length $($newline.Length)"
+    }
+    $bad = Join-Path $scratch 'inno registration bad.isl'
+    # Each: the file's lines, then what the error says.
+    $cases = @(
+        @(@('[Messages]', 'SetupAppTitle=Setup'), ': 0 lines ErrorRegSvr32Failed= in \[Messages\], not one'),
+        @(@('[Messages]', 'ErrorRegSvr32Failed=A %1', 'ErrorRegSvr32Failed=B %1'), ': 2 lines ErrorRegSvr32Failed= in \[Messages\], not one'),
+        @(@('[Messages]', 'SetupAppTitle=Setup', '[CustomMessages]', 'ErrorRegSvr32Failed=A %1'), ': 0 lines ErrorRegSvr32Failed= in \[Messages\], not one'),
+        @(@('[Messages]', 'ErrorRegSvr32Failed='), ': ErrorRegSvr32Failed= in \[Messages\] has no text'))
+    foreach ($case in $cases) {
+        Write-TestFile $bad (($case[0] -join "`r`n") + "`r`n")
+        Assert-Throws { Read-InnoMessage $bad 'ErrorRegSvr32Failed' } $case[1]
+    }
+    $english = New-I18nFixture 'registration without percent' @('en')
+    $noPercent = Join-Path $scratch 'inno registration without percent'
+    Write-TestFile (Join-Path $noPercent 'Default.isl') "[Messages]`r`nErrorRegSvr32Failed=RegSvr32 failed`r`n"
+    Assert-Throws { Get-InstallerMessagesInclude $english $noPercent } 'ErrorRegSvr32Failed does not hold %1 exactly once'
+}
+
+Test-Case 'pt_br_is_named_without_a_hyphen' {
+    $names = @($InstallerLanguages.Values | ForEach-Object { $_.Name })
+    foreach ($name in $names) { Assert-True ($name -notmatch '[^A-Za-z0-9_]') "the language name '$name' holds more than letters, digits and _" }
+    Assert-Equal $names.Count (@($names | Sort-Object -Unique).Count) 'unique names'
+    Assert-Equal 'ptBR' $InstallerLanguages['pt-BR'].Name 'the name of pt-BR'
+}
+
+Test-Case 'the_tables_know_every_language_directory' {
+    foreach ($tag in $InstallerLanguages.Keys) {
+        Assert-True (-not (@($EnglishInSetup.Keys) -ccontains $tag)) "$tag is in both tables"
+    }
+    foreach ($directory in @(Get-ChildItem -LiteralPath (Join-Path $repository 'i18n') -Directory)) {
+        $tag = $directory.Name
+        $offered = @($InstallerLanguages.Keys) -ccontains $tag
+        $english = @($EnglishInSetup.Keys) -ccontains $tag
+        Assert-True ($offered -or $english) "i18n\$tag is in neither table of installer_messages.ps1"
+    }
+}
+
+Test-Case 'a_check_only_run_writes_nothing' {
+    $here = Join-Path $scratch 'check only'
+    New-Item -ItemType Directory -Path $here | Out-Null
+    $generator = Join-Path $scripts 'installer_messages.ps1'
+    Push-Location -LiteralPath $here
+    try {
+        & $generator -I18nDir (Join-Path $repository 'i18n') | Out-Null
+        Assert-Throws { & $generator -I18nDir (Join-Path $repository 'i18n') -Out 'x.inc' } '^usage: installer_messages\.ps1'
+        Assert-Throws { & $generator -I18nDir (Join-Path $repository 'i18n') -InnoDir $here } '^usage: installer_messages\.ps1'
+    } finally {
+        Pop-Location
+    }
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $here -Force).Count 'files written'
 }
 
 Test-Case 'dependents_are_read_from_both_blocks_whatever_their_extension' {
@@ -1107,6 +1315,30 @@ Test-Case 'the_compiler_defines_name_every_input' {
     $test = Get-IsccDefines '0.1.0-test' 'x64' 'C:\s' 14 44 'C:\m.inc' $true
     Assert-Equal '/DTestHooks=1' $test[-1] 'test hooks last'
     Assert-Equal 0 @($defines | Where-Object { $_ -like '/DRuntimeMin=*' }).Count 'no one-string runtime'
+}
+
+Test-Case 'package_checks_the_sentences_without_inno_and_generates_with_it' {
+    # Invoke-Package reaches the generator only after its import checks,
+    # which need dumpbin, so its two calls are held by their text: without
+    # Inno Setup (-NoCompile) the sentences are only checked; with it the
+    # include is written against the compiler's own directory.
+    $lines = @((Read-SourceLines (Join-Path $scripts 'package.ps1')) | ForEach-Object { $_.Trim() })
+    Assert-Equal 2 @($lines | Where-Object { $_.StartsWith('& $generator', [StringComparison]::Ordinal) }).Count 'calls of the generator'
+    $assigned = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].StartsWith('$generator = ', [StringComparison]::Ordinal)) { $i } })
+    Assert-Equal 1 $assigned.Count 'lines assigning $generator'
+    $at = -1
+    for ($i = $assigned[0] + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -ceq 'if ($NoCompile) {') { $at = $i; break } }
+    Assert-True ($at -gt 0) 'an if ($NoCompile) { after $generator is assigned'
+    $check = $lines[$at + 1]
+    Assert-True ($check.StartsWith('& $generator -I18nDir ', [StringComparison]::Ordinal)) "the -NoCompile branch: $check"
+    Assert-True (-not ($check.Contains('-Out') -or $check.Contains('-InnoDir'))) "the -NoCompile branch writes an include: $check"
+    Assert-Equal '} else {' $lines[$at + 2] 'the line after the -NoCompile call'
+    $generate = $lines[$at + 3]
+    Assert-True ($generate.StartsWith('& $generator -I18nDir ', [StringComparison]::Ordinal)) "the compile branch: $generate"
+    foreach ($needed in '-InnoDir (Split-Path -Parent $iscc)', '-Out $messages') {
+        Assert-True ($generate.Contains($needed)) "the compile branch lacks '$needed': $generate"
+    }
+    Assert-Equal '}' $lines[$at + 4] 'the end of the branches'
 }
 
 Test-Case 'iscc_is_not_given_a_class_id' {
@@ -2233,36 +2465,16 @@ Test-Case 'each_architecture_has_its_own_machine_and_windows_rules' {
     }
 }
 
-Test-Case 'each_arch_overrides_the_refusal_with_its_own_sentence_in_both_languages' {
-    # Walked here rather than through Get-IssSection, which drops the #if
-    # lines and so cannot tell the two branches apart. Any directive other
-    # than the one block is an error: an #else or a nested #if would change
-    # which Setup gets which sentence without this walk seeing it.
-    $lines = Get-IssLines
-    $start = [Array]::IndexOf($lines, '[Messages]')
-    Assert-True ($start -ge 0) "garim.iss has no line '[Messages]'"
-    $branch = ''
-    $found = @{ 'x64' = @(); 'arm64' = @() }
-    for ($i = $start + 1; $i -lt $lines.Count; $i++) {
-        $line = $lines[$i].Trim()
-        if ($line -match '^\[[A-Za-z]+\]$') { break }
-        if ($branch -eq '' -and $line -ceq '#if Arch == "x64"') { $branch = 'x64'; continue }
-        if ($branch -eq 'x64' -and $line -ceq '#elif Arch == "arm64"') { $branch = 'arm64'; continue }
-        if ($branch -eq 'arm64' -and $line -ceq '#endif') { $branch = 'done'; continue }
-        Assert-True (-not $line.StartsWith('#')) "a directive in [Messages] other than the one Arch block: $line"
-        if ($line.Contains('WindowsVersionNotSupported')) {
-            Assert-True ($branch -eq 'x64' -or $branch -eq 'arm64') "WindowsVersionNotSupported outside an Arch branch: $line"
-            $found[$branch] += $line
-        }
-    }
-    Assert-Equal 'done' $branch 'the Arch block in [Messages] ends with #endif'
-    $names = @{ 'x64' = 'NeedsX64'; 'arm64' = 'NeedsArm64' }
+Test-Case 'each_arch_gets_every_languages_refusal' {
+    $languages = Get-RealLanguages
+    $refusals = Get-ArchRefusals (Get-RealInclude 'inno arch refusals')
+    $keys = @{ 'x64' = 'installer-needs-x64'; 'arm64' = 'installer-needs-arm64' }
     foreach ($arch in 'x64', 'arm64') {
-        $other = if ($arch -eq 'x64') { 'arm64' } else { 'x64' }
-        $name = $names[$arch]
-        Assert-Equal "en.WindowsVersionNotSupported={#${name}_en}|ko.WindowsVersionNotSupported={#${name}_ko}" `
-            ($found[$arch] -join '|') "the $arch branch"
-        Assert-True (-not ($found[$other] -join '|').Contains($name)) "$name in the $other branch"
+        Assert-Equal $languages.Count $refusals[$arch].Count "lines in the $arch branch"
+        foreach ($language in $languages) {
+            $line = "$($language.Name).WindowsVersionNotSupported=$($language.Messages[$keys[$arch]])"
+            Assert-Equal 1 @($refusals[$arch] | Where-Object { $_ -ceq $line }).Count "$($language.Name)'s line in the $arch branch"
+        }
     }
 }
 
@@ -2277,38 +2489,72 @@ Test-Case 'each_refusal_sentence_states_its_branchs_minimum' {
     Assert-True ($start -gt 0 -and $lines[$start - 1] -eq '#if Arch == "x64"') 'the x64 rules follow #if Arch == "x64"'
     Assert-Equal '#elif Arch == "arm64"' $lines[$start + 3] 'the arm64 rules follow the x64 ones'
     $minimum = @{ 'x64' = $lines[$start + 2]; 'arm64' = $lines[$start + 6] }
-    $keys = @{ 'x64' = 'installer-needs-x64'; 'arm64' = 'installer-needs-arm64' }
+    # Language name -> Arch -> sentence, as the generated lines carry them.
+    $languages = Get-RealLanguages
+    $refusals = Get-ArchRefusals (Get-RealInclude 'inno refusal minimum')
+    $marker = '.WindowsVersionNotSupported='
     $sentences = @{}
-    foreach ($language in 'en', 'ko') {
-        $path = Join-Path $repository "i18n\$language\installer.ftl"
-        $sentences[$language] = Read-InstallerMessages (Read-SourceLines $path) $path
+    foreach ($arch in 'x64', 'arm64') {
+        foreach ($line in $refusals[$arch]) {
+            $at = $line.IndexOf($marker)
+            $name = $line.Substring(0, $at)
+            if (-not $sentences.ContainsKey($name)) { $sentences[$name] = @{} }
+            $sentences[$name][$arch] = $line.Substring($at + $marker.Length)
+        }
     }
     foreach ($arch in 'x64', 'arm64') {
         Assert-True ($minimum[$arch] -match '^MinVersion=10\.0\.(\d+)$') "the $arch MinVersion line: $($minimum[$arch])"
         $build = $Matches[1]
         Assert-True ($minimumText.ContainsKey($build)) "MinVersion 10.0.$build of $arch is not in this test's table"
-        foreach ($language in 'en', 'ko') {
-            $sentence = $sentences[$language][$keys[$arch]]
-            Assert-True ($sentence.Contains($minimumText[$build])) "$language $($keys[$arch]) does not name '$($minimumText[$build])': $sentence"
+        foreach ($language in $languages) {
+            $sentence = $sentences[$language.Name][$arch]
+            Assert-True ($sentence.Contains($minimumText[$build])) "$($language.Name) $arch does not name '$($minimumText[$build])': $sentence"
         }
     }
-    # The processor and the width of Windows, in each language's own words;
+    # The processor and the width of Windows: marks every language keeps as
+    # they are (without brackets, which a translation may write full-width);
     # 'Windows 10' so that "Windows 11 21H2" cannot pass for the x64 one.
-    $named = @(
-        @('en', 'x64', '64-bit'), @('en', 'x64', '(x64)'), @('en', 'x64', 'Windows 10'),
-        @('ko', 'x64', ('64' + [char]0xBE44 + [char]0xD2B8)), @('ko', 'x64', '(x64)'), @('ko', 'x64', 'Windows 10'),
-        @('en', 'arm64', '(ARM64)'), @('ko', 'arm64', '(ARM64)'))
+    # Then the width in English and in Korean words.
+    $named = New-Object Collections.Generic.List[object]
+    foreach ($language in $languages) {
+        foreach ($mark in 'x64', 'Windows 10') { $named.Add(@($language.Name, 'x64', $mark)) }
+        $named.Add(@($language.Name, 'arm64', 'ARM64'))
+    }
+    $named.Add(@('en', 'x64', '64-bit'))
+    $named.Add(@('ko', 'x64', ('64' + [char]0xBE44 + [char]0xD2B8)))
     foreach ($row in $named) {
-        $sentence = $sentences[$row[0]][$keys[$row[1]]]
-        Assert-True ($sentence.Contains($row[2])) "$($row[0]) $($keys[$row[1]]) does not name '$($row[2])': $sentence"
+        $sentence = $sentences[$row[0]][$row[1]]
+        Assert-True ($sentence.Contains($row[2])) "$($row[0]) $($row[1]) does not name '$($row[2])': $sentence"
     }
     # And neither sentence names what the other Setup needs.
-    $foreign = @(
-        @('en', 'arm64', '(x64)'), @('en', 'arm64', '21H2'), @('en', 'x64', '(ARM64)'),
-        @('ko', 'arm64', '(x64)'), @('ko', 'arm64', '21H2'), @('ko', 'x64', '(ARM64)'))
-    foreach ($row in $foreign) {
-        $sentence = $sentences[$row[0]][$keys[$row[1]]]
-        Assert-True (-not $sentence.Contains($row[2])) "$($row[0]) $($keys[$row[1]]) names '$($row[2])': $sentence"
+    foreach ($language in $languages) {
+        foreach ($row in @(@('arm64', 'x64'), @('arm64', '21H2'), @('x64', 'ARM64'))) {
+            $sentence = $sentences[$language.Name][$row[0]]
+            Assert-True (-not $sentence.Contains($row[1])) "$($language.Name) $($row[0]) names '$($row[1])': $sentence"
+        }
+    }
+}
+
+Test-Case 'the_script_names_no_language' {
+    # Setup's languages and every per-language line come from the generated
+    # include; a language named here would escape the generator's checks.
+    $all = Read-SourceLines $issPath
+    # The second pattern holds over [Code] too: no line of garim.iss, Pascal
+    # included, has the form X.Y= (an assignment is X.Y :=).
+    foreach ($line in (Get-IssLines)) {
+        Assert-True ($line -notmatch '^\s*Name:.*MessagesFile') "a [Languages] entry in garim.iss: $line"
+        Assert-True ($line -cnotmatch '^\s*[A-Za-z]+\.[A-Za-z0-9]+\s*=') "a message for one language in garim.iss: $line"
+        Assert-True (-not ($line.Contains('_en}') -or $line.Contains('_ko}'))) "a preprocessor string of one language in garim.iss: $line"
+        # Inno Setup's section names are compared without regard to case.
+        Assert-True (-not ($line.Trim() -eq '[Languages]' -or $line.Trim() -eq '[Messages]')) "a section the include carries, in garim.iss: $line"
+    }
+    foreach ($needed in '#include MessagesFile', 'UsePreviousLanguage=no', 'ShowLanguageDialog=no') {
+        Assert-Equal 1 @($all | Where-Object { $_.Trim() -ceq $needed }).Count "lines '$needed'"
+    }
+    $setup = Get-IssSection (Get-IssLines) '[Setup]'
+    foreach ($directive in 'UsePreviousLanguage=no', 'ShowLanguageDialog=no') {
+        $found = @($setup | Where-Object { $_.Text -ceq $directive })
+        Assert-True ($found.Count -eq 1 -and $found[0].Depth -eq 0) "$directive in [Setup], outside every #if"
     }
 }
 
@@ -2756,7 +3002,8 @@ Test-Case 'the_host_exit_bound_is_thirty_seconds_in_a_release_build' {
 Test-Case 'every_custom_message_the_script_reads_is_generated' {
     # CustomMessage with an unknown name fails only when Setup runs.
     # NeedsX64 and NeedsArm64 hold digits and are not matched here: nothing
-    # reads them through CustomMessage ([Messages] takes their #define).
+    # reads them through CustomMessage (the generated [Messages] lines carry
+    # their text).
     $issLines = Get-IssLines
     $used = @($issLines | ForEach-Object { [regex]::Matches($_, "CustomMessage\('([A-Za-z]+)'\)") } | ForEach-Object { $_.Groups[1].Value } |
             Sort-Object -Unique)
