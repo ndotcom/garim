@@ -1603,6 +1603,37 @@ fn windows_builds_link_the_c_runtime_statically_in_config_and_ci()
     Ok(())
 }
 
+/// ci.yml's `windows-dshow-format` job builds cbindgen with the Rust the
+/// runner image ships: rustup's in-place update of a toolchain fails now
+/// and then (issue #165), so the job uses no toolchain action.
+/// `RUSTUP_TOOLCHAIN` keeps rustup from reading `rust-toolchain.toml`,
+/// whose components the image lacks and rustup would install in place, and
+/// `RUSTUP_AUTO_INSTALL: "0"` makes a missing toolchain a plain failure.
+#[test]
+fn the_header_check_builds_cbindgen_with_the_runner_images_rust()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?;
+    // A job ends at the next line indented by exactly two spaces.
+    let next_job = |l: &str| l.starts_with("  ") && !l.starts_with("   ") && !l.trim().is_empty();
+    let job = block(&ci, "  windows-dshow-format:", next_job);
+    // Six spaces: the job's own `env`, not a step's.
+    for line in [
+        "      RUSTUP_TOOLCHAIN: stable",
+        r#"      RUSTUP_AUTO_INSTALL: "0""#,
+    ] {
+        assert!(
+            job.iter().any(|l| l.trim_end() == line),
+            "ci.yml's job windows-dshow-format lacks the job-level line `{line}`"
+        );
+    }
+    let action = job.iter().find(|l| l.contains("rust-toolchain@"));
+    assert!(
+        action.is_none(),
+        "ci.yml's job windows-dshow-format uses a toolchain action: {action:?}"
+    );
+    Ok(())
+}
+
 /// The two lines that generate the licence page in `release.yml`: the
 /// plain one, which the archives' job and the Windows setup job each hold
 /// once, and the macOS disk image job's, outside the checkout.
