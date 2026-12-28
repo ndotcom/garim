@@ -493,14 +493,9 @@ pub struct Listing {
 pub struct CameraEntry {
     /// How the source opens it.
     pub id: DeviceId,
-    /// The name the system gave it.
+    /// The name exactly as the system listed it (possibly empty). The
+    /// window's label for it is made from it by `view_model::camera_items`.
     pub name: String,
-    /// The name cut to [`LABEL_CHARS`] characters, with " (2)", " (3)" …
-    /// after the second and later of a name that repeats in the list; no
-    /// two labels of a list are equal ([`camera_list`]'s rule). It has no
-    /// word for a name that draws nothing, and the window does not show
-    /// it: `view_model::camera_items` makes the labels a user reads.
-    pub label: String,
 }
 
 /// The list as last made ([`Keeper::cameras`]). No `Debug`.
@@ -512,64 +507,23 @@ pub struct CameraList {
     pub default: Option<usize>,
 }
 
-/// The most characters of a camera's name a label keeps.
-pub const LABEL_CHARS: usize = 64;
-
-/// The list from a source's listing (its labels are the list's own, not
-/// what the window draws: `view_model::camera_items`): each name cut to
-/// [`LABEL_CHARS`] characters on a character boundary, a name that occurs
-/// again (once cut) labelled " (2)", " (3)" … in list order (the first keeps
-/// the bare name), and the default's index where its id is listed. Labels
-/// are unique: where that label equals one already given (a camera really
-/// named "Cam (2)" beside two named "Cam"), the counter goes on up until it
-/// does not, so the third there is "Cam (3)".
+/// The list from a source's listing: every device in order with its id and
+/// its name as listed, and the index of the entry the default resolves to
+/// where its id is listed. Labels are the window's
+/// (`view_model::camera_items`).
 pub(crate) fn camera_list(listing: Listing) -> CameraList {
     let default = listing
         .default
         .and_then(|id| listing.entries.iter().position(|device| device.id == id));
-    let cuts = listing
-        .entries
-        .iter()
-        .map(|device| device.name.chars().take(LABEL_CHARS).collect())
-        .collect();
     let entries = listing
         .entries
         .into_iter()
-        .zip(numbered_labels(cuts))
-        .map(|(device, label)| CameraEntry {
+        .map(|device| CameraEntry {
             id: device.id,
             name: device.name,
-            label,
         })
         .collect();
     CameraList { entries, default }
-}
-
-/// Labels for `names` in order: each as it is, and a name that occurs
-/// again labelled " (2)", " (3)" … (the first keeps the bare name); where
-/// that label equals one already given, the counter goes on up until it
-/// does not. No two labels are equal.
-pub(crate) fn numbered_labels(names: Vec<String>) -> Vec<String> {
-    let mut labels: Vec<String> = Vec::with_capacity(names.len());
-    for (at, name) in names.iter().enumerate() {
-        // ponytail: quadratic in the number of cameras, which is a handful.
-        let mut counter = 1 + names[..at]
-            .iter()
-            .filter(|earlier| *earlier == name)
-            .count();
-        let label = loop {
-            let label = match counter {
-                1 => name.clone(),
-                n => format!("{name} ({n})"),
-            };
-            if !labels.contains(&label) {
-                break label;
-            }
-            counter += 1;
-        };
-        labels.push(label);
-    }
-    labels
 }
 
 /// Where a frame loop comes from.
@@ -4385,108 +4339,42 @@ mod tests {
         }
     }
 
-    fn labels_and_default(names: &[&str], default: Option<&str>) -> (Vec<String>, Option<usize>) {
-        let entries = names
-            .iter()
-            .enumerate()
-            .map(|(index, name)| named(&index.to_string(), name))
-            .collect();
-        let default = default.map(|id| DeviceId(id.to_owned()));
-        let list = camera_list(Listing { entries, default });
-        let labels = list
-            .entries
-            .iter()
-            .map(|entry| entry.label.clone())
-            .collect();
-        (labels, list.default)
-    }
-
+    /// The list keeps every device's id and whole name in the listing's
+    /// order (a long or repeated name is not cut or numbered), and the
+    /// default's index where its id is listed.
     #[test]
-    fn the_list_labels_repeat_names_with_counters_and_cuts_long_ones() {
-        let long = "é".repeat(LABEL_CHARS + 6);
-        let cut = "é".repeat(LABEL_CHARS);
-        let long_other = format!("{cut}xyz");
-        // A short name, and one that is that name's " (2)" label once cut.
-        let short = "é".repeat(LABEL_CHARS - 4);
-        let short_second = format!("{short} (2)");
-        let cut_to_second = format!("{short_second}zzz");
-        // (names, default id, labels, default index)
-        type Row<'a> = (&'a [&'a str], Option<&'a str>, &'a [&'a str], Option<usize>);
-        let rows: [Row<'_>; 10] = [
-            (&[], None, &[], None),
-            (&["A", "B"], Some("1"), &["A", "B"], Some(1)),
-            (
-                &["A", "B", "A", "A"],
-                None,
-                &["A", "B", "A (2)", "A (3)"],
-                None,
-            ),
-            (&["A"], Some("9"), &["A"], None),
-            (&[&long], Some("0"), &[&cut], Some(0)),
-            // Names equal once cut count as repeats.
-            (
-                &[&long, &long_other],
-                None,
-                &[&cut, &format!("{cut} (2)")],
-                None,
-            ),
-            (&["A", "a"], None, &["A", "a"], None),
-            // A real "Cam (2)": the counter goes on until the label is new.
-            (
-                &["Cam (2)", "Cam", "Cam"],
-                None,
-                &["Cam (2)", "Cam", "Cam (3)"],
-                None,
-            ),
-            (
-                &["Cam", "Cam", "Cam (2)"],
-                None,
-                &["Cam", "Cam (2)", "Cam (2) (2)"],
-                None,
-            ),
-            // A name that equals a label already given only once it is cut.
-            (
-                &[&short, &short, &cut_to_second],
-                None,
-                &[&short, &short_second, &format!("{short_second} (2)")],
-                None,
-            ),
+    fn the_list_keeps_ids_and_names_in_order_and_resolves_the_default() {
+        let long = "é".repeat(80);
+        // (names, default id, default index)
+        let rows: [(&[&str], Option<&str>, Option<usize>); 7] = [
+            (&[], None, None),
+            (&["A", "B"], Some("1"), Some(1)),
+            (&["A", "B", "A", "A"], None, None),
+            (&["A"], Some("9"), None),
+            (&[&long], Some("0"), Some(0)),
+            (&[&long, &long], None, None),
+            (&["Cam (2)", "", "Cam"], Some("2"), Some(2)),
         ];
-        for (names, default, labels, index) in rows {
-            let expected = (
-                labels.iter().map(|label| (*label).to_owned()).collect(),
-                index,
-            );
-            assert_eq!(labels_and_default(names, default), expected, "{names:?}");
-        }
-        // The entry keeps its whole name and its id.
-        let list = camera_list(Listing {
-            entries: vec![named("x", &long)],
-            default: None,
-        });
-        assert_eq!(
-            (list.entries[0].name.as_str(), list.entries[0].id.0.as_str()),
-            (long.as_str(), "x")
-        );
-    }
-
-    /// The numbering rule alone, on the list's own fixtures.
-    #[test]
-    fn numbered_labels_gives_what_the_list_gave() {
-        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
-        let rows: [(&[&str], &[&str]); 5] = [
-            (&[], &[]),
-            (&["A", "B"], &["A", "B"]),
-            (&["A", "B", "A", "A"], &["A", "B", "A (2)", "A (3)"]),
-            (&["Cam (2)", "Cam", "Cam"], &["Cam (2)", "Cam", "Cam (3)"]),
-            (
-                &["Cam", "Cam", "Cam (2)"],
-                &["Cam", "Cam (2)", "Cam (2) (2)"],
-            ),
-        ];
-        for (names, labels) in rows {
-            let expected: Vec<String> = owned(labels);
-            assert_eq!(numbered_labels(owned(names)), expected, "{names:?}");
+        for (names, default, index) in rows {
+            let entries = names
+                .iter()
+                .enumerate()
+                .map(|(at, name)| named(&at.to_string(), name))
+                .collect();
+            let default = default.map(|id| DeviceId(id.to_owned()));
+            let list = camera_list(Listing { entries, default });
+            let kept: Vec<(String, String)> = list
+                .entries
+                .iter()
+                .map(|entry| (entry.id.0.clone(), entry.name.clone()))
+                .collect();
+            let listed: Vec<(String, String)> = names
+                .iter()
+                .enumerate()
+                .map(|(at, name)| (at.to_string(), (*name).to_owned()))
+                .collect();
+            assert_eq!(kept, listed, "{names:?}");
+            assert_eq!(list.default, index, "{names:?}");
         }
     }
 

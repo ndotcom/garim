@@ -332,7 +332,11 @@ fn long_names() -> [String; 2] {
 fn a_64_character_camera_name_is_shown_whole_closed_and_open() {
     for name in long_names() {
         let name = name.as_str();
-        assert_eq!(name.chars().count(), crate::keeper::LABEL_CHARS, "{name}");
+        assert_eq!(
+            name.chars().count(),
+            crate::view_model::LABEL_CHARS,
+            "{name}"
+        );
         let mut screen = Screen::new(Locale::Ko, UserSettings::default());
         let list = listed(&[("a", name), ("b", name)]);
         let items = camera_items(&screen.strings, Some(&list), &chosen("z", name));
