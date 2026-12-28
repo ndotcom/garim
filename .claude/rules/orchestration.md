@@ -222,19 +222,31 @@ The worker that wrote a change never signs it off. The three red teams of
    when the checks and the reviews have passed, with the commands and
    results quoted.
 
-## When CI's macOS job gets no runner (maintainer, 2026-12-03 and 2026-12-22)
+## When CI's macOS job gets no runner (maintainer, 2026-12-03, 2026-12-22 and 2026-12-28)
 
 GitHub's hosted macOS runners are at times not assigned: the job ends
 cancelled with no step run and the annotation "The job was not acquired
 by Runner of type hosted even after multiple attempts". That is a runner
 error, not a failing test.
 
-- Such a job is re-requested once (`gh run rerun <run> --failed`), and the
-  pull request says so in a comment. A job that ran and failed is never
-  re-run into green.
-- If the re-requested job again ends with no step run, or has waited an
-  hour unassigned, a run on the development Mac may stand in for it and
-  the pull request may be merged over the red check (maintainer,
+- Where a run on the development Mac can stand in for such a job, it
+  does, at once: the job is not re-requested first and is not waited
+  for (maintainer, 2026-12-28, after a day on which the hosted macOS
+  job went unassigned in nearly every run: "맥에서 실행하고 있다면,
+  로컬맥으로 갈음이 가능한 상황에서는 최대한 로컬맥을 쓰자"; entered by
+  the coordinator that day; wording to be reviewed by them. Until then
+  the job was re-requested once first, and the Mac stood in only when it
+  again had no step run or had waited an hour). "Can stand in" is the
+  conditions below, all of them; a job that is still queued with no
+  runner assigned and no step run counts as one that has no step run.
+  A job that ran and failed is never re-run into green and never stood
+  in for.
+- Where the Mac cannot stand in (a job whose steps the Mac cannot run:
+  another system's job, a release job), the job is re-requested once
+  (`gh run rerun --job <id>`, that job only), and the pull request says
+  so in a comment.
+- The stand-in: a run on the development Mac stands in for the macOS
+  job and the pull request is merged over the red check (maintainer,
   2026-12-03: "배정이 너무 안되면 2번까지는 고려 허용"; 2026-12-22, asked
   whether a merge with `--admin` is then allowed: "어드민이라도 해서 하는게
   나을 것 같아 이렇게 안되는 상황이면"). The conditions (the coordinator's,
