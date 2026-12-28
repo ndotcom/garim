@@ -1017,6 +1017,16 @@ fn opening_the_language_list_shows_the_chosen_row_inside_it() {
                 tree = screen.pass(Vec::new());
             }
             assert!(inside, "{name}, by click {by_click}");
+            // The list shows fewer rows than it holds: with the first entry
+            // chosen and shown, the last is out of view, or this test proves
+            // nothing.
+            if std::ptr::eq(choice, first) {
+                let last_name = screen.label(last.label_id);
+                assert!(
+                    !option_inside_the_list(&tree, &last_name),
+                    "{last_name} is shown with {name} chosen: the list shows every row"
+                );
+            }
         }
     }
 }

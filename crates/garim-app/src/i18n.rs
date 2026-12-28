@@ -3406,7 +3406,9 @@ mod tests {
                 // carga del software del sistema …". A Latin-American Mac's
                 // (es_419) says "Se impidió la carga…": the stated limit.
                 alert_blocked: Some("bloqueado"),
-                platform: ES_PLATFORM,
+                // Spanish writes the system's names unquoted; its quoted
+                // pieces are Garim's own labels.
+                platform: &[],
             },
             // macOS 26's pt_BR string reads "Os softwares de sistema dos
             // desenvolvedores a seguir não puderam ser carregados."
@@ -3416,92 +3418,18 @@ mod tests {
                 open: '“',
                 close: '”',
                 alert_blocked: None,
-                platform: PT_BR_PLATFORM,
+                platform: &[
+                    // macOS: SystemFolderLocalizations/pt.lproj
+                    // SystemFolderLocalizations.strings "Applications".
+                    "Aplicativos",
+                    // Inno Setup BrazilianPortuguese.isl (jrsoftware/issrc
+                    // main, Files/Languages/BrazilianPortuguese.isl):
+                    // ButtonInstall=&Instalar.
+                    "Instalar",
+                ],
             },
         }
     }
-
-    /// Spanish's platform terms, from the translators' `quotes.txt`.
-    const ES_PLATFORM: &[&str] = &[
-        // macOS 26 loctable, table "es": System Settings.app InfoPlist.loctable
-        // CFBundleName (es_419: "Configuración del Sistema"; the es table is
-        // used).
-        "Ajustes del Sistema",
-        // macOS 26 loctable, table "es": SystemExtensions.framework
-        // Localizable.loctable ALERT_OPEN_LOGIN_ITEMS_AND_EXTENSIONS (es_419:
-        // "Abrir Configuración del Sistema").
-        "Abrir Ajustes del Sistema",
-        // macOS 26 loctable, es and es_419 alike: GeneralSettings.appex
-        // InfoPlist.loctable CFBundleDisplayName.
-        "General",
-        // macOS 26 loctable, table "es": LoginItems.appex Localizable.loctable
-        // "Login Items & Extensions" (es_419: "Elementos de inicio y
-        // extensiones"; the es table is used).
-        "Ítems de inicio y extensiones",
-        // macOS 26 loctable, es and es_419 alike:
-        // SettingsSystemExtensionController.appex Localizable.loctable
-        // CMIO_EXTENSIONS.
-        "Extensiones de cámara",
-        // macOS 26 loctable, es and es_419 alike: SecurityPrivacyExtension.appex
-        // InfoPlist.loctable CFBundleDisplayName.
-        "Privacidad y seguridad",
-        // macOS 26 loctable, es and es_419 alike: SecurityPrivacyExtension.appex
-        // Localizable.loctable "Security".
-        "Seguridad",
-        // macOS, es and es_419 alike: SystemFolderLocalizations.strings
-        // "Applications".
-        "Aplicaciones",
-        // macOS 26 loctable, es and es_419 alike: DiskImageMounter.app
-        // InfoPlist.loctable "Disk Image" (an ordinary noun in the sentence,
-        // written lower case).
-        "imagen de disco",
-        // Windows: https://support.microsoft.com/es-es/windows/administrar-permisos-de-aplicaciones-para-una-c%C3%A1mara-en-windows-87ebc757-1f87-7bbf-84b5-0686afb6ca6b
-        // ("Inicio > Configuración"); also Garim's own label for its Settings
-        // screen.
-        "Configuración",
-        // Windows 11: https://support.microsoft.com/es-es/windows/personalizar-el-%C3%A1rea-de-notificaci%C3%B3n-de-la-barra-de-tareas-e159e8d2-9ac5-b2bd-61c5-bb63c1d437c3
-        // (heading "Bandeja del sistema"; Windows 10 section: "Área de
-        // notificación").
-        "bandeja del sistema",
-        // Windows: the same page ("menú Inicio").
-        "menú Inicio",
-        // Windows: https://support.microsoft.com/es-es/windows/desinstalar-o-quitar-aplicaciones-y-programas-en-windows-4b55f974-2cc6-2d2b-d092-5905080eaf98
-        // ("Inicio > Configuración > Aplicaciones > Aplicaciones instaladas").
-        "Configuración > Aplicaciones",
-        // Inno Setup Spanish.isl (jrsoftware/issrc main,
-        // Files/Languages/Spanish.isl, official): ButtonInstall=&Instalar.
-        "Instalar",
-    ];
-
-    /// Brazilian Portuguese's platform terms, from the translators'
-    /// `quotes.txt`.
-    const PT_BR_PLATFORM: &[&str] = &[
-        // macOS 26.6.2 (25G83) loctable pt_BR: System Settings.app
-        // InfoPlist.loctable CFBundleName.
-        "Ajustes do Sistema",
-        // macOS 26.6.2 (25G83) loctable pt_BR: GeneralSettings.appex
-        // InfoPlist.loctable CFBundleDisplayName.
-        "Geral",
-        // macOS 26.6.2 (25G83) loctable pt_BR: LoginItems.appex
-        // Localizable.loctable "Login Items & Extensions".
-        "Itens de Início de Sessão e Extensões",
-        // macOS 26.6.2 (25G83) loctable pt_BR:
-        // SettingsSystemExtensionController.appex Localizable.loctable
-        // CMIO_EXTENSIONS.
-        "Extensões de Câmera",
-        // macOS 26.6.2 (25G83) loctable pt_BR: SecurityPrivacyExtension.appex
-        // InfoPlist.loctable CFBundleDisplayName.
-        "Privacidade e Segurança",
-        // macOS 26.6.2 (25G83) loctable pt_BR: SecurityPrivacyExtension.appex
-        // Localizable.loctable "Security".
-        "Segurança",
-        // macOS: SystemFolderLocalizations/pt.lproj
-        // SystemFolderLocalizations.strings "Applications".
-        "Aplicativos",
-        // Inno Setup BrazilianPortuguese.isl (jrsoftware/issrc main,
-        // Files/Languages/BrazilianPortuguese.isl): ButtonInstall=&Instalar.
-        "Instalar",
-    ];
 
     /// `text` with the no-break spaces Apple writes read as spaces, and
     /// trimmed.
@@ -3609,6 +3537,38 @@ mod tests {
         for locale in Locale::SHIPPED {
             let found = quotation_problems(locale, &quoted_sources(locale));
             problems.extend(found.into_iter().map(|p| format!("{locale:?} {p}")));
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// Each of `locale`'s listed platform terms that no message of its
+    /// eleven files (the window's nine, the installer's and macOS's) quotes.
+    fn unquoted_platform_terms(locale: Locale) -> Vec<&'static str> {
+        let marks = quotes(locale);
+        let sources: Vec<&str> = all_files_of(locale).into_iter().map(|(_, s)| s).collect();
+        let quoted: BTreeSet<String> = values_by_id(locale, &sources)
+            .values()
+            .flatten()
+            .filter_map(|text| quoted_pieces(text, &marks).ok())
+            .flatten()
+            .collect();
+        marks
+            .platform
+            .iter()
+            .copied()
+            .filter(|term| !quoted.contains(*term))
+            .collect()
+    }
+
+    /// Every listed platform term is quoted by some message of its
+    /// language: a term nobody quotes only widens what the quotation check
+    /// lets through.
+    #[test]
+    fn every_listed_platform_term_is_quoted_somewhere() {
+        let mut problems = Vec::new();
+        for locale in Locale::SHIPPED {
+            let found = unquoted_platform_terms(locale);
+            problems.extend(found.into_iter().map(|term| format!("{locale:?} {term}")));
         }
         assert!(problems.is_empty(), "{problems:#?}");
     }
@@ -3723,6 +3683,16 @@ mod tests {
             dropped_quotes(&[english], Locale::De, &[&unmarked]).len(),
             1
         );
+        // A language with no alert's word is not asked for one, and is still
+        // asked for every label English quotes; one with a word is asked
+        // for it.
+        let english = "off = Off\nhelp = Choose \"Off\". A \"blocked\" alert.\n";
+        let portuguese = "off = Nenhuma\nhelp = Escolha “Nenhuma”. Um aviso de bloqueio.\n";
+        assert!(dropped_quotes(&[english], Locale::PtBr, &[portuguese]).is_empty());
+        let bare = "off = Nenhuma\nhelp = Escolha Nenhuma. Um aviso de bloqueio.\n";
+        assert_eq!(dropped_quotes(&[english], Locale::PtBr, &[bare]).len(), 1);
+        let spanish = "off = Ninguna\nhelp = Elija “Ninguna”. Algo bloqueado.\n";
+        assert_eq!(dropped_quotes(&[english], Locale::Es, &[spanish]).len(), 1);
     }
 
     /// The two set-up sentences that quote the macOS alert's word.
@@ -3799,11 +3769,17 @@ mod tests {
             2
         );
         assert_eq!(alert_problems(&with_word, &BTreeMap::new()).len(), 2);
+        assert_eq!(
+            alert_problems(&with_word, &sentences("A \"blocked\" \"alert.")).len(),
+            2
+        );
     }
 
     /// Each file of `files` (its name and its text) that holds a narrow
-    /// no-break space (U+202F), which Apple writes before French marks and
-    /// which the window's typeface may not draw.
+    /// no-break space (U+202F), which Apple writes before French marks: the
+    /// window's line breaker takes it for whitespace and may break a line
+    /// there, unlike U+00A0, so a line could begin with a closing mark or a
+    /// colon.
     fn narrow_space_problems(files: &[(String, String)]) -> Vec<String> {
         files
             .iter()
@@ -3826,7 +3802,7 @@ mod tests {
             })
             .collect();
         assert!(
-            files.len() >= Locale::SHIPPED.len(),
+            files.len() >= Locale::SHIPPED.len() * 11,
             "{} files",
             files.len()
         );
