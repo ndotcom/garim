@@ -1065,7 +1065,9 @@ period of a second.
 
 **Not satisfiable by a stale or foreign table.** A table whose beat
 never changes gives no proof: its reader delivers nothing for the limit
-and then "Garim is not running". A program running as the user that
+and then "Garim is not running". [2026-12-28: by the amendment of that
+day a stall of more than a second in that reader's own steps after its
+first look gives one allowance of the neutral frame (the gap sign).] A program running as the user that
 fakes a table with a moving beat gets a reader to show the neutral frame
 for at most one allowance in a run where it would have said "not
 running"; no picture is involved and nothing is started. [2026-12-28: by the
@@ -1104,6 +1106,11 @@ sign (its limit (g)); still no camera frame and nothing started.]
   host's covered output) can stay up to the limit plus one tick longer.
 - A host that beats and never opens a camera shows the neutral frame for
   the allowance and then "Garim is not running" while Garim runs.
+  [2026-12-28: and again for 10 s after a wake, and for as long as a
+  consumer blocks for more than a second in every call (the amendment of
+  that day, limits (a) and (g)); seen in the guest that day: the neutral
+  frame for 10.0 s, then the picture, while Garim's window said that no
+  camera is connected.]
 
 **Precedents.** Virtual cameras that hold a frame back wait inside their
 fill and then deliver, and only for a sender that exists: softcam waits
