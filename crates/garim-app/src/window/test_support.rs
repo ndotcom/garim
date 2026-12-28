@@ -9,6 +9,7 @@ use egui::{
     ColorImage, Event, OutputCommand, Pos2, RawInput, Rect, Shape, TextureId, Ui, pos2, vec2,
 };
 
+use crate::scan::{lex, without_test_items};
 use crate::theme::{self, tokens};
 
 /// A context with Garim's theme and fonts, as the window installs them.
@@ -198,6 +199,38 @@ pub(crate) fn code_above_the_test_module(source: &str) -> String {
     lines[..module.unwrap_or(lines.len())].join("\n")
 }
 
+/// `source`'s product code as text: comments are gone (each leaves a
+/// space) and each item marked exactly `#[cfg(test)]` is gone wherever it
+/// stands (the repository's scanner); what the scanner cannot measure
+/// stays and is read as product code. That makes a guard that forbids a
+/// call stricter; for a guard that requires one, a test item the scanner
+/// could not measure could supply the needle, which the guards' sentinels
+/// (a name only the file's test module holds must be absent) refuse. Line
+/// breaks are kept, CRLF read as LF.
+fn product_code(source: &str) -> String {
+    without_test_items(&lex(source))
+        .iter()
+        .map(|&(c, _)| c)
+        .collect()
+}
+
+/// [`product_code`] with every whitespace character removed, also inside
+/// string literals: the form the needles of the source-text guards are
+/// written in. The result holds no `#[cfg(test)]` outside string literals.
+pub(crate) fn product_compact(source: &str) -> String {
+    product_code(source)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+/// [`product_code`] by lines, for the guards that read lines (a block
+/// comment spanning lines collapses into one). The lines hold no
+/// `#[cfg(test)]` outside string literals.
+pub(crate) fn product_lines(source: &str) -> Vec<String> {
+    product_code(source).lines().map(str::to_owned).collect()
+}
+
 /// Whether `word` appears in `text` as a whole identifier.
 pub(crate) fn names(text: &str, word: &str) -> bool {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
@@ -256,5 +289,43 @@ mod tests {
         assert_eq!(painted_texts(&tree, "Blue").len(), 1);
         assert_eq!(painted_texts(&tree, "Blu").len(), 1);
         assert!(painted_texts(&tree, "Bl").is_empty());
+    }
+
+    /// A source with a test item in its middle; the fixtures stand in this
+    /// test module, so no walker reads them as product code.
+    const PAST_A_TEST_ITEM: &str =
+        "fn a() {}\n#[cfg(test)]\nfn t() { hidden(); }\nfn late() { wanted(\"a  b\"); }";
+
+    #[test]
+    fn product_compact_reads_past_a_test_item() {
+        let text = product_compact(PAST_A_TEST_ITEM);
+        assert!(text.contains("fna(){}"), "{text}");
+        assert!(text.contains("wanted(\"ab\");"), "{text}");
+        assert!(!text.contains("hidden"), "{text}");
+        assert!(!text.contains("#[cfg(test)]"), "{text}");
+    }
+
+    /// A literal holding `//` or the test marker is text, not a comment or
+    /// the start of test code.
+    #[test]
+    fn product_compact_keeps_a_string_holding_a_comment_marker() {
+        let source = "let u = \"https://x//y\"; after();\nlet m = \"#[cfg(test)]\"; later();";
+        let text = product_compact(source);
+        assert!(text.contains("\"https://x//y\""), "{text}");
+        assert!(text.contains("after();"), "{text}");
+        assert!(text.contains("later();"), "{text}");
+    }
+
+    #[test]
+    fn product_lines_reads_past_a_test_item_by_lines() {
+        let lines = product_lines(PAST_A_TEST_ITEM);
+        assert!(
+            lines.iter().any(|line| line.starts_with("fn late() {")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("hidden")),
+            "{lines:?}"
+        );
     }
 }
