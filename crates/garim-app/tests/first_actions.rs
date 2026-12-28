@@ -348,10 +348,14 @@ fn a_changed_segmenter_model_fails_the_self_check() {
     assert!(!stderr.contains(test), "a path in the log: {stderr}");
 }
 
-/// The line `id` of `start.ftl` in English and in Korean: the child's
-/// locale under an empty environment is not known for certain.
-fn start_line(id: &str) -> [String; 2] {
-    [Locale::En, Locale::Ko].map(|locale| Strings::new(locale).label(id))
+/// The line `id` of `start.ftl` in every shipped language: the child's
+/// locale under an empty environment is not known for certain (on macOS it
+/// follows the user's preferred languages, which an emptied environment
+/// does not change), so any shipped language may be the one it writes in.
+fn start_line(id: &str) -> Vec<String> {
+    Locale::SHIPPED
+        .map(|locale| Strings::new(locale).label(id))
+        .to_vec()
 }
 
 /// How many lines of `stderr` are exactly the start line `id`, in either

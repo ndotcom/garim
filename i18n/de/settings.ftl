@@ -35,7 +35,7 @@ settings-blur-detail = Wenn kein Gesicht gefunden wird, wird das ganze Bild star
 # draft (face-lost lines): not yet confirmed by the maintainer
 settings-cover-detail = Wenn kein Gesicht gefunden wird, wird das ganze Bild schwarz.
 # draft (F3): not yet confirmed by the maintainer
-settings-freeze-detail = Wenn das Gesicht nicht abgedeckt werden kann, etwa wenn Sie sich weit zur Seite drehen, bleibt das Bild bei der letzten Szene stehen, in der es abgedeckt war.
+settings-freeze-detail = Lässt sich das Gesicht nicht abdecken, etwa bei starker Seitendrehung, hält das Bild bei der letzten abgedeckten Szene an.
 # draft (A4-6): not yet confirmed by the maintainer
 settings-as-is-detail = Auch wenn kein Gesicht gefunden wird, wird das Bild unverändert und ohne Abdeckung gesendet.
 # draft (A4-6): not yet confirmed by the maintainer

@@ -634,7 +634,8 @@ fn long_name() -> String {
 }
 
 /// `short`'s two names in `locale`: development tool text, not the
-/// product's strings, so not in the translations.
+/// product's strings, so not in the translations. Korean has its own
+/// names; every other language, German included, shows the English ones.
 fn short_names(locale: Locale) -> [&'static str; 2] {
     match locale {
         Locale::Ko => ["USB 카메라", "내장 카메라"],

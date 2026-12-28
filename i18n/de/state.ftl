@@ -102,7 +102,7 @@ state-strip-own-covers-little = Ihr Bild deckt das Gesicht nicht ganz ab
 # draft (M6): not yet confirmed by the maintainer
 state-strip-as-is-not-sent = Kein Gesicht gefunden. Mit der aktuellen Einstellung würde das Bild unverändert gesendet
 # draft (M6): not yet confirmed by the maintainer
-state-strip-as-is-last-sent = Garim hat angehalten. Die Meeting-App zeigt möglicherweise noch Ihr letztes Bild, mit nicht abgedecktem Gesicht
+state-strip-as-is-last-sent = Garim hat angehalten. Die Meeting-App zeigt vielleicht noch Ihr letztes Bild, Gesicht ohne Abdeckung
 # draft (covering off): not yet confirmed by the maintainer
 state-strip-not-covering-sent = Die Abdeckung steht auf „Aus“, daher werden Gesichter ohne Abdeckung gesendet
 # draft (covering off): not yet confirmed by the maintainer
@@ -166,8 +166,8 @@ state-panel-permission-body =
 # draft (M6): not yet confirmed by the maintainer
 state-action-open-camera-settings = Kameraeinstellungen öffnen
 # draft (M6): not yet confirmed by the maintainer
-state-action-how-to-switch = So wechseln Sie
+state-action-how-to-switch = Anleitung
 # draft (A4-7): not yet confirmed by the maintainer
 state-action-try-again = Erneut versuchen
 # draft (camera picker): not yet confirmed by the maintainer
-state-action-choose-camera = Kamera auswählen
+state-action-choose-camera = Kamera wählen

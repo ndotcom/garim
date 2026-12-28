@@ -471,9 +471,12 @@ fn every_combination() -> Vec<UserSettings> {
 #[test]
 fn every_value_round_trips() {
     // Every combination through the file's text form, in memory: a save
-    // syncs to disk, which for all 81648 takes minutes on macOS.
+    // syncs to disk, which for all of them takes minutes on macOS.
     let all = every_combination();
-    assert_eq!(all.len(), 3 * 6 * 3 * 7 * 4 * 3 * 3 * 3 * 2);
+    assert_eq!(
+        all.len(),
+        3 * 6 * 3 * 7 * 4 * 3 * 3 * ALL_LANGUAGES.len() * 2
+    );
     for settings in all {
         assert_eq!(settings_from(&text_form(&settings)), settings);
     }

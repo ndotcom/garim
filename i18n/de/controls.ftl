@@ -81,11 +81,11 @@ controls-background = Hintergrund
 # draft (background): not yet confirmed by the maintainer
 controls-background-none = Unverändert
 # draft (background): not yet confirmed by the maintainer
-controls-background-blur = Weichzeichnen
+controls-background-blur = Unscharf
 # draft (background): not yet confirmed by the maintainer
 controls-background-image = Bild
 # draft (background): not yet confirmed by the maintainer
-controls-background-unavailable = Installationsproblem. Installieren Sie Garim erneut.
+controls-background-unavailable = Installationsproblem. Garim neu installieren.
 # draft (background): not yet confirmed by the maintainer
 controls-background-unavailable-detail = Eine Datei, die der Hintergrundeffekt braucht, fehlt oder ist beschädigt. Installieren Sie Garim erneut.
 # draft (picker): not yet confirmed by the maintainer
