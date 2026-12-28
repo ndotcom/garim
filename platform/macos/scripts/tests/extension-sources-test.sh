@@ -199,7 +199,10 @@ count_lines() {
 # counted in spaces, as check_start_post counts it.
 body_of() {
     local line lead text n=0 inside=0 indent=0
-    while IFS= read -r line; do
+    # Read from the file itself, as listed_sources does: a writer feeding
+    # this loop through a pipe would be left writing after the break below.
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
         n=$((n + 1))
         lead=${line%%[![:space:]]*}
         text=${line#"$lead"}
@@ -210,7 +213,7 @@ body_of() {
         fi
         [[ -z $text || ${#lead} -gt $indent ]] || break
         printf '%s:%s\n' "$n" "$text"
-    done < <(lines_of "$1")
+    done <"$1"
 }
 
 # check_tick_reading <root> <stream file>: the tick takes `now` and the sleep
@@ -758,12 +761,16 @@ run_check "$target"
 verdict crlf_hit_is_found_and_printed_without_the_cr 1 'CameraExtension/main.swift:3: let x = pid' \
     "!$(printf '\r')"
 
-# About 200 comment lines of about 1 KB after the list, more than a pipe's
-# buffer, read with SIGPIPE ignored as a CI runner may: a reader that stops
-# at the list's end must leave no writer printing "write error" lines.
+# About 200 lines of about 1 KB after the list, and as comment lines after
+# the two Swift files' functions, more than a pipe's buffer, read with
+# SIGPIPE ignored as a CI runner may: a reader that stops at the list's end
+# or at a body's end must leave no writer printing "write error" lines.
 fresh a_reader_that_stops_early_leaves_no_broken_pipe
 filler=$(printf '%01000d' 0)
 for ((i = 0; i < 200; i++)); do printf '# filler %s %s\n' "$i" "$filler"; done >>"$target/CMakeLists.txt"
+for file in StreamSource.swift SinkStreamSource.swift; do
+    for ((i = 0; i < 200; i++)); do printf '// filler %s %s\n' "$i" "$filler"; done >>"$target/CameraExtension/$file"
+done
 status=0
 out=$( (trap '' PIPE; check_target "$target") 2>&1 ) || status=$?
 verdict a_reader_that_stops_early_leaves_no_broken_pipe 0 '!write error'
