@@ -276,6 +276,13 @@ own after the first installer, and the hands-on rows in a fresh guest (the pages
 both languages; the elevation prompt; SmartScreen; Smart App Control; a
 machine that never had Visual Studio; a second account).
 
+Added 2026-12-23 (#941): Setup's refusal of a computer it does not support
+is said in Garim's own sentence, one per Setup, naming the Windows and the
+processor it needs. (Inno Setup shows one message for a processor it does
+not allow and for a Windows under its minimum, worded about "the version
+of Windows"; each Setup overrides it. Worded by the UI and Windows lanes;
+entered by the coordinator; wording to be reviewed by the maintainer.)
+
 ## Pros and Cons of the Options
 
 - **NSIS**: zlib licence; used by OBS and Tauri apps; but not on `windows-latest`, no ARM64 stub, and registration of 64-bit DLLs, in-use handling and the uninstall entry are all by hand.

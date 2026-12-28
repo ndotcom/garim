@@ -19,12 +19,23 @@ that weakens one needs an ADR and explicit user approval.
   which a confirmed face is next detected (a confirmed face that is only
   held or remembered does not end it); a record keeps this from its
   making for as long as it lives, and a capture silence does not give
-  it to a record made before it. A detected face that
+  it to a record made before it. A face has a record only from its
+  first detection scoring 0.45 or more: a detection under 0.45 that
+  continues no face with a record has none and does not count, inside
+  the exemption too, for as long as its detections stay under 0.45;
+  once a detection of it reaches 0.45 its earlier detections count
+  towards its confirmation; wherever these rules speak of a face that
+  does not count being bare in a frame (beside a covered face, in the
+  standing picture, in a frame a late loop sends again), such a
+  detection is one (ADR-0004's amendment of 2026-12-27;
+  maintainer, 2026-12-27; wording to be reviewed). A detected face that
   does not count is treated as not in the picture: it gets no cover
   region, no held region when it is missed, and it is not a found or
   held face for the policy's decision, except that inside the start-up
   wait it ends the wait's neutral frame: the frame goes to the
-  face-lost setting; it is still tracked, and is
+  face-lost setting (a detection under 0.45 that continues no face
+  with a record does the same, though it has no record; maintainer,
+  2026-12-27; wording to be reviewed); it is still tracked, and is
   covered from the frame in which it comes to count. (ADR-0004's second
   amendment of 2026-12-20; maintainer, that day; wording to be reviewed
   by the maintainer.) Under the health-mask
@@ -137,7 +148,11 @@ that weakens one needs an ADR and explicit user approval.
   (ADR-0004, amendment of 2026-12-05).
   A frame drawn while a face that does not count is alive (detected in
   that frame, or missed and within its grace period) is never the frame
-  held still (ADR-0004's amendments of 2026-12-20).
+  held still (ADR-0004's amendments of 2026-12-20), nor is one drawn
+  within one grace period of capture time (inclusive) after a frame in
+  which a detection under 0.45 continued no face with a record
+  (ADR-0004's amendment of 2026-12-27; maintainer, 2026-12-27; wording
+  to be reviewed).
   The standing picture (the health-mask style only; ADR-0004's
   amendment of 2026-12-05): while a face that was shown masked a moment
   ago has a mask that cannot be trusted, the output may stand on an
@@ -205,8 +220,15 @@ that weakens one needs an ADR and explicit user approval.
   picture, until its mask passes the start check; while no face is
   found the output is the face-lost setting's (under `NoPerson` the
   scene passes through with the background effect). Only the strip under
-  the picture in Garim's window says so, after one second and while
-  the window shows the picture; the row and the tray do not, and on
+  the picture in Garim's window says so, once such a face has shown for
+  one second in all (showings less than ten seconds apart are summed),
+  and for up to one second after it last showed, while the window shows
+  the picture (until 2026-12-25 "after one second": a face shown in runs
+  shorter than a second, a second or more apart, was then never said;
+  the strip now says so earlier and never later; with #963; the
+  maintainer, 2026-12-25, shown both sentences and asked whether the
+  rule's sentence may be changed so: "응"; entered by the coordinator;
+  wording to be reviewed by them); the row and the tray do not, and on
   Windows the rule for a window that is not shown does not replace it
   (ADR-0004's amendment of 2026-12-21; maintainer, 2026-12-21: "ㄷ",
   "라", and, asked "이 규칙과 위의 대가로 병합해도 됩니까?", "1. 응";
@@ -223,15 +245,33 @@ that weakens one needs an ADR and explicit user approval.
   a surface which says so is visible (a new tray icon sits in the
   notification area's overflow by default on Windows 11) (the
   maintainer, 2026-12-09: "네 생각대로 해", to the coordinator's
-  proposal; not built at this writing [2026-12-21: built by #874 except
-  the clause on the tray's presence; the paragraph below]: a condition of merging the
+  proposal; not built at this writing [built by #874, and the clause on the
+  tray's presence by #952; the paragraph below]: a condition of merging the
   Windows tray's presence and reader demand on Windows; wording to be
   reviewed by them). (Entered by the coordinator on 2026-12-09 on the
   maintainer's word of 2026-12-09; wording to be reviewed by them.)
   On Windows a loop sends no bare face by a setting while Garim's
   window is not shown: "show as is" is replaced by the strong blur and
-  covering off (비활성) by on for that time, and the user's settings
-  return with the first drawn pass that counts (#874). "Not shown" is
+  covering off (비활성) by on for that time. The same while the tray's
+  icon is not known to be in the notification area: Garim has no tray
+  icon, the system refused to show it, or the newest check of it was
+  refused; and from Garim's start until the window has first said the
+  icon is there. (On Windows the tray reports its presence since
+  #618: until then it was never known and the two settings were never
+  in force there.) An icon in the notification area's overflow counts as
+  there, seen or not; a window covered by other windows with such an icon is not
+  gated (#952). The user's settings return with the first drawn pass
+  that counts while the tray's icon is there; for a window that is
+  shown, at the pass in which the icon is found there again (#874,
+  #952). Whether the tray's icon is there is what the window tells the
+  keeper, once per pass, from a check made at most every 250 ms. While
+  the system's shell does not answer, that check blocks the interface
+  thread: nothing is handed until it returns (by the shell's own
+  timeout, about 7 seconds by an analysis of the call, not measured),
+  and at most until the stall bound and the keeper's next turn, as for
+  a window that stopped drawing (a limit the maintainer accepted on
+  2026-12-24, asked in plain words: "응 받아들임"; entered by the
+  coordinator; wording to be reviewed by them). "Not shown" is
   what the keeper decides (ADR-0012): the window is minimised, the
   session is locked, it draws no preview (a screen other than the main
   one or the picker, a set-up step, or while Garim is being launched),
@@ -374,6 +414,11 @@ that weakens one needs an ADR and explicit user approval.
   held or remembered region) is not covered
   until it counts, at least 0.3 seconds and three detections later; one
   detected only now and then may not count for as long as that lasts; a
+  real face whose detections all score under 0.45 does not count for
+  as long as that lasts, after a start too (where it was covered at
+  once until 2026-12-27): alone, the frame is the face-lost setting's;
+  beside a covered face, it is bare (maintainer, 2026-12-27; wording to
+  be reviewed); a
   frame that shows such a face may be sent again by a late output loop
   for up to a second and, under 마스크, may be the standing picture for
   up to 11 seconds, also after that face has come to count (ADR-0004's
@@ -425,6 +470,14 @@ that weakens one needs an ADR and explicit user approval.
   replays clips prints it; shown to the maintainer in plain words and
   approved on 2026-12-20: "응"; entered by the coordinator on
   2026-12-19; wording to be reviewed by them).
+- The tracker keeps, for detections under 0.45 that continue no
+  reported track, at most 32 tentative tracks (a box, a score, times, a
+  run count, and the detector's five points of the last detection until
+  the next frame), with no id; dropped on its error, on a new capture
+  generation, after one second unseen, or as the one seen longest ago;
+  never logged, written or compared with anything beyond the box
+  matching every track has (ADR-0004's amendment of 2026-12-27;
+  maintainer, 2026-12-27; wording to be reviewed).
 - The freeze of ADR-0004's amendment keeps one covered output frame in
   memory for re-sending, dropped in another capture generation and
   never logged or written.
@@ -442,8 +495,12 @@ that weakens one needs an ADR and explicit user approval.
   (maintainer, 2026-12-21; wording to be reviewed).
 - Which faces count keeps, per face record, one bit (whether it was
   made while the exemption was open) and, per run of the policy, one
-  flag (whether the exemption is open); bits only, no geometry; the
-  bit goes with the record, and both are cleared with the run
+  flag (whether the exemption is open) and one capture time (the
+  latest frame in which a detection under 0.45 continued no face with
+  a record; kept through a capture silence, covering switched off and
+  a change of style; maintainer, 2026-12-27; wording to be reviewed);
+  bits and a time only, no geometry; the
+  bit goes with the record, and all are cleared with the run
   (ADR-0004's second amendment of 2026-12-20; maintainer, that day;
   wording to be reviewed by the maintainer); and, in the policy, the
   ids of at most 32 tracks that took confirmation by place (from a
@@ -496,7 +553,11 @@ that weakens one needs an ADR and explicit user approval.
   "오케이"). A check is one request for the signed release file; it
   carries nothing about the user or the machine, and nothing is stored
   about when it was made, so under those conditions every start of
-  Garim asks once, 30 seconds in. One more kind of request, on macOS
+  Garim asks once, 30 seconds in. A start that a camera reader
+  caused (macOS; ADR-0012's amendment of 2026-12-27) asks nothing and
+  fetches nothing while its window has never been opened by the user;
+  about 30 seconds after the user first opens the window it asks once,
+  as any start does 30 seconds in (entered by the coordinator on 2026-12-28 on the maintainer's word of 2026-12-27, "최대한 다 구현하고 공개"; wording to be reviewed by them). One more kind of request, on macOS
   and on Windows (there the file is the Setup of the build's own
   target; #882), and only on the user's press of 지금 설치: the updater
   fetches the update file that a signature-verified release file named,
@@ -662,6 +723,20 @@ that weakens one needs an ADR and explicit user approval.
   face under "show as is"); they are scratch (`engineering.md`,
   "Development with a real camera") and never enter the repository. The
   product itself writes no frame, as before.
+  A second development tool may write a picture, on another ground
+  (entered by the coordinator on 2026-12-28 for #1045, on the
+  maintainer's word of that day to rebuild the README with screenshots;
+  wording to be reviewed by them): the example `fake_video`, never
+  packaged, opens no camera (its video is generated, or a still picture
+  its user names on the command line), and with `--shot <path>` it
+  writes ONE picture of its own window as a PNG: only when its user
+  names the path, outside any git work tree, created and never
+  overwritten, refused before a window opens. What it writes is the
+  window as drawn, with the preview it shows; it is how the documents'
+  pictures are made (`licensing.md`, "Pictures in documents"). The
+  window's code hands the pixels to a callback that only that example
+  sets; `main.rs` sets none and a source-text test holds that. The
+  product writes no picture of its window or of a frame, as before.
 - `tracing` only: no `println!`/`dbg!` in library crates; never log pixels.
 
 ## Review checklist (used by the privacy-reviewer subagent)
@@ -683,7 +758,9 @@ that weakens one needs an ADR and explicit user approval.
    kept for the freeze (it must not), and is the blur back after every
    cause that drops the hold? (maintainer, 2026-12-21; wording to be
    reviewed) Can a frame drawn while a face that
-   did not count was alive (detected, or missed within its grace) be
+   did not count was alive (detected, or missed within its grace), or
+   one within one grace period after a frame with a detection under
+   0.45 that continued no face with a record, be
    kept for the freeze (it must not)?
 2. Does any new dependency open an IP socket, use local IPC outside the
    forms ADR-0010 names, or open files outside the config dir? (The
@@ -723,8 +800,9 @@ that weakens one needs an ADR and explicit user approval.
    as it was shown to them; the clause on a listing that fails was added
    after, as a precision the privacy reviewer found, and removes nothing
    more). It does so at a start that has taken the one-instance lock and
-   opens the window (the only such start today; a start with no window,
-   when one is built, sweeps too), and only when its program runs from
+   opens the window; a start that a camera reader caused has no window
+   and does not sweep until the user first opens its window, and sweeps
+   once then, before any act of the update (entered by the coordinator on 2026-12-28 on the maintainer's word of 2026-12-27, "최대한 다 구현하고 공개"; wording to be reviewed by them), and only when its program runs from
    `/Applications/Garim.app`. It deletes there: an entry named `new`,
    `old` or `refused` (in any ASCII letter case): a directory with
    everything under it, anything that is not a directory by itself (a

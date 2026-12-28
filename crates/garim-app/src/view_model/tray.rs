@@ -339,10 +339,14 @@ mod tests {
             camera_outdated: false,
             mask_note: None,
             background_note: None,
+            background_note_leads: false,
             guide: false,
             cannot_update: false,
+            update_not_installed: false,
             own_note: None,
             update_notice: None,
+            replaced: crate::keeper::Replaced::default(),
+            tray_unconfirmed: false,
         }
     }
 
@@ -873,13 +877,20 @@ mod tests {
                 camera_outdated: false,
                 mask_note: None,
                 background_note: pick(&notes, &mut i),
+                // The window's strip only, which the tray never reads:
+                // fixed, so the sweep does not double.
+                background_note_leads: false,
                 guide: pick(&[false, true], &mut i),
                 // The window's strip only, which the tray never reads
-                // (`the_tray_never_shows_the_cannot_update_strip`): fixed,
+                // (`the_tray_never_shows_the_cannot_update_strip`,
+                // `the_tray_never_shows_the_not_installed_strip`): fixed,
                 // so the sweep does not double.
                 cannot_update: false,
+                update_not_installed: false,
                 own_note: None,
                 update_notice: None,
+                replaced: crate::keeper::Replaced::default(),
+                tray_unconfirmed: false,
             };
             (facts, pick(&[false, true], &mut i))
         })
@@ -890,22 +901,22 @@ mod tests {
 
     #[test]
     fn only_covered_rows_get_the_solid_mask_published_none() {
-        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[0], 559_872, 4_800);
+        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[0], 1_679_616, 9_600);
     }
 
     #[test]
     fn only_covered_rows_get_the_solid_mask_published_covered() {
-        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[1], 559_872, 4_800);
+        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[1], 1_679_616, 9_600);
     }
 
     #[test]
     fn only_covered_rows_get_the_solid_mask_published_as_is() {
-        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[2], 559_872, 0);
+        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[2], 1_679_616, 0);
     }
 
     #[test]
     fn only_covered_rows_get_the_solid_mask_published_not_covering() {
-        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[3], 559_872, 0);
+        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[3], 1_679_616, 0);
     }
 
     /// The check of the four tests above over the inputs whose published
@@ -923,7 +934,7 @@ mod tests {
             assert_eq!(input.published, published, "{input:?}");
             walked += 1;
             let live = input.liveness == Liveness::Live && !input.start_failed;
-            if !wanted || !live || input.capture_error.is_some() {
+            if !wanted || !live {
                 continue;
             }
             let row = window_row(&input);

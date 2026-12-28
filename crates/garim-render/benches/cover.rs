@@ -657,7 +657,23 @@ fn composite(c: &mut Criterion) {
             });
         }
     }
+    tile_weights(&mut group);
     group.finish();
+}
+
+/// `composite/720p_tile_weights{,_square}`: the blur backdrop's tile
+/// weights filled from the soft-edged matte of either size, alone.
+fn tile_weights(group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>) {
+    use garim_render::hooks::{TileWeightsBench, soft_edge_matte, soft_edge_matte_square};
+    for (name, matte) in [
+        ("720p_tile_weights", soft_edge_matte()),
+        ("720p_tile_weights_square", soft_edge_matte_square()),
+    ] {
+        let mut tiles = TileWeightsBench::new(size()).unwrap();
+        group.bench_function(name, |b| {
+            b.iter(|| tiles.fill(black_box(&matte)).unwrap());
+        });
+    }
 }
 
 /// The synthetic artwork with the 1920x1080 picture fitted to 720p.

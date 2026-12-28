@@ -88,6 +88,9 @@ pub struct PreviewImage {
     /// The output thread's hint about the health-mask style's blur, as
     /// [`PreviewTap::offer`] was told.
     mask_hint: MaskHint,
+    /// A matte usable for the frame was offered to the compose and the
+    /// frame is not neutral, as [`PreviewTap::offer`] was told.
+    matte: bool,
     /// [`Shared::generation`] when the copy began.
     generation: u64,
 }
@@ -109,6 +112,7 @@ impl PreviewImage {
             policy: PolicyOutput::Neutral,
             stood: false,
             mask_hint: MaskHint::NoBlur,
+            matte: false,
             generation: 0,
         })
     }
@@ -133,6 +137,14 @@ impl PreviewImage {
     /// stood frame, a frame that fell back, and a blank picture.
     pub fn mask_hint(&self) -> MaskHint {
         self.mask_hint
+    }
+
+    /// Whether a matte usable for the frame this picture was copied from
+    /// was offered to its compose and the frame is not neutral. It does not
+    /// say the background was replaced (a whole-frame cover, a held or a
+    /// stood frame draws no composite). False for a blank picture.
+    pub fn matte(&self) -> bool {
+        self.matte
     }
 
     /// Dimensions, the loop's frame size.
@@ -238,8 +250,9 @@ impl PreviewTap {
     /// copy is not handed over and the next frame tries again. Never
     /// allocates, never fails; a frame of another size or format than the
     /// pair's is skipped. `hint` is the caller's hint for
-    /// [`PreviewImage::mask_hint`], kept with this frame's copy.
-    pub(super) fn offer(&mut self, frame: &OutputFrame<'_>, hint: MaskHint) {
+    /// [`PreviewImage::mask_hint`] and `matte` its fact for
+    /// [`PreviewImage::matte`], each kept with this frame's copy.
+    pub(super) fn offer(&mut self, frame: &OutputFrame<'_>, hint: MaskHint, matte: bool) {
         // The generation is read before `wanted`: a `want(false)` that lands
         // after this point leaves the copy with an older generation, which
         // `take` refuses.
@@ -250,6 +263,7 @@ impl PreviewTap {
         self.own.policy = frame.policy();
         self.own.stood = frame.stood();
         self.own.mask_hint = hint;
+        self.own.matte = matte;
         self.own.generation = generation;
         let mut slot = match self.shared.slot.try_lock() {
             Ok(slot) => slot,

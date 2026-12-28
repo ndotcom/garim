@@ -132,7 +132,9 @@ fn decode_nms(c: &mut Criterion) {
     group.finish();
 }
 
-fn faces(count: usize, shift: i32) -> Vec<Detection> {
+/// `count` detections scoring `score` on a grid of 8 columns, moved right by
+/// `shift`.
+fn faces(count: usize, shift: i32, score: f32) -> Vec<Detection> {
     let point = LandmarkPoint { x: 0, y: 0 };
     let landmarks = FaceLandmarks {
         right_eye: point,
@@ -150,7 +152,7 @@ fn faces(count: usize, shift: i32) -> Vec<Detection> {
                 width: 100,
                 height: 100,
             };
-            Detection::new(rect, 0.9, landmarks).unwrap()
+            Detection::new(rect, score, landmarks).unwrap()
         })
         .collect()
 }
@@ -158,12 +160,38 @@ fn faces(count: usize, shift: i32) -> Vec<Detection> {
 fn track_update(c: &mut Criterion) {
     let buffer = gradient(16, 16);
     let frames = [
-        faces(CoverPolicy::MAX_FACES, 0),
-        faces(CoverPolicy::MAX_FACES, 5),
+        faces(CoverPolicy::MAX_FACES, 0, 0.9),
+        faces(CoverPolicy::MAX_FACES, 5, 0.9),
     ];
     let mut tracker = FaceTracker::new();
     let mut millis = 0;
     c.bench_function("track_update/max_faces", |b| {
+        b.iter(|| {
+            millis += 33;
+            let stamp = buffer
+                .frame(fixed_generation(1), millis, at(millis))
+                .stamp();
+            let detections = &frames[(millis / 33 % 2) as usize];
+            black_box(tracker.update(stamp, detections).map(<[_]>::len))
+        })
+    });
+    // 32 reported and 32 tentative tracks, the tracker's bound, against 32
+    // detections that alternate between the two sets, so each frame
+    // associates 64 tracks and holds the set it missed.
+    let frames = [
+        faces(CoverPolicy::MAX_FACES, 0, 0.9),
+        faces(CoverPolicy::MAX_FACES, 3000, 0.35),
+    ];
+    let mut tracker = FaceTracker::new();
+    let mut millis = 0;
+    for detections in &frames {
+        millis += 33;
+        let stamp = buffer
+            .frame(fixed_generation(1), millis, at(millis))
+            .stamp();
+        assert_eq!(tracker.update(stamp, detections).map(<[_]>::len), Ok(32));
+    }
+    c.bench_function("track_update/max_faces_and_tentatives", |b| {
         b.iter(|| {
             millis += 33;
             let stamp = buffer

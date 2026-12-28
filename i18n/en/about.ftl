@@ -57,7 +57,9 @@ about-update-newer = A new version is available: { $version } ({ $date })
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-failed = Could not check
 # draft (ADR-0026): not yet confirmed by the maintainer
-about-update-releases = Open the releases page
+about-update-cannot-read = This Garim is too old to read the update details. See the releases page.
+# draft (ADR-0026): not yet confirmed by the maintainer
+about-update-releases = Releases page
 
 # The install of a newer version (ADR-0029): one line at a time in the
 # result line's place, and the button under it. Each line names the version
@@ -81,6 +83,8 @@ about-install-downloading = Downloading the new version: { $version }
 about-install-ready-automatic = The new version is downloaded: { $version }. When Garim's window is closed and no app is using the camera, Garim tries to install it.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready = The new version is downloaded: { $version }. Press Install now to install it.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready-at-opening = The new version is downloaded: { $version }. Press Install now to install it. Otherwise, when Garim's window is next opened and no program is using Garim Camera, Garim says so and then tries to install it.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready-held = The new version is downloaded: { $version }. It cannot be installed while an app is using the camera.
 # draft (ADR-0029): not yet confirmed by the maintainer

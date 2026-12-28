@@ -18,6 +18,19 @@ namespace garim {
 
 namespace {
 
+#include "not_running_picture.inc"
+
+static_assert(kPictureX % 2 == 0 && kPictureY % 2 == 0 &&
+              kPictureWidth % 2 == 0 && kPictureHeight % 2 == 0);
+static_assert(kPictureX >= 0 && kPictureY >= 0 &&
+              kPictureX + kPictureWidth <= kWidth &&
+              kPictureY + kPictureHeight <= kHeight);
+static_assert(sizeof(kPictureBgra) ==
+              static_cast<size_t>(kPictureWidth) * kPictureHeight * 4);
+
+constexpr PictureRegion kNotRunning{kPictureX, kPictureY, kPictureWidth,
+                                    kPictureHeight, kPictureBgra};
+
 constexpr size_t kLuma = static_cast<size_t>(kWidth) * kHeight;
 constexpr size_t kChromaWidth = kWidth / 2;
 constexpr size_t kChromaPlane = kChromaWidth * (kHeight / 2);
@@ -98,6 +111,61 @@ void convert_yuy2(const uint8_t *bgra, uint8_t *dst) noexcept {
   }
 }
 
+// Writes the conversion of `region`'s pixels at their place in the frame and
+// nothing else. The region's sides are even, so every 2x2 block and pixel
+// pair it covers lies wholly inside it and comes out as convert_bgra would
+// give it for the whole picture.
+void convert_region(Format format, const PictureRegion &region,
+                    uint8_t *dst) noexcept {
+  const size_t stride = static_cast<size_t>(region.width) * 4;
+  const size_t x0 = static_cast<size_t>(region.x);
+  const size_t y0 = static_cast<size_t>(region.y);
+  const size_t pairs = static_cast<size_t>(region.width) / 2;
+  if (format == Format::YUY2) {
+    for (size_t row = 0; row < static_cast<size_t>(region.height); ++row) {
+      const uint8_t *src = region.bgra + row * stride;
+      uint8_t *out = dst + (y0 + row) * kWidth * 2 + x0 * 2;
+      for (size_t p = 0; p < pairs; ++p) {
+        const uint8_t *a = src + 8 * p;
+        const uint8_t *b = a + 4;
+        const Rgb m = average2(a, b);
+        out[4 * p] = luma_at(a);
+        out[4 * p + 1] = cb_of(m.r, m.g, m.b);
+        out[4 * p + 2] = luma_at(b);
+        out[4 * p + 3] = cr_of(m.r, m.g, m.b);
+      }
+    }
+    return;
+  }
+  uint8_t *chroma = dst + kLuma;
+  for (size_t by = 0; by < static_cast<size_t>(region.height) / 2; ++by) {
+    const uint8_t *top = region.bgra + 2 * by * stride;
+    const uint8_t *bottom = top + stride;
+    uint8_t *y_top = dst + (y0 + 2 * by) * kWidth + x0;
+    uint8_t *y_bottom = y_top + kWidth;
+    const size_t cy = y0 / 2 + by;
+    for (size_t bx = 0; bx < pairs; ++bx) {
+      const uint8_t *a = top + 8 * bx;
+      const uint8_t *b = a + 4;
+      const uint8_t *c = bottom + 8 * bx;
+      const uint8_t *d = c + 4;
+      y_top[2 * bx] = luma_at(a);
+      y_top[2 * bx + 1] = luma_at(b);
+      y_bottom[2 * bx] = luma_at(c);
+      y_bottom[2 * bx + 1] = luma_at(d);
+      const Rgb m = average4(a, b, c, d);
+      const size_t cx = x0 / 2 + bx;
+      if (format == Format::NV12) {
+        chroma[cy * kWidth + 2 * cx] = cb_of(m.r, m.g, m.b);
+        chroma[cy * kWidth + 2 * cx + 1] = cr_of(m.r, m.g, m.b);
+      } else {
+        chroma[cy * kChromaWidth + cx] = cb_of(m.r, m.g, m.b);
+        chroma[kChromaPlane + cy * kChromaWidth + cx] = cr_of(m.r, m.g, m.b);
+      }
+    }
+  }
+}
+
 } // namespace
 
 uint8_t luma_of(int r, int g, int b) noexcept {
@@ -146,6 +214,13 @@ void fill_neutral(Format format, uint8_t *dst) noexcept {
     dst[kLuma + 2 * i] = cb;
     dst[kLuma + 2 * i + 1] = cr;
   }
+}
+
+const PictureRegion &not_running_region() noexcept { return kNotRunning; }
+
+void draw_not_running(Format format, uint8_t *dst) noexcept {
+  fill_neutral(format, dst);
+  convert_region(format, kNotRunning, dst);
 }
 
 } // namespace garim

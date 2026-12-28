@@ -2,11 +2,12 @@
 //
 // A minimal renderer for the probe and the unit tests: one input pin that
 // accepts the camera's three formats, tells each sample apart as the
-// neutral frame (either placeholder) or the test host's pattern (and then
-// reads its index), and keeps only counters and arrival intervals. No
-// frame is stored. Garim's own, because the SDK no longer ships qedit.h's
-// sample grabber; WebRTC and Chromium ship their own sinks for the same
-// reason.
+// neutral frame, the "Garim is not running" picture (byte for byte what
+// convert's draw_not_running writes for the format) or the test host's
+// pattern (and then reads its index), and keeps only counters and arrival
+// intervals. No frame is stored. Garim's own, because the SDK no longer ships
+// qedit.h's sample grabber; WebRTC and Chromium ship their own sinks for the
+// same reason.
 #pragma once
 
 #include "com_util.h"
@@ -116,14 +117,18 @@ struct FaultReport {
 struct SinkStats {
   uint64_t frames = 0;
   uint64_t size_bad = 0; // GetActualDataLength differs from biSizeImage
-  // Neither the neutral frame nor the host's pattern.
+  // None of the three: the neutral frame, the "not running" picture, the
+  // host's pattern.
   uint64_t picture_bad = 0;
   uint64_t placeholders = 0; // the neutral frame
+  uint64_t not_running = 0;  // the "Garim is not running" picture
+  // The "not running" picture after a host frame since the last reset.
+  uint64_t not_running_after_host = 0;
   uint64_t host_frames = 0;  // the host's pattern
   uint64_t host_indices = 0; // distinct indices among them
   uint64_t host_back = 0;    // an index lower than the one before
-  // Placeholders between two host frames (allowed only before the first and
-  // after the last).
+  // Neutral frames between two host frames (allowed only before the first
+  // and after the last).
   uint64_t placeholder_between = 0;
   // Media times (the filter's tick index) against the previous sample's end.
   uint64_t advanced = 0;
@@ -275,8 +280,10 @@ private:
   bool have_host_ = false;
   uint16_t last_host_index_ = 0;
   bool placeholder_after_host_ = false;
-  // The neutral frame in the connected format (size of the largest format).
+  // The neutral frame and the "not running" picture in the connected format
+  // (each the size of the largest format), made once at the connection.
   std::unique_ptr<uint8_t[]> neutral_;
+  std::unique_ptr<uint8_t[]> not_running_;
   LONGLONG previous_media_end_ = 0;
   REFERENCE_TIME previous_start_ = 0;
   int64_t previous_arrival_ = 0;

@@ -833,6 +833,7 @@ mod tests {
         for (id, text) in [
             ("settings-camera", "카메라"),
             ("settings-camera-default", "기본 카메라"),
+            ("settings-camera-unnamed", "이름 없는 카메라"),
             (
                 "settings-camera-note-in-use",
                 "지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요",
@@ -845,6 +846,7 @@ mod tests {
             "settings-camera-default",
             "settings-camera-default-named",
             "settings-camera-absent",
+            "settings-camera-unnamed",
             "settings-camera-note-in-use",
         ] {
             assert!(marked_camera_draft(EN_SETTINGS, id), "en {id}");
@@ -1264,7 +1266,7 @@ mod tests {
     /// so they are in no bundle the app loads and are held here alone.
     const EN_INSTALLER: &str = include_str!("../../../i18n/en/installer.ftl");
     const KO_INSTALLER: &str = include_str!("../../../i18n/ko/installer.ftl");
-    const INSTALLER_IDS: [&str; 24] = [
+    const INSTALLER_IDS: [&str; 26] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
         "installer-in-use-named",
@@ -1274,6 +1276,8 @@ mod tests {
         "installer-downgrade",
         "installer-wrong-directory",
         "installer-directory-not-safe",
+        "installer-needs-x64",
+        "installer-needs-arm64",
         "installer-registration-failed",
         "installer-settings-left",
         "installer-finished-open-from-start",
@@ -1340,7 +1344,9 @@ mod tests {
     /// maintainer's own story (`about-readme-2`, the README's text), and
     /// where it means a screen of Garim's window (`about-install-leaving`:
     /// "leaving this screen", 버전, stops the installation;
-    /// `state-strip-cannot-update`: "the 버전 screen of 설정"). A new
+    /// `state-strip-cannot-update`: "the 버전 screen of 설정";
+    /// `confirm-as-is-body-windows` and `help-bare-windows`: "a screen
+    /// opened from 설정"). A new
     /// 화면 fails here so that its author decides which it means. Every
     /// line that is not a comment counts for the message whose `id =` line
     /// came last, so continuation and variant lines count too; the total
@@ -1352,9 +1358,12 @@ mod tests {
         let expected = BTreeMap::from([
             ("about-install-leaving".to_owned(), 1),
             ("about-readme-2".to_owned(), 1),
+            ("confirm-as-is-body-windows".to_owned(), 1),
+            ("help-bare-windows".to_owned(), 1),
             ("help-blurred-1".to_owned(), 1),
             ("start-no-local-display".to_owned(), 2),
             ("state-strip-cannot-update".to_owned(), 1),
+            ("state-strip-update-not-installed".to_owned(), 1),
         ]);
         for ending in ["\n", "\r\n"] {
             let mut per_message: BTreeMap<String, usize> = BTreeMap::new();
@@ -1375,7 +1384,7 @@ mod tests {
                 }
             }
             assert_eq!(per_message, expected, "{ending:?}");
-            assert_eq!(total, 6, "{ending:?}");
+            assert_eq!(total, 9, "{ending:?}");
         }
     }
 
@@ -1462,6 +1471,51 @@ mod tests {
                     let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
                     assert_eq!(mark, Some(MARK), "{id} {tag} {ending:?}");
                 }
+            }
+        }
+    }
+
+    /// The sentence that an announced update was not installed, as written,
+    /// a draft in both languages with its mark on the line directly above
+    /// it. Read by lines from text with either line ending.
+    #[test]
+    fn the_not_installed_strip_is_the_draft_given() {
+        use crate::view_model::UPDATE_NOT_INSTALLED_STRIP_ID as ID;
+        const MARK: &str = "# draft (update on Windows): not yet confirmed by the maintainer";
+        assert!(STATE_IDS.contains(&ID));
+        assert_eq!(
+            Strings::new(Locale::En).label(ID),
+            "The update was not installed. Settings, then Version, says what to do"
+        );
+        assert_eq!(
+            Strings::new(Locale::Ko).label(ID),
+            "업데이트가 설치되지 않았어요. 설정의 버전 화면에서 방법을 볼 수 있어요"
+        );
+        for ending in ["\n", "\r\n"] {
+            for (tag, source) in [("en", EN_STATE), ("ko", KO_STATE)] {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                let lines: Vec<&str> = text.lines().collect();
+                let at = lines.iter().position(|line| scanned_id(line) == Some(ID));
+                let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                assert_eq!(mark, Some(MARK), "{tag} {ending:?}");
+            }
+        }
+    }
+
+    /// As the sibling's: the sentence names the way by the labels the
+    /// window shows, in both languages.
+    #[test]
+    fn the_not_installed_strip_names_the_settings_and_version_labels() {
+        use crate::view_model::UPDATE_NOT_INSTALLED_STRIP_ID;
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let strip = strings.label(UPDATE_NOT_INSTALLED_STRIP_ID);
+            for label in ["settings-title", "about-version"] {
+                let name = strings.label(label);
+                assert!(
+                    strip.contains(&name),
+                    "{locale:?} {label} {name:?}: {strip}"
+                );
             }
         }
     }
@@ -1666,6 +1720,54 @@ mod tests {
         }
     }
 
+    /// What the window says while a chosen setting is replaced because
+    /// Garim cannot confirm its tray icon, in Korean and English, every one
+    /// a draft marked on the line directly above it in both files. Read by
+    /// lines from text with either line ending, so a CRLF checkout reads the
+    /// same.
+    const TRAY_NOT_CONFIRMED_STRINGS: [(&str, &str, &str); 3] = [
+        (
+            "controls-off-note-not-in-effect",
+            "지금은 적용되지 않아요",
+            "Not in effect right now",
+        ),
+        (
+            "state-strip-off-not-in-effect-no-tray",
+            "가리는 방식이 비활성이지만, 가림 아이콘이 시스템 트레이에 있는지 확인되지 않는 동안에는 적용되지 않아요",
+            "Cover style is Off, but that isn't in effect while Garim can't confirm its icon is in the system tray",
+        ),
+        (
+            "state-strip-face-lost-blurred-no-tray",
+            "얼굴을 못 찾았어요. 가림 아이콘이 시스템 트레이에 있는지 확인되지 않는 동안에는 영상을 흐리게 해요",
+            "No face found. The picture stays blurred while Garim can't confirm its icon is in the system tray",
+        ),
+    ];
+
+    #[test]
+    fn the_tray_not_confirmed_strings_are_exact_and_their_drafts_marked() {
+        const MARK: &str = "# draft (tray not confirmed): not yet confirmed by the maintainer";
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in TRAY_NOT_CONFIRMED_STRINGS {
+            let (listed, files) = if STATE_IDS.contains(&id) {
+                (true, (EN_STATE, KO_STATE))
+            } else {
+                (CONTROLS_IDS.contains(&id), (EN_CONTROLS, KO_CONTROLS))
+            };
+            assert!(listed, "{id}");
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+            for ending in ["\n", "\r\n"] {
+                for (tag, source) in [("en", files.0), ("ko", files.1)] {
+                    let text = source.replace("\r\n", "\n").replace('\n', ending);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                    let above = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                    assert_eq!(above, Some(MARK), "{tag} {id} {ending:?}");
+                }
+            }
+        }
+    }
+
     /// The own picture's tile and links in Korean and English, every one a
     /// draft marked on the line directly above it in both files. Read by
     /// lines from text with either line ending, so a CRLF checkout reads the
@@ -1794,6 +1896,7 @@ mod tests {
                     "controls-background-change",
                     "controls-style-off",
                     "controls-off-note",
+                    "controls-off-note-not-in-effect",
                 ]
                 .contains(id);
             assert_eq!(marked_draft(KO_CONTROLS, id), draft_in_korean, "ko {id}");
@@ -1857,7 +1960,7 @@ mod tests {
     /// the update check's and the install's (ADR-0026's and ADR-0029's draft
     /// wording, and the line of a copy that cannot update itself) and the
     /// licences row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 45] = [
+    const KO_ABOUT_DRAFTS: [&str; 47] = [
         "about-update-check",
         "about-update-sentence",
         "about-update-sentence-automatic",
@@ -1867,6 +1970,7 @@ mod tests {
         "about-update-latest",
         UPDATE_NEWER_ID,
         "about-update-failed",
+        "about-update-cannot-read",
         "about-update-releases",
         "about-install-now",
         "about-install-not-this-mac",
@@ -1877,6 +1981,7 @@ mod tests {
         "about-install-downloading",
         "about-install-ready-automatic",
         "about-install-ready",
+        "about-install-ready-at-opening",
         "about-install-ready-held",
         "about-install-installing",
         "about-install-failed-again-automatic",
@@ -1940,6 +2045,10 @@ mod tests {
             (
                 "about-install-ready",
                 "새 버전을 받았어요: 0.2.0. 지금 설치를 누르면 설치해요.",
+            ),
+            (
+                "about-install-ready-at-opening",
+                "새 버전을 받았어요: 0.2.0. 지금 설치를 누르면 설치해요. 누르지 않아도 다음에 가림 창을 열 때 가림 카메라를 쓰는 프로그램이 없으면 가림이 알린 뒤 설치를 시도해요.",
             ),
             (
                 "about-install-ready-held",
@@ -2320,7 +2429,7 @@ mod tests {
         assert_eq!(listed, HELP_IDS.iter().copied().collect());
     }
 
-    const HELP_TEXT: [(&str, &str, &str); 29] = [
+    const HELP_TEXT: [(&str, &str, &str); 30] = [
         ("help-title", "도움말", "Help"),
         (
             "help-choose-title",
@@ -2421,6 +2530,11 @@ mod tests {
             "help-bare-off",
             "가리는 방식에서 '비활성'을 골랐다면, 얼굴을 가리지 않고 영상이 그대로 나가요.",
             "If \"Off\" is chosen as the cover style, the picture goes out with no face covered.",
+        ),
+        (
+            "help-bare-windows",
+            "가림 창을 최소화했거나, 닫아서 트레이에 둔 동안, 그리고 설정이나 도움말, 설정에서 연 화면을 띄워 둔 동안에는 '그대로 보여주기'와 '비활성'이 쓰이지 않아요. 그때는 곧 '비활성' 대신 얼굴을 가리고, '그대로 보여주기' 대신 '영상 전체를 흐리게 하기'가 쓰여요.",
+            "While Garim's window is minimised, is closed to the tray, or shows Settings, Help or a screen opened from Settings, \"Show as is\" and \"Off\" are not used. Soon faces are covered in place of \"Off\", and \"Blur the whole picture\" is used in place of \"Show as is\".",
         ),
         (
             "help-bare-later",
@@ -2530,6 +2644,85 @@ mod tests {
                 for part in KOREAN {
                     assert!(!line.contains(part), "{part}: {line}");
                 }
+            }
+        }
+    }
+
+    /// The sentence the confirmation adds after its body where "show as
+    /// is" is replaced while the window is not shown, in Korean and English.
+    const CONFIRM_NOT_SHOWN: [(Locale, &str); 2] = [
+        (
+            Locale::Ko,
+            "가림 창을 최소화했거나, 닫아서 트레이에 둔 동안, 그리고 설정이나 도움말, 설정에서 연 화면을 띄워 둔 동안에는 이 설정이 쓰이지 않아요. 그때는 곧 '영상 전체를 흐리게 하기'가 대신 쓰여요.",
+        ),
+        (
+            Locale::En,
+            "While Garim's window is minimised, is closed to the tray, or shows Settings, Help or a screen opened from Settings, this setting is not used: soon \"Blur the whole picture\" is used in its place.",
+        ),
+    ];
+
+    /// The confirmation's sentence for a system where "show as is" is
+    /// replaced while the window is not shown is the body as it stands, one
+    /// space, and one sentence more: the body's text is not copied, so it
+    /// cannot drift from the maintainer's, and a reference that did not
+    /// resolve would show here.
+    #[test]
+    fn confirm_as_is_body_windows_is_the_body_and_one_sentence() {
+        for (locale, sentence) in CONFIRM_NOT_SHOWN {
+            let strings = Strings::new(locale);
+            let body = strings.label("confirm-as-is-body");
+            let expected = format!("{body} {sentence}");
+            assert_eq!(
+                strings.label("confirm-as-is-body-windows"),
+                expected,
+                "{locale:?}"
+            );
+        }
+    }
+
+    /// The quoted pieces of `text` split at `quote`, in order.
+    fn quoted_pieces(text: &str, quote: char) -> Vec<&str> {
+        text.split(quote).skip(1).step_by(2).collect()
+    }
+
+    /// The labels the Windows sentences quote are the Settings strings they
+    /// name, in each language and in the sentences' order. The Korean
+    /// quotes with `'`, the English with `"`, as Help does.
+    #[test]
+    fn the_windows_sentences_quote_the_settings_labels() {
+        for (locale, quote) in [(Locale::Ko, '\''), (Locale::En, '"')] {
+            let strings = Strings::new(locale);
+            let text = strings.label("confirm-as-is-body-windows");
+            let expected = [strings.label("settings-face-lost-blur")];
+            assert_eq!(quoted_pieces(&text, quote), expected, "{locale:?}");
+            let (as_is, off, blur) = (
+                strings.label("settings-face-lost-as-is"),
+                strings.label("controls-style-off"),
+                strings.label("settings-face-lost-blur"),
+            );
+            let expected = match locale {
+                Locale::Ko => [&as_is, &off, &off, &as_is, &blur],
+                _ => [&as_is, &off, &off, &blur, &as_is],
+            };
+            let text = strings.label("help-bare-windows");
+            assert_eq!(quoted_pieces(&text, quote), expected, "{locale:?}");
+        }
+    }
+
+    /// The Windows sentences are drafts in both languages: the mark sits on
+    /// the line above each, read from text with either line ending.
+    #[test]
+    fn the_windows_sentences_are_drafts_in_both_languages() {
+        let messages = [
+            (EN_SETTINGS, "en", "confirm-as-is-body-windows"),
+            (KO_SETTINGS, "ko", "confirm-as-is-body-windows"),
+            (EN_HELP, "en", "help-bare-windows"),
+            (KO_HELP, "ko", "help-bare-windows"),
+        ];
+        for ending in ["\n", "\r\n"] {
+            for (source, tag, id) in messages {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                assert!(marked_draft(&text, id), "{tag} {id} {ending:?}");
             }
         }
     }

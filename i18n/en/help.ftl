@@ -48,6 +48,8 @@ help-bare-2 = If "Show as is" is chosen in Settings, the picture goes out uncove
 # draft (help): not yet confirmed by the maintainer
 help-bare-off = If "Off" is chosen as the cover style, the picture goes out with no face covered.
 # draft (help): not yet confirmed by the maintainer
+help-bare-windows = While Garim's window is minimised, is closed to the tray, or shows Settings, Help or a screen opened from Settings, "Show as is" and "Off" are not used. Soon faces are covered in place of "Off", and "Blur the whole picture" is used in place of "Show as is".
+# draft (help): not yet confirmed by the maintainer
 help-bare-later = When a face is already covered, a face that newly appears (someone who comes into the picture, or your own face after a quick move) may not be covered for a moment, until Garim has found it steadily. A face Garim finds only now and then may stay uncovered. Meanwhile Garim goes on saying that faces are covered.
 # draft (help): not yet confirmed by the maintainer
 help-show-title = Showing my face on purpose

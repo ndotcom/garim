@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use crate::frame::FrameStamp;
 
-/// How many frames of the capture sequence a matte may lag the frame it is
-/// used for whatever their capture times (ADR-0028, §3): a matte run on the
-/// frame before is always usable, as on a slow feed it is the newest there
-/// is. The first clause of [`Matte::usable_for`].
+/// How many frames of the capture sequence (frames handed over: a picture
+/// dropped before the hand-over has no number) a matte may lag the frame it
+/// is used for whatever their capture times (ADR-0028, §3): a matte run on
+/// the frame before is always usable, as on a slow feed it is the newest
+/// there is. The first clause of [`Matte::usable_for`].
 pub const MATTE_FRAME_BEFORE: u64 = 1;
 
 /// The capture time an older matte must be younger than (strictly) to be
@@ -25,7 +26,8 @@ pub const MATTE_FRAME_BEFORE: u64 = 1;
 /// amendment of 2026-12-20). The second clause of [`Matte::usable_for`].
 pub const MATTE_AGE_TIME: Duration = Duration::from_millis(200);
 
-/// How many frames of the capture sequence the second clause of
+/// How many frames of the capture sequence (frames handed over: a picture
+/// dropped before the hand-over has no number) the second clause of
 /// [`Matte::usable_for`] reaches back at most (ADR-0028, amendment of
 /// 2026-12-20): [`MATTE_AGE_TIME`] at 30 fps. Capture times are arrival
 /// times, so frames that arrive in a burst, or repeat a stamp, could make an

@@ -268,3 +268,65 @@ Sources with commits and lines:
 (sections 1 to 3 and 6). Amends ADR-0013; relates to ADR-0011, ADR-0015
 and ADR-0016. Not found: how Zoom or Snap Camera frame a mismatched
 camera (only forum threads).
+
+## Amendment, 2026-12-28: Windows: scaling by the reader's video processor, on a camera (#433, #1012)
+
+Entered by the coordinator from the Windows lane's draft and device rows; decided in that lane's plan and design (four and two red-team readings); wording to be reviewed by the maintainer.
+
+The paragraph above said the scaling was measured on synthetic files and not on a camera. On a
+camera (a Logitech C922 on Windows 11 build 26300, ARM64, 2026-12-27) it was refused at every
+size: with the reader's video processor enabled, a scaled output type set after the native type
+made the reader leave the chosen native type for another mode of the camera (Motion-JPEG
+640x480) and deliver that picture with bars at the size asked; the read-back of the native type
+refused the open, as it should. Three things are changed.
+
+1. The camera's mode is set through `IMFSourceReaderEx::SetNativeMediaType`, which sets the
+   type the source produces and adds no transform, and the scaled output type is set after it.
+   Measured on that camera at three sizes (reducing, covering and enlarging), the native type
+   stays the chosen one. Setting the native type as a current type first, as OpenCV's
+   Media Foundation backend does, holds only while the output keeps the native size.
+
+2. The processor's frame-rate conversion is switched off (`MF_XVP_DISABLE_FRC` on the chain's
+   video-processor transform, before the first sample is requested). By default the processor
+   converts the frame rate to the output type's: with the camera delivering 4.9 pictures a
+   second it handed out 30. A frame's capture time on Windows is its arrival (this ADR), which
+   is the time of a capture only while every sample the reader hands out is one picture the
+   camera took. Conversion off is the condition of that; an open in which the processor cannot
+   be found or refuses the attribute is refused.
+
+3. Under scaling, a type change reported by the reader (the native or the current type) ends
+   the session with the capture error "format not offered", and the sample that reports it is
+   not handed on. The processor was asked for one conversion and checked once at the open; a
+   changed type is a camera mode or a chain that was not checked. The loop sends the neutral
+   frame; the session is not reopened by itself: the window's camera row offers the retry.
+   Without scaling a type change is followed as before.
+
+Limits, stated: one camera and one Windows build were measured. A Motion-JPEG native type under
+scaling runs the same calls and was not measured (the camera offered NV12 at every size); a
+session of that kind that reports a type change after its open is ended by rule 3. A chain the
+reader rebuilds without reporting a type change would not be seen. No test on the build
+machines can tell the native call from the earlier one or conversion on from off (a file has
+one type); the device measurements are the evidence. On that camera, through Garim's own open
+path at the merged change (2026-12-28): outputs of 1000x562, 1280x800, 1280x960 and 2560x1440
+opened on the native modes 1024x576 and 1920x1080 (before: refused, 48 of 48); 300 frames in
+9.94 to 9.97 seconds, as the native control; forty opens with no type change reported; under
+long exposure 60 or 61 frames in 12 seconds at every scaled size against 59 or 60 for the
+control; ten minutes of streaming at 1000x562 (18000 frames) and at 2560x1440 (18005 frames)
+with nothing dropped and no session lost. A chain the reader rebuilds without reporting a type
+change is not seen and would convert the frame rate again; the cost would be capture times off
+by up to a camera frame interval and one capture counted as several, never an unchecked
+picture. The first frame of a scaled session usually came within 0.35 seconds; at 2560x1440 it
+twice took more than two seconds (2.8 seconds once), which the loop meets as capture timeouts
+before the first frame. Not read: the delivered buffer's size and edges through Garim's own
+path (the backend refuses a layout that is not the size asked; the absence of bars was
+measured with a probe making the same calls), and the frame count under long exposure late in
+a stream.
+
+Precedent: Microsoft Learn, `IMFSourceReaderEx::SetNativeMediaType` and `MF_XVP_DISABLE_FRC`;
+OrbbecSDK_v2 (`src/platform/usb/uvc/WmfUvcDevicePort.cpp`) and streamlib
+(`media_foundation_camera_capture/mod.rs`) set the native type that way before the current
+type; Chromium sets the attribute on its own video processor
+(`media/gpu/windows/mf_video_processor_accelerator.cc`); OpenCV logs a type change and carries
+on (`modules/videoio/src/cap_msmf.cpp`), as every Source Reader user read does, and none of
+them scales through the reader. No project was found that lets the Source Reader scale a
+camera.

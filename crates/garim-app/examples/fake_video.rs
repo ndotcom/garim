@@ -90,7 +90,19 @@
 //! window a synthetic picture made here (no file is read): `held` one that
 //! covers, `little` one drawn only at its centre (the strip says it covers
 //! little), `missing` none (the strip says it cannot be found), `refused`
-//! one held and the note of a pick refused as too large. Any other
+//! one held and the note of a pick refused as too large. `--shot
+//! <file.png>` saves one picture of the window's own drawing (`Shot`) as
+//! a PNG file and then quits: the window asks for it at its
+//! `--shot-after <frames>`-th drawn frame (1 to 600, default 120, drawn at
+//! the display's rate; only beside `--shot`) and the frame after that is
+//! pictured, in physical
+//! pixels. The window must be on screen, neither covered nor on another
+//! Space: a picture of a window not seen is dropped, and a window that
+//! draws no frames never asks, so the run then does not end by itself.
+//! The file's presence is the result. Its directory must exist and lie
+//! outside any git work tree (checked before the window opens, as
+//! `replay_measure`'s `--export-dir`), and the file is never
+//! overwritten; no path is ever printed. Any other
 //! argument, a repeat or a missing value prints
 //! one usage line to standard error and exits with 2 before anything is
 //! started.
@@ -138,7 +150,14 @@
 #[expect(dead_code, reason = "the example uses only part of the harness")]
 mod support;
 
-use std::io::Write as _;
+#[path = "replay_measure/export.rs"]
+#[expect(dead_code, reason = "the example uses only the directory checks")]
+mod export;
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -156,7 +175,7 @@ use garim_app::updater::{
     FailureKind, InstallNotHere, InstallRetry, InstallShown, UpdateState, Version,
 };
 use garim_app::view_model::OwnFailure;
-use garim_app::window::{CameraAccess, DriverSetupSeam, StartScreen, UpdateSeam};
+use garim_app::window::{CameraAccess, DriverSetupSeam, Shot, StartScreen, UpdateSeam};
 use garim_capture::fake::FakeCapture;
 use garim_capture::{Access, Device, DeviceId};
 use garim_core::{CaptureErrorKind, CoverStyle, FaceTrack, StageError};
@@ -178,7 +197,22 @@ const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--background none | blur | image] [--model present | missing] \
     [--screen main | settings | settings-end | picker | story | maker | version | licences | licence-text | help | language | language-row | camera | camera-row] \
     [--theme light | dark] [--face square | generated] [--mask-shape first | second] \
-    [--cameras long | absent] [--own held | little | missing | refused]";
+    [--cameras long | absent] [--own held | little | missing | refused] \
+    [--shot <file.png> [--shot-after <frames, 1 to 600>]] \
+    (--shot: the window must be on screen, not covered, not on another Space; \
+    the file's presence is the result; its directory must exist and be outside \
+    any git work tree; the file is never overwritten)";
+
+/// The drawn frame at which `--shot` asks for the picture without
+/// `--shot-after`. Each counted frame asks for the next at once, so frames
+/// come at the display's rate: 120 is about two seconds at 60 Hz and one
+/// at 120 Hz. A first value, seen to be enough on the development Mac's
+/// display; `--shot-after` sets another.
+const SHOT_AFTER_DEFAULT: u32 = 120;
+
+/// The most `--shot-after` takes: at the display's rate, as above, about
+/// ten seconds at 60 Hz and five at 120 Hz.
+const SHOT_AFTER_MOST: u32 = 600;
 
 /// What the detector reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -546,6 +580,9 @@ struct Options {
     face: Face,
     /// What the window shows of the own picture; `None` leaves it alone.
     own: Option<OwnMode>,
+    /// `--shot`'s file as given, unchecked ([`shot_target`] checks it),
+    /// and the drawn frame at which the picture is asked.
+    shot: Option<(String, NonZeroU32)>,
 }
 
 /// The command line's options, in any order, each at most once; `None`
@@ -555,8 +592,13 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     let (mut background, mut model) = (None, None);
     let (mut start, mut theme, mut face, mut mask_shape) = (None, None, None, None);
     let (mut cameras, mut own, mut install) = (None, None, None);
+    let (mut shot, mut shot_after) = (None, None);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--shot" if shot.is_none() => shot = Some(arguments.next()?),
+            "--shot-after" if shot_after.is_none() => {
+                shot_after = Some(shot_after_named(&arguments.next()?)?);
+            }
             "--install" if install.is_none() => {
                 install = Some(install_named(&arguments.next()?)?);
             }
@@ -611,7 +653,8 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
                 });
             }
             "--setup" | "--language" | "--update" | "--background" | "--model" | "--screen"
-            | "--theme" | "--face" | "--mask-shape" | "--cameras" | "--own" | "--install" => {
+            | "--theme" | "--face" | "--mask-shape" | "--cameras" | "--own" | "--install"
+            | "--shot" | "--shot-after" => {
                 return None;
             }
             _ if style.is_none() => style = Some(argument),
@@ -653,6 +696,11 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     if install.is_some() && update.is_none() {
         return None;
     }
+    // A frame count says when to take a picture, so it needs one.
+    if shot_after.is_some() && shot.is_none() {
+        return None;
+    }
+    let shot_after = shot_after.or(NonZeroU32::new(SHOT_AFTER_DEFAULT))?;
     let emoji = if own.is_some() {
         EmojiChoice::Own(OwnPick::STORED)
     } else {
@@ -675,7 +723,138 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
         theme,
         face: face.unwrap_or(Face::Square),
         own,
+        shot: shot.map(|file| (file, shot_after)),
     })
+}
+
+/// `--shot-after`'s value: a whole number of drawn frames from 1 to
+/// [`SHOT_AFTER_MOST`].
+fn shot_after_named(text: &str) -> Option<NonZeroU32> {
+    let frames: u32 = text.parse().ok()?;
+    if frames > SHOT_AFTER_MOST {
+        return None;
+    }
+    NonZeroU32::new(frames)
+}
+
+/// Why `--shot`'s file is refused: its directory's refusal, as
+/// `replay_measure`'s export words it, or one of the file's own. Nothing
+/// here can hold a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShotRefusal {
+    Directory(export::Refusal),
+    /// The name is missing or does not end in `.png`.
+    NotPng,
+    /// The directory's path is not valid Unicode, which the directory
+    /// checks take.
+    NotText,
+    /// Something is at the file's path already: it is never overwritten.
+    Exists,
+    /// The file's path could not be probed.
+    Unreadable(io::ErrorKind),
+}
+
+impl ShotRefusal {
+    /// Fixed words; an unreadable path prints its error kind only.
+    fn words(self) -> String {
+        match self {
+            ShotRefusal::Directory(refusal) => refusal.words(),
+            ShotRefusal::NotPng => "the file's name must end in .png".to_owned(),
+            ShotRefusal::NotText => "the directory's path is not valid Unicode".to_owned(),
+            ShotRefusal::Exists => "the file exists already; it is never overwritten".to_owned(),
+            ShotRefusal::Unreadable(kind) => format!("the file's path could not be read ({kind})"),
+        }
+    }
+}
+
+/// `--shot`'s file checked before any window opens: no git environment
+/// variable set (the caller reads them as `var_os(..).is_some()`, so no
+/// test touches the environment), a name ending in `.png`, a directory
+/// (the current one for a bare name) that exists, resolved to its
+/// canonical path and outside every work tree `probe` can see, and
+/// nothing at the file's path. `probe` answers whether an entry is at a
+/// path, as for [`export::outside_work_trees`]: it is asked about every
+/// ancestor's `.git` and then about the file itself. Returns the resolved
+/// directory joined with the name, the only path used after. As in
+/// `replay_measure`, the directory can be swapped between this check and
+/// the write; the write itself never overwrites.
+fn shot_target(
+    given: &str,
+    git_dir_set: bool,
+    git_work_tree_set: bool,
+    mut probe: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<PathBuf, ShotRefusal> {
+    if git_dir_set || git_work_tree_set {
+        return Err(ShotRefusal::Directory(export::Refusal::GitEnvironment));
+    }
+    let path = Path::new(given);
+    let name = path.file_name().ok_or(ShotRefusal::NotPng)?;
+    if Path::new(name).extension().is_none_or(|ext| ext != "png") {
+        return Err(ShotRefusal::NotPng);
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent = parent.to_str().ok_or(ShotRefusal::NotText)?;
+    let dir = export::resolved(parent).map_err(ShotRefusal::Directory)?;
+    export::outside_work_trees(&dir, &mut probe).map_err(ShotRefusal::Directory)?;
+    let target = dir.join(name);
+    match probe(&target) {
+        Ok(()) => Err(ShotRefusal::Exists),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(target),
+        Err(error) => Err(ShotRefusal::Unreadable(error.kind())),
+    }
+}
+
+/// [`shot_target`] over this process's environment and the file system;
+/// a dangling link counts as an entry.
+fn checked_shot(given: &str) -> Result<PathBuf, ShotRefusal> {
+    shot_target(
+        given,
+        std::env::var_os("GIT_DIR").is_some(),
+        std::env::var_os("GIT_WORK_TREE").is_some(),
+        |entry| fs::symlink_metadata(entry).map(drop),
+    )
+}
+
+/// Writes `image` to `path` as an 8-bit RGBA PNG, created new: an
+/// existing file is an error and is left as it is. egui's pixels are
+/// premultiplied; the file's are not. A size that does not fit the format
+/// is `InvalidInput` and creates no file. Any failure after the file was
+/// made removes it, so a file at the path is a whole picture: its presence
+/// is the run's result. Nothing is synced, as in `replay_measure`'s export.
+fn write_png(path: &Path, image: &egui::ColorImage) -> io::Result<()> {
+    let too_large = |_| io::Error::from(io::ErrorKind::InvalidInput);
+    let width = u32::try_from(image.size[0]).map_err(too_large)?;
+    let height = u32::try_from(image.size[1]).map_err(too_large)?;
+    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let written = encode_png(file, width, height, image);
+    if written.is_err() {
+        // The path is the one this call created its file at, in a
+        // directory the user named for this picture.
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+/// `image` encoded into `file` as an 8-bit RGBA PNG of `width` by
+/// `height`, unmultiplied; the file is closed when this returns.
+fn encode_png(file: fs::File, width: u32, height: u32, image: &egui::ColorImage) -> io::Result<()> {
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    let bytes: Vec<u8> = image
+        .pixels
+        .iter()
+        .flat_map(|pixel| pixel.to_srgba_unmultiplied())
+        .collect();
+    writer.write_image_data(&bytes)?;
+    // Writes the last chunk and flushes; a failure is reported, not lost
+    // in a drop.
+    writer.finish()?;
+    Ok(())
 }
 
 /// The window's start screen for `--screen`'s value.
@@ -868,6 +1047,7 @@ fn main() -> ExitCode {
             cameras,
             own,
             install,
+            shot,
             ..
         },
     ) = match parsed {
@@ -876,6 +1056,15 @@ fn main() -> ExitCode {
             // As `main` writes its start lines: to standard error, with
             // nothing to do if even that fails.
             let _ = writeln!(std::io::stderr(), "{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    // Before anything starts, so a refused file opens no window.
+    let shot = match shot.map(|(given, after)| (checked_shot(&given), after)) {
+        None => None,
+        Some((Ok(path), after)) => Some((path, after)),
+        Some((Err(refusal), _)) => {
+            let _ = writeln!(std::io::stderr(), "fake_video: --shot: {}", refusal.words());
             return ExitCode::from(2);
         }
     };
@@ -971,6 +1160,24 @@ fn main() -> ExitCode {
         outcome: None,
         // A development window sweeps nothing.
         sweep: garim_app::platform::SweepHandle::none(),
+        // A development window is never started by a camera reader, so
+        // the sweep below is never called; it sweeps nothing either.
+        camera_start: false,
+        clear_leftovers: garim_app::platform::SweepHandle::none,
+        // `--shot`: the window hands its picture here once, on its own
+        // thread, and quits; this writes it. Its failure is said by kind.
+        shot: shot.map(|(path, after)| Shot {
+            after,
+            take: Box::new(move |image| {
+                if let Err(error) = write_png(&path, &image) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "fake_video: the picture could not be written: {:?}",
+                        error.kind()
+                    );
+                }
+            }),
+        }),
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,
@@ -1247,7 +1454,7 @@ mod tests {
 
     #[test]
     fn an_unknown_option_value_or_a_repeat_is_refused() {
-        let refused: [&[&str]; 34] = [
+        let refused: [&[&str]; 41] = [
             &["--screen", "camera"],
             &["--screen", "camera-row", "--language", "ko"],
             &["--screen", "nope"],
@@ -1282,6 +1489,13 @@ mod tests {
             &["--colour"],
             &["--language", "en", "--language", "ko"],
             &["--language", "ko", "--setup"],
+            &["--shot", "a.png", "--shot", "b.png"],
+            &["--shot"],
+            &["--shot-after", "5"],
+            &["--shot", "a.png", "--shot-after", "0"],
+            &["--shot", "a.png", "--shot-after", "601"],
+            &["--shot", "a.png", "--shot-after", "x"],
+            &["--shot", "a.png", "--shot-after", "5", "--shot-after", "6"],
         ];
         for arguments in refused {
             assert_eq!(parsed(arguments), None, "{arguments:?}");
@@ -1648,5 +1862,172 @@ mod tests {
         for arguments in refused {
             assert_eq!(parsed(arguments), None, "{arguments:?}");
         }
+    }
+
+    #[test]
+    fn the_shot_option_takes_a_file_and_a_frame_count() {
+        assert_eq!(parsed(&[]).unwrap().shot, None);
+        let frames = |n| NonZeroU32::new(n).unwrap();
+        let options = parsed(&["--shot", "out.png", "emoji"]).unwrap();
+        let default = frames(SHOT_AFTER_DEFAULT);
+        assert_eq!(options.shot, Some(("out.png".to_owned(), default)));
+        for n in [1, 37, 600] {
+            let text = n.to_string();
+            let options = parsed(&["--shot-after", &text, "--shot", "out.png"]).unwrap();
+            assert_eq!(options.shot, Some(("out.png".to_owned(), frames(n))));
+        }
+        assert!(USAGE.contains("[--shot <file.png> [--shot-after <frames, 1 to 600>]]"));
+    }
+
+    use export::Refusal;
+    use export::tests::Scratch;
+
+    /// A probe that finds an entry only at `at`.
+    fn entry_only_at(at: PathBuf) -> impl FnMut(&Path) -> io::Result<()> {
+        move |path| {
+            if path == at {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::NotFound.into())
+            }
+        }
+    }
+
+    /// The real probe, as `checked_shot` uses.
+    fn on_disk(path: &Path) -> io::Result<()> {
+        fs::symlink_metadata(path).map(drop)
+    }
+
+    #[test]
+    fn a_shot_is_refused_with_a_git_variable_set() {
+        let scratch = Scratch::new();
+        let file = scratch.text(&["out.png"]);
+        for (git_dir, work_tree) in [(true, false), (false, true), (true, true)] {
+            let refusal = shot_target(&file, git_dir, work_tree, on_disk).err();
+            let git = Some(ShotRefusal::Directory(Refusal::GitEnvironment));
+            assert_eq!(refusal, git, "{git_dir} {work_tree}");
+        }
+    }
+
+    #[test]
+    fn a_shot_inside_a_work_tree_is_refused() {
+        let scratch = Scratch::new();
+        let file = scratch.text(&["out.png"]);
+        let dir = fs::canonicalize(scratch.path()).unwrap();
+        let above = dir.parent().unwrap().join(".git");
+        let refusal = shot_target(&file, false, false, entry_only_at(above)).err();
+        assert_eq!(refusal, Some(ShotRefusal::Directory(Refusal::WorkTree)));
+    }
+
+    #[test]
+    fn a_shot_in_a_missing_directory_is_refused() {
+        let scratch = Scratch::new();
+        let file = scratch.text(&["missing", "out.png"]);
+        let refusal = shot_target(&file, false, false, on_disk).err();
+        assert_eq!(refusal, Some(ShotRefusal::Directory(Refusal::Missing)));
+    }
+
+    #[test]
+    fn a_shot_whose_name_is_not_a_png_is_refused() {
+        let scratch = Scratch::new();
+        for name in ["out.jpg", "out", "out.PNG", ".png"] {
+            let file = scratch.text(&[name]);
+            let refusal = shot_target(&file, false, false, on_disk).err();
+            assert_eq!(refusal, Some(ShotRefusal::NotPng), "{name}");
+        }
+        for given in ["", "/"] {
+            let refusal = shot_target(given, false, false, on_disk).err();
+            assert_eq!(refusal, Some(ShotRefusal::NotPng), "{given:?}");
+        }
+    }
+
+    #[test]
+    fn a_shot_over_an_existing_file_is_refused_and_leaves_it() {
+        let scratch = Scratch::new();
+        fs::write(scratch.path().join("out.png"), b"kept").unwrap();
+        let file = scratch.text(&["out.png"]);
+        let refusal = shot_target(&file, false, false, on_disk).err();
+        assert_eq!(refusal, Some(ShotRefusal::Exists));
+        assert_eq!(fs::read(scratch.path().join("out.png")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn a_good_shot_is_the_canonical_directory_joined_with_the_name() {
+        let scratch = Scratch::new();
+        fs::create_dir(scratch.path().join("x")).unwrap();
+        let file = scratch.text(&["x", "..", "out.png"]);
+        let wanted = fs::canonicalize(scratch.path()).unwrap().join("out.png");
+        let probed = shot_target(&file, false, false, |_| Err(io::ErrorKind::NotFound.into()));
+        // Compared, never printed: a failure's log must not hold the path.
+        assert!(probed == Ok(wanted.clone()));
+        assert!(shot_target(&file, false, false, on_disk) == Ok(wanted));
+    }
+
+    #[test]
+    fn a_picture_is_written_as_an_unmultiplied_png_and_never_over_a_file() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("out.png");
+        let pixels = vec![
+            egui::Color32::RED,
+            egui::Color32::from_rgba_unmultiplied(255, 0, 0, 128),
+            egui::Color32::from_rgb(0, 255, 0),
+            egui::Color32::from_rgb(0, 0, 255),
+        ];
+        let image = egui::ColorImage::new([2, 2], pixels);
+        write_png(&path, &image).unwrap();
+        let file = io::BufReader::new(fs::File::open(&path).unwrap());
+        let mut reader = png::Decoder::new(file).read_info().unwrap();
+        let mut bytes = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut bytes).unwrap();
+        assert_eq!((info.width, info.height), (2, 2));
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        let wanted: [u8; 16] = [
+            255, 0, 0, 255, 255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 255,
+        ];
+        assert_eq!(bytes[..info.buffer_size()], wanted);
+        let first = fs::read(&path).unwrap();
+        let again = write_png(&path, &image).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), first);
+    }
+
+    /// Whether anything is at `path` (a dangling link counts).
+    fn entry_at(path: &Path) -> bool {
+        match fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => panic!("the probe failed: {:?}", error.kind()),
+        }
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_file() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("out.png");
+        // Its pixels do not fill its size, which the encoder refuses after
+        // the file was made.
+        let short = egui::ColorImage {
+            size: [2, 2],
+            source_size: egui::Vec2::splat(2.0),
+            pixels: vec![egui::Color32::RED],
+        };
+        assert!(write_png(&path, &short).is_err());
+        assert!(!entry_at(&path));
+    }
+
+    #[test]
+    fn write_png_refuses_a_size_past_u32_and_creates_nothing() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("out.png");
+        // No pixels: nothing is allocated for the size.
+        let huge = egui::ColorImage {
+            size: [1 << 33, 1],
+            source_size: egui::Vec2::ZERO,
+            pixels: Vec::new(),
+        };
+        let refused = write_png(&path, &huge).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert!(!entry_at(&path));
     }
 }

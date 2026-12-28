@@ -55,16 +55,36 @@ fn main() -> ExitCode {
     // so nothing that must happen once per start may come before it.
     let environment = garim_app::platform::settle_start_environment();
     // The lock step is inside `run`; nothing before it may touch AppKit or
-    // Launch Services (see `take_instance_lock`).
+    // Launch Services (see `take_instance_lock`). The system reads of a
+    // start by a camera reader are written inside the call, so nothing new
+    // stands before it.
     garim_app::start::run(
         std::env::args_os().skip(1),
         cfg!(debug_assertions),
         &hardened,
         &environment,
-        open_window,
+        |s, p, l, o| open_window(s, p, l, o, Kind::Window),
+        |s, l| open_window(s, None, l, None, Kind::Camera),
+        garim_app::start::CameraReads {
+            event: || garim_vcam::take_launch_event(LAUNCH_EVENT_BOUND),
+            console: garim_vcam::console_session,
+        },
         take_instance_lock,
         &mut std::io::stderr(),
     )
+}
+
+/// The longest a start by a camera reader waits for the system's start
+/// request. The request came within a second on the macOS lane's probes;
+/// the answer is only logged, so a bound that runs out costs nothing else.
+const LAUNCH_EVENT_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Which start opens the window: one that shows it, or one that a camera
+/// reader caused, which opens it hidden.
+#[derive(Clone, Copy)]
+enum Kind {
+    Window,
+    Camera,
 }
 
 /// First refuses a process that may not feed the camera
@@ -109,12 +129,15 @@ fn take_instance_lock(
 /// when the window could not
 /// be opened, after telling the user where `platform::tell_window_failed`
 /// can. With the Windows installer's `outcome` it opens on 버전, which says
-/// it once.
+/// it once. With [`Kind::Camera`] the window opens hidden, its source asks
+/// nothing at a loop start, and it sweeps nothing until the user first
+/// opens it.
 fn open_window(
     settled: &garim_app::platform::Settled,
     paths: Option<garim_app::install::Paths>,
     lock: garim_app::instance::SharedLock,
     outcome: Option<garim_app::start::Token>,
+    kind: Kind,
 ) -> ExitCode {
     use garim_app::i18n;
     use garim_app::keeper::CameraChoice;
@@ -131,6 +154,11 @@ fn open_window(
     if let Some(start) = marker.update_start {
         tracing::info!(start = ?start, "started by an install");
     }
+    // The kind of start is this process's own, never a word of the marker.
+    let marker = garim_app::platform::RestartMarker {
+        camera: matches!(kind, Kind::Camera),
+        ..marker
+    };
     let save_path = settings::default_path();
     let user = save_path
         .as_deref()
@@ -169,10 +197,16 @@ fn open_window(
         .map(|artwork| artwork.backgrounds.clone());
     let own = artwork.as_ref().ok().map(|artwork| artwork.own.clone());
     // The system's answer is passed in as a value; the source does not ask
-    // the `platform` module.
-    let source = garim_app::source::RealSource::new(paths, artwork).with_reader_demand(
-        garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
-    );
+    // the `platform` module. A start by a camera reader reads the driver
+    // and camera access and asks neither at launch.
+    let source = if marker.camera {
+        garim_app::source::RealSource::for_camera_start(paths, artwork)
+    } else {
+        garim_app::source::RealSource::new(paths, artwork)
+    }
+    .with_reader_demand(garim_app::platform::reader_demand(
+        garim_app::platform::SYSTEM,
+    ));
     // Decodes the compiled-in keys and nothing else: no client, no
     // connection; 버전 draws the row when the keys decode (ADR-0026). The
     // system's answers on the automatic check and on which table of the
@@ -192,14 +226,17 @@ fn open_window(
             !cfg!(debug_assertions),
         ),
     );
-    // Only a start that opens the window's loop reaches this, so a start by
-    // the camera that hands over never begins the check (ADR-0029).
+    // Only a start that opens the window's loop reaches this (ADR-0029).
     garim_app::platform::start_self_check(updates.self_check());
-    // After the lock, and like the check above never in a start by the
-    // camera (ADR-0029, "Amendment, 2026-12-14 (fourth): which start sweeps
-    // the update directory"); on a thread of its own, so the window does
-    // not wait for it.
-    let sweep = garim_app::platform::clear_update_leftovers();
+    // After the lock (ADR-0029, "Amendment, 2026-12-14 (fourth): which
+    // start sweeps the update directory"), on a thread of its own, so the
+    // window does not wait for it. A start by a camera reader sweeps when
+    // the user first opens its window, through `clear_leftovers`.
+    let sweep = if marker.camera {
+        garim_app::platform::SweepHandle::none()
+    } else {
+        garim_app::platform::clear_update_leftovers()
+    };
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
@@ -244,6 +281,11 @@ fn open_window(
         silent_successor: marker.silent,
         update_start: marker.update_start,
         sweep,
+        camera_start: marker.camera,
+        clear_leftovers: garim_app::platform::clear_update_leftovers,
+        // The window's picture holds the camera's: the product never asks
+        // for it.
+        shot: None,
     };
     // Resolved before `run` takes the strings, in the language the window
     // would have used: the message that says it could not be opened.
@@ -281,16 +323,12 @@ fn fallback_theme_for(scheme: garim_app::platform::Scheme) -> egui::Theme {
 // test-only items removed. A plain comment: the file has its own inner docs.
 #[cfg(test)]
 #[path = "../../garim-core/tests/scan/mod.rs"]
-#[expect(
-    dead_code,
-    reason = "`without_test_items` is used by `garim-core`'s convention tests; the log rule needs the noted places"
-)]
 mod scan;
 
 #[cfg(test)]
 mod tests {
     use super::scan::{
-        Code, is_identifier, lex, past_group, skip_whitespace, without_test_items_noting, word_at,
+        Code, is_identifier, lex, past_group, skip_whitespace, without_test_items, word_at,
     };
 
     /// `main`'s body, without comments and whitespace, from its opening
@@ -426,6 +464,16 @@ mod tests {
     /// The chosen camera is read from the same file as the settings and
     /// handed to the window in its parts, the one way it reaches the
     /// keeper's spawn: the window reads no settings file itself.
+    /// `open_window` binds `camera` once by a plain `let` (a second
+    /// `let camera = …` or `let camera: … = …` would shadow the stored
+    /// choice), never as `let mut camera`, and never as the first element
+    /// of a tuple pattern, nor as the last of one that has no type
+    /// annotation. Not caught here: a tuple's middle element, the last
+    /// element of a tuple pattern with a type annotation, a `mut` inside a
+    /// tuple, a destructuring
+    /// (`let P { camera, .. } = …`), a pattern binding (`if let
+    /// Some(camera)`, `match`, `for camera in`) and a closure argument
+    /// `|camera|`.
     #[test]
     fn the_window_opens_with_the_stored_camera() {
         // Both line endings, so a CRLF checkout (Windows) reads the same.
@@ -441,6 +489,12 @@ mod tests {
             );
             assert!(body.contains(expected), "open_window is: {body}");
             assert!(body.contains("camera,save_path,"), "open_window is: {body}");
+            let own = open_windows_body(&file);
+            let bindings = own.matches("letcamera=").count() + own.matches("letcamera:").count();
+            assert_eq!(bindings, 1, "{ending:?}: open_window is: {own}");
+            for other in ["letmutcamera", "let(camera", ",camera)="] {
+                assert!(!own.contains(other), "{ending:?}: `{other}` in: {own}");
+            }
             let window = with_ending(include_str!("window/app.rs"), ending);
             let run = run_of(&window);
             let whole = run.contains("keeper_and_saved(") && run.contains("Box::new(app)");
@@ -589,6 +643,114 @@ mod tests {
                 assert!(run.find(line) < opened, "{ending:?}: {line}");
             }
             assert!(!run.contains("reader_hold_bound"), "{ending:?}: {run}");
+        }
+    }
+
+    /// `open_window`'s body, compacted, from its signature to the next
+    /// function.
+    fn open_windows_body(file: &str) -> &str {
+        let start = file.find("fnopen_window(").unwrap();
+        let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
+        &file[start..end]
+    }
+
+    /// A start by a camera reader builds the source that reads the driver
+    /// and camera access without asking; a window start the ordinary one.
+    /// One statement, so the reader demand is still given once.
+    #[test]
+    fn a_camera_start_builds_its_source_for_a_camera_start() {
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            let body = open_windows_body(&file).replace(",)", ")");
+            let expected = concat!(
+                "letsource=ifmarker.camera{",
+                "garim_app::source::RealSource::for_camera_start(paths,artwork)",
+                "}else{garim_app::source::RealSource::new(paths,artwork)}"
+            );
+            assert_eq!(body.matches(expected).count(), 1, "{ending:?}: {body}");
+            assert_eq!(file.matches("for_camera_start(").count(), 1, "{ending:?}");
+        }
+    }
+
+    /// A start by a camera reader sweeps nothing at start: it hands the
+    /// window an empty sweep and the function that sweeps, which the window
+    /// calls when the user first opens it.
+    #[test]
+    fn a_camera_start_takes_no_sweep_at_start() {
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            let body = open_windows_body(&file);
+            for expected in [
+                concat!(
+                    "letsweep=ifmarker.camera{garim_app::platform::SweepHandle::none()",
+                    "}else{garim_app::platform::clear_update_leftovers()};"
+                ),
+                "clear_leftovers:garim_app::platform::clear_update_leftovers,",
+                "camera_start:marker.camera,",
+            ] {
+                assert_eq!(body.matches(expected).count(), 1, "{ending:?}: {expected}");
+                assert_eq!(file.matches(expected).count(), 1, "{ending:?}: {expected}");
+            }
+        }
+    }
+
+    /// The kind of start reaches the marker once, after the marker's own
+    /// lines are logged and before anything reads it: the source, the
+    /// sweep, the restart seam and the event loop's hook. No binding named
+    /// `camera` is made beside the stored camera choice.
+    #[test]
+    fn the_camera_kind_reaches_the_marker_before_the_hook() {
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            let body = open_windows_body(&file);
+            let shadow = concat!(
+                "letmarker=garim_app::platform::RestartMarker{",
+                "camera:matches!(kind,Kind::Camera),..marker};"
+            );
+            assert_eq!(body.matches(shadow).count(), 1, "{ending:?}: {body}");
+            let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}: {body}"));
+            let shadowed = at(shadow);
+            assert!(at("letmarker=garim_app::platform::restart_marker();") < shadowed);
+            assert!(at("\"startedbyaninstall\");}") < shadowed);
+            for after in [
+                "letsource=",
+                "letsweep=",
+                "restart:garim_app::window::RestartSeam::of(lock,marker),",
+                "event_loop_hook:garim_app::platform::event_loop_hook(marker),",
+            ] {
+                assert!(shadowed < at(after), "{ending:?}: {after}");
+            }
+            assert!(!file.contains("letmutmarker"), "{ending:?}");
+            assert_eq!(file.matches("letcamera=").count(), 1, "{ending:?}");
+            let main = mains_body();
+            let main = main.split("#[cfg(test)]").next().unwrap_or("");
+            for opener in [
+                "|s,p,l,o|open_window(s,p,l,o,Kind::Window)",
+                "|s,l|open_window(s,None,l,None,Kind::Camera)",
+            ] {
+                assert_eq!(main.matches(opener).count(), 1, "{opener}: {main}");
+            }
+        }
+    }
+
+    /// `main` gives the start the real system reads, written inside the
+    /// call; `start.rs` names neither outside its comments and tests.
+    #[test]
+    fn main_passes_the_two_real_camera_reads() {
+        let main = mains_body();
+        let main = main.split("#[cfg(test)]").next().unwrap_or("");
+        for read in [
+            "garim_vcam::take_launch_event(LAUNCH_EVENT_BOUND)",
+            "garim_vcam::console_session",
+        ] {
+            assert_eq!(main.matches(read).count(), 1, "{read}: {main}");
+        }
+        let start = compact_outside_tests(include_str!("start.rs"));
+        for read in [
+            "garim_vcam::take_launch_event(",
+            "garim_vcam::console_session",
+        ] {
+            assert_eq!(start.matches(read).count(), 0, "{read} in start.rs");
         }
     }
 
@@ -909,9 +1071,15 @@ mod tests {
 
     /// Whether `main`, compacted, calls the sweep of the update directory
     /// once, in `open_window`, after the marker is read (so after the lock
-    /// step) and before the window runs.
+    /// step) and before the window runs, and hands the window the function
+    /// once (for a start by a camera reader, which sweeps when its window
+    /// is first opened).
     fn clears_leftovers_in_order(file: &str) -> bool {
-        let call = concat!("garim_app::platform::clear_update_", "leftovers();");
+        let call = concat!("}else{garim_app::platform::clear_update_", "leftovers()};");
+        let handed = concat!(
+            "clear_leftovers:garim_app::platform::clear_update_",
+            "leftovers,"
+        );
         let Some(start) = file.find("fnopen_window(") else {
             return false;
         };
@@ -922,17 +1090,20 @@ mod tests {
         let read = body.find("letmarker=garim_app::platform::restart_marker();");
         let cleared = body.find(call);
         let run = body.find("garim_app::window::run(settled,parts)");
-        let once = file.matches(concat!("clear_update_", "leftovers(")).count() == 1;
+        let once = file.matches(concat!("clear_update_", "leftovers(")).count() == 1
+            && file.matches(call).count() == 1
+            && file.matches(handed).count() == 1;
         once && read.is_some() && read < cleared && cleared < run
     }
 
-    /// The window's start alone sweeps the update directory: after the lock
-    /// step (`open_window` is reached only with the lock taken, never by a
-    /// start by the camera) and before the window. A copy with the call
-    /// moved before the marker is read is refused.
+    /// A window start sweeps the update directory after the lock step
+    /// (`open_window` is reached only with the lock taken) and before the
+    /// window; a start by a camera reader sweeps when its window is first
+    /// opened. A copy with the call moved before the marker is read is
+    /// refused.
     #[test]
     fn the_leftovers_are_cleared_in_the_window_start_after_the_marker_and_before_the_window() {
-        let call = concat!("garim_app::platform::clear_update_", "leftovers();");
+        let call = concat!("}else{garim_app::platform::clear_update_", "leftovers()};");
         let read = "letmarker=garim_app::platform::restart_marker();";
         for ending in ["\n", "\r\n"] {
             let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
@@ -996,20 +1167,62 @@ mod tests {
         texts
     }
 
-    /// Every `.rs` file under `src` that is not a whole test file
-    /// (`tests.rs`, anything under a `tests` directory, `test_log.rs`), as
-    /// its path from `src` with `/` separators and its text. A walk of the
-    /// directory, so a new file is seen without being listed.
+    /// Every `.rs` file under the app's `src` and then under
+    /// `garim-vision`'s, `garim-capture`'s and `garim-vcam`'s, that is not a
+    /// whole test file (`tests.rs`, anything under a `tests` directory,
+    /// `test_log.rs`) nor one of the Linux lane's ([`linux_lane`]), as its
+    /// path from its `src` with `/` separators (the crate's name and `/`
+    /// before another crate's) and its text. A walk of the directories, so
+    /// a new file is seen without being listed.
     fn product_sources() -> Vec<(String, String)> {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut pending = vec![src.clone()];
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = sources_under(&manifest.join("src"), "");
+        for name in ["garim-vision", "garim-capture", "garim-vcam"] {
+            let src = manifest.join(format!("../{name}/src"));
+            // A missing crate would make the scan pass on nothing.
+            assert!(src.is_dir(), "{name}'s sources are not at {src:?}");
+            files.extend(sources_under(&src, &format!("{name}/")));
+        }
+        files.retain(|(shown, _)| !linux_lane(shown));
+        files
+    }
+
+    /// Whether the shown name is one of the Linux lane's, which the scan does not read.
+    fn linux_lane(shown: &str) -> bool {
+        shown.starts_with("garim-capture/linux/")
+            || shown.starts_with("garim-vcam/linux/")
+            || shown == "garim-vcam/helper.rs"
+    }
+
+    #[test]
+    fn the_linux_lanes_files_are_left_out_by_whole_path() {
+        for shown in [
+            "garim-vcam/helper.rs",
+            "garim-vcam/linux/mod.rs",
+            "garim-capture/linux/a/b.rs",
+        ] {
+            assert!(linux_lane(shown), "{shown}");
+        }
+        for shown in [
+            "garim-vcam/macos/helper.rs",
+            "garim-vcam/linux.rs",
+            "linux/x.rs",
+            "garim-capture/macos/mod.rs",
+        ] {
+            assert!(!linux_lane(shown), "{shown}");
+        }
+    }
+
+    /// `product_sources` for one `src` directory, each name after `prefix`.
+    fn sources_under(src: &std::path::Path, prefix: &str) -> Vec<(String, String)> {
+        let mut pending = vec![src.to_path_buf()];
         let mut files = Vec::new();
         while let Some(path) = pending.pop() {
             if path.is_dir() {
                 pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
                 continue;
             }
-            let relative = path.strip_prefix(&src).unwrap();
+            let relative = path.strip_prefix(src).unwrap();
             let parts: Vec<String> = relative
                 .components()
                 .map(|part| part.as_os_str().to_string_lossy().into_owned())
@@ -1017,7 +1230,8 @@ mod tests {
             let name = parts.last().unwrap().as_str();
             let test_file = name == "tests.rs" || name == "test_log.rs";
             if name.ends_with(".rs") && !test_file && !parts.iter().any(|p| p == "tests") {
-                files.push((parts.join("/"), std::fs::read_to_string(&path).unwrap()));
+                let shown = format!("{prefix}{}", parts.join("/"));
+                files.push((shown, std::fs::read_to_string(&path).unwrap()));
             }
         }
         files
@@ -1052,14 +1266,9 @@ mod tests {
     /// qualified or bare, with `(`, `[` or `{`, from its opening delimiter
     /// to its balanced close, on the original spacing. The name must be a
     /// whole word (`my_warn!` is not taken; `return error!(` is). Panics,
-    /// naming `path`, when the scan kept a test-only thing it could not
-    /// measure or a call does not end: what was not measured stops the test.
+    /// naming `path`, when a call does not end.
     fn log_calls(path: &str, source: &str) -> Vec<Code> {
-        let (code, noted) = without_test_items_noting(&lex(source));
-        assert!(
-            noted.is_empty(),
-            "an item marked #[cfg(test)] that this scan cannot measure: {path}: {noted:?}"
-        );
+        let code = without_test_items(&lex(source));
         let mut calls = Vec::new();
         let mut i = 0;
         while i < code.len() {
@@ -1160,10 +1369,13 @@ mod tests {
     /// in the walker's whitespace-free form, by file, with the number of
     /// arguments that match exactly (a new use, or an entry no longer used,
     /// fails). Each type was opened and holds only Garim's own fieldless or
-    /// numeric types, or an I/O error's `ErrorKind` (fieldless, no path). A
-    /// new entry is argued for in the same way: its type opened, its
-    /// contents named here.
-    const DEBUG_ALLOWED: &[(&str, &str, usize)] = &[
+    /// numeric types, or an I/O error's `ErrorKind` (fieldless, no path), or
+    /// for another crate's lines, a numeric code type of a dependency, looked
+    /// at again when that dependency is raised (`ort::ErrorCode`, fieldless
+    /// at the pinned `ort` version; `windows_result::HRESULT`, whose `Debug`
+    /// prints `HRESULT(0x…)`), or a byte array. A new entry is argued for in
+    /// the same way: its type opened, its contents named here.
+    const DEBUG_ALLOWED: &[Allowed] = &[
         // `io::ErrorKind`: fieldless.
         ("install.rs", "kind=?error.kind()", 1),
         ("pipeline/yunet.rs", "kind=?error.kind()", 1),
@@ -1207,7 +1419,7 @@ mod tests {
         ("platform/linux.rs", "?answer", 1),
         // `Option<bool>` twice.
         ("platform/windows.rs", "took=?next.took", 1),
-        ("platform/windows.rs", "rect=?next.rect", 1),
+        ("platform/windows.rs", "held=?next.held", 1),
         // `Raised` in both calls (output and inference threads): two
         // `RaiseStep`s (fieldless, or an `i32` code).
         ("pipeline/mod.rs", "?raised", 2),
@@ -1262,14 +1474,114 @@ mod tests {
             "matte_runs_1=?after.timing.matte_runs[1]",
             1,
         ),
+        // `InferenceError` (`garim-vision`'s `decode.rs`): fieldless.
+        ("garim-vision/yunet.rs", "?reason", 1),
+        ("garim-vision/landmarks.rs", "?reason", 1),
+        // `ort::ErrorCode`: fieldless; a variant's name, never the
+        // runtime's text.
+        ("garim-vision/yunet.rs", "?code", 1),
+        // The four-character code as `[u8; 4]`, as "camera started" logs it.
+        (
+            "garim-capture/macos/delegate.rs",
+            "code=?code.to_be_bytes()",
+            1,
+        ),
+        // `Option<isize>`: the underlying `NSError`'s code, a number; never its domain or
+        // description.
+        ("garim-capture/macos/mod.rs", "?underlying", 1),
+        // `FrameSize` (two `u32`s) and the four-character code as `[u8; 4]`.
+        ("garim-capture/macos/mod.rs", "chosen_size=?chosen.size", 1),
+        ("garim-capture/macos/mod.rs", "chosen_code=?chosen.code", 1),
+        // `Option<FrameSize>`, `Option<[u8; 4]>` and two `Option<f64>`, read back from the
+        // running device.
+        (
+            "garim-capture/macos/mod.rs",
+            "active_size=?active.map(|active|active.size)",
+            1,
+        ),
+        (
+            "garim-capture/macos/mod.rs",
+            "active_code=?active.map(|active|active.code)",
+            1,
+        ),
+        (
+            "garim-capture/macos/mod.rs",
+            "active_min_fps=?active.map(|active|active.min_fps)",
+            1,
+        ),
+        (
+            "garim-capture/macos/mod.rs",
+            "active_max_fps=?active.map(|active|active.max_fps)",
+            1,
+        ),
+        // `ReopenCause`: fieldless.
+        ("garim-capture/macos/reopen.rs", "?cause", 4),
+        // `garim_core::Stage`: fieldless, or `Capture` with a fieldless `CaptureErrorKind`.
+        ("garim-capture/macos/reopen.rs", "error=?error.stage", 1),
+        // `Option<isize>` twice: the error's code and its underlying error's; numbers only.
+        ("garim-capture/macos/session.rs", "?code", 1),
+        ("garim-capture/macos/session.rs", "?underlying", 1),
+        // `ReopenCause`: fieldless.
+        ("garim-capture/windows/owner.rs", "?cause", 3),
+        // `garim_core::Stage`: fieldless, or `Capture` with a fieldless `CaptureErrorKind`.
+        ("garim-capture/windows/owner.rs", "error=?error.stage", 1),
+        // `windows_result::HRESULT`: a number; its `Debug` prints `HRESULT(0x8007000E)`. Never `?error`: that type carries the system's message.
+        ("garim-capture/windows/owner.rs", "hr=?entered", 1),
+        ("garim-capture/windows/owner.rs", "hr=?error.code()", 2),
+        // `ReadFailure`: `Failed` (an `isize` code and a `bool`), `NotSubmitted` or `NoAnswer`.
+        ("garim-vcam/macos/setup.rs", "?why", 1),
+    ];
+
+    /// One allowed form of a call: the shown file, the text, how often.
+    type Allowed = (&'static str, &'static str, usize);
+
+    /// Calls whose message is one `&'static str` passed whole (`"{}"`, `"{name}"`): the
+    /// rule's `{` ban cannot see that the text is fixed, so each such call is listed with
+    /// where its type is declared, and must occur exactly as often as it says. A listed
+    /// call skips that one ban and no other check.
+    const FIXED_TEXT_ALLOWED: &[Allowed] = &[
+        // `Failed::what: &'static str` (`garim-vcam/src/macos/device.rs:63`), set from four
+        // literals there.
+        (
+            "garim-vcam/macos/mod.rs",
+            "(status=failed.status,\"{}\",failed.what)",
+            1,
+        ),
+        (
+            "garim-vcam/macos/reader_watch.rs",
+            "(status=failed.status,\"{}\",failed.what)",
+            1,
+        ),
+        // `text: &'static str` twice in `garim-vcam/src/macos/setup.rs`: the binding from
+        // `activation_end_text` (`Option<&'static str>`, `:1771`) and `arm_check`'s
+        // parameter (`:1678`).
+        ("garim-vcam/macos/setup.rs", "(\"{text}\")", 2),
+        // `late_end_text` returns `&'static str` (`garim-vcam/src/macos/setup.rs:1796`).
+        (
+            "garim-vcam/macos/setup.rs",
+            "(\"{}\",late_end_text(event))",
+            1,
+        ),
     ];
 
     /// What is wrong with `call` (on its original spacing) in `file`, if
-    /// anything. Whether a `?` argument's count matches is the scan's.
-    fn violations(file: &str, call: &[(char, bool)]) -> Vec<String> {
+    /// anything, under the lists `debug` (`?` arguments) and `fixed` (whole
+    /// calls that skip the `{` ban). Whether a count matches is the scan's.
+    fn violations(
+        file: &str,
+        call: &[(char, bool)],
+        debug: &[Allowed],
+        fixed: &[Allowed],
+    ) -> Vec<String> {
         let whole = text(&compact(call));
+        let fixed_text = fixed
+            .iter()
+            .any(|&(f, allowed, _)| f == file && allowed == whole);
         let mut found = Vec::new();
         for banned in ["%", "{", "display(", "debug(", "to_string", "format!"] {
+            if banned == "{" && fixed_text {
+                continue;
+            }
             if whole.contains(banned) {
                 found.push(format!("{file}: `{banned}` in {whole}"));
             }
@@ -1291,7 +1603,7 @@ mod tests {
             }
         }
         for argument in debug_arguments(call) {
-            let listed = DEBUG_ALLOWED
+            let listed = debug
                 .iter()
                 .any(|&(f, allowed, _)| f == file && allowed == argument);
             if !listed {
@@ -1303,41 +1615,128 @@ mod tests {
         found
     }
 
-    /// No log line of the app formats an error's text (`%`, an inline
-    /// format argument, `display`, `dyn Error`) or a path: a line logs a
-    /// kind Garim chose. Every `?` field is in `DEBUG_ALLOWED`, as often as
-    /// it says; a plain field named like an error is refused (a `&dyn
-    /// Error` passed plainly prints its whole source chain).
+    /// The places in a product source that reach tracing's `display`/`debug` helpers or
+    /// name their types: a value wrapped outside a log call would pass the call's own bans.
     ///
-    /// Not covered: other plain fields (left to review), `println!` and
-    /// `eprintln!`, `#[instrument(err)]` and `#[instrument]`'s fields,
-    /// `Span::record`, and a macro of the crate's own that wraps a log call
-    /// (none exists).
-    #[test]
-    fn no_log_line_in_the_app_formats_an_errors_text_or_a_path() {
+    /// Read on the lexed text with its whitespace, by whole words, a path's `::` allowed
+    /// spaces round it: the words `DisplayValue` and `DebugValue`; `field :: display` and
+    /// `field :: debug` anywhere, in a `use` item too (the full paths through `tracing::`
+    /// and `tracing_core::` as well, not `my_field::display`); and a `use` item that
+    /// reaches `tracing`'s or `tracing_core`'s `field` module in one of the forms
+    /// [`use_wraps_values`] names. A method call `.display()`, a type named `Display`, the
+    /// `debug!` macro and the module's other items pass. The direct rule does not look at
+    /// the crate: another module named `field` with a `display` or `debug` in it is
+    /// refused too, loudly. Not caught: a renamed crate (`use tracing as t;`); an import in
+    /// two steps through a name already imported (`use tracing::field;` and then `use
+    /// field::{display};`, `use field::*;` or `use field as f;`: the `use` rule asks that
+    /// the item itself name the crate); raw identifiers (`r#field`, `r#display`); and
+    /// anything formatted into a local before the call (left to review, as plain fields
+    /// are).
+    fn wrapped_value_uses(code: &[(char, bool)]) -> Vec<String> {
+        let tokens = path_tokens(code);
         let mut found = Vec::new();
-        let mut seen = std::collections::BTreeMap::new();
-        let mut debug_uses = std::collections::BTreeMap::new();
-        for (file, source) in product_sources() {
-            let calls = log_calls(&file, &source);
-            // A lexer thrown off anywhere in the file finds fewer calls
-            // than a plain reading of its lines.
-            let plain = plain_log_lines(&source);
-            assert!(calls.len() >= plain, "{file}: {} < {plain}", calls.len());
-            seen.insert(file.clone(), calls.len());
-            for call in calls {
-                found.extend(violations(&file, &call));
-                for argument in debug_arguments(&call) {
-                    *debug_uses.entry((file.clone(), argument)).or_insert(0) += 1;
+        for (i, token) in tokens.iter().enumerate() {
+            let at = |k: usize| tokens.get(i + k).map_or("", String::as_str);
+            let helper = matches!(at(2), "display" | "debug");
+            if token == "DisplayValue" || token == "DebugValue" {
+                found.push(token.clone());
+            } else if token == "field" && at(1) == "::" && helper {
+                found.push(format!("field::{}", at(2)));
+            } else if token == "use" {
+                let end = tokens[i..]
+                    .iter()
+                    .position(|t| t == ";")
+                    .map_or(tokens.len(), |n| i + n);
+                if use_wraps_values(&tokens[i..end]) {
+                    found.push(tokens[i..end].concat());
                 }
             }
         }
-        // These files mark a `#[cfg(test)]` item before real log calls.
-        for file in ["window/controls.rs", "platform/mod.rs", "i18n.rs"] {
-            assert!(seen.get(file).is_some_and(|&n| n >= 1), "{file}: {seen:?}");
+        found
+    }
+
+    /// Whether the tokens of one `use` item, which names the crate `tracing` or
+    /// `tracing_core`, reach a path segment `field` (after `::`, `{` or `,`) that is
+    /// renamed (`field as f`), glob-imported (`field::*`), or opened as a group
+    /// (`field::{…}`, read by depth to its closing brace) that holds `display`, `debug`,
+    /// `*` or `self as`. The direct path `field::display` is left to the caller's own
+    /// rule, so it is reported once; the same words elsewhere in the item (a `debug!`
+    /// macro imported beside `field::Visit`) do not count, as they are not the helpers.
+    fn use_wraps_values(item: &[String]) -> bool {
+        let at = |k: usize| item.get(k).map_or("", String::as_str);
+        let names_crate = (0..item.len())
+            .any(|i| matches!(at(i), "tracing" | "tracing_core") && at(i + 1) == "::");
+        let reaches_helpers = (1..item.len()).any(|i| {
+            item[i] == "field"
+                && matches!(at(i - 1), "::" | "{" | ",")
+                && (at(i + 1) == "as"
+                    || (at(i + 1) == "::" && at(i + 2) == "*")
+                    || (at(i + 1) == "::"
+                        && at(i + 2) == "{"
+                        && group_wraps_values(&item[i + 2..])))
+        });
+        names_crate && reaches_helpers
+    }
+
+    /// Whether the brace group that opens at `group[0]` (up to its matching `}` by depth,
+    /// or the item's end if it does not close) holds `display`, `debug` or `*`, or `self
+    /// as` (the `field` module itself under another name), at any depth.
+    fn group_wraps_values(group: &[String]) -> bool {
+        let mut depth = 0usize;
+        for (k, token) in group.iter().enumerate() {
+            match token.as_str() {
+                "{" => depth += 1,
+                "}" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                "display" | "debug" | "*" => return true,
+                "self" if group.get(k + 1).is_some_and(|t| t == "as") => return true,
+                _ => {}
+            }
         }
-        for &(file, argument, count) in DEBUG_ALLOWED {
-            let used = debug_uses
+        false
+    }
+
+    /// `code`'s tokens outside whitespace: whole words (by `word_at`), `::` as one token,
+    /// each other character alone, and one `"` for each run of literal characters, so no
+    /// path is read across a literal.
+    fn path_tokens(code: &[(char, bool)]) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut i = 0;
+        while i < code.len() {
+            let (c, literal) = code[i];
+            if literal {
+                tokens.push(String::from("\""));
+                i += code[i..].iter().take_while(|&&(_, l)| l).count();
+            } else if c.is_whitespace() {
+                i += 1;
+            } else if is_identifier(c) {
+                let (word, end) = word_at(code, i);
+                tokens.push(word);
+                i = end;
+            } else if c == ':' && code.get(i + 1) == Some(&(':', false)) {
+                tokens.push(String::from("::"));
+                i += 2;
+            } else {
+                tokens.push(c.to_string());
+                i += 1;
+            }
+        }
+        tokens
+    }
+
+    /// What is wrong with how often each allowed form was used: every entry must be used
+    /// exactly its count; an empty result is a pass.
+    fn count_faults(
+        used: &std::collections::BTreeMap<(String, String), usize>,
+        allowed: &[Allowed],
+    ) -> Vec<String> {
+        let mut found = Vec::new();
+        for &(file, argument, count) in allowed {
+            let used = used
                 .get(&(file.to_owned(), argument.to_owned()))
                 .copied()
                 .unwrap_or(0);
@@ -1347,6 +1746,91 @@ mod tests {
                 ));
             }
         }
+        found
+    }
+
+    /// No log line of the app formats an error's text (`%`, an inline
+    /// format argument, `display`, `dyn Error`) or a path: a line logs a
+    /// kind Garim chose. Every `?` field is in `DEBUG_ALLOWED`, as often as
+    /// it says; a plain field named like an error is refused (a `&dyn
+    /// Error` passed plainly prints its whole source chain); no product
+    /// source wraps a value in tracing's `display`/`debug` helpers outside a
+    /// call ([`wrapped_value_uses`]).
+    ///
+    /// It reads the app's sources, `garim-vision`'s, and `garim-capture`'s
+    /// and `garim-vcam`'s without the Linux lane's paths (both `linux/`
+    /// directories and `garim-vcam/src/helper.rs`): their lines are shown in
+    /// the app's log as its own are. The Linux lane's are left out for who
+    /// owns them while that lane is paused; the first thing to settle there
+    /// when it resumes is v4l2loopback's module version, logged through a
+    /// value wrapped outside the call.
+    ///
+    /// Two lists: `DEBUG_ALLOWED` for `?` fields, and `FIXED_TEXT_ALLOWED`
+    /// for calls whose message is one `&'static str` passed whole, which
+    /// skip the `{` ban alone. Each entry must be used exactly its count.
+    ///
+    /// Not covered: other plain fields (left to review), `println!` and
+    /// `eprintln!`, `#[instrument(err)]` and `#[instrument]`'s fields,
+    /// `Span::record`, a macro of a crate's own that wraps a log call (none
+    /// exists), and a renamed `tracing`. And the scan's own limit, in every
+    /// crate it reads: only a measured item under the exact `#[cfg(test)]`
+    /// is removed; anything else test-only is read as product code, so a
+    /// test-only log line is judged like any other and can stand in, under
+    /// an exact count, for a product line of the same text (the harm: an
+    /// entry that outlives its line; any further use breaks the count).
+    /// Inside a macro's braces a marked item-like token run up to a `;` is
+    /// removed without a note (`scan/mod.rs`): `garim-core`'s convention
+    /// test refuses a marked field, arm or statement in `garim-app/src` but
+    /// not that macro shape (`m! { #[cfg(test)] const A, b; c }` is taken as
+    /// a measured `const` item); no read source holds a log call in a macro
+    /// body.
+    #[test]
+    fn no_log_line_in_the_app_formats_an_errors_text_or_a_path() {
+        let mut found = Vec::new();
+        let mut seen = std::collections::BTreeMap::new();
+        let mut debug_uses = std::collections::BTreeMap::new();
+        let mut fixed_uses = std::collections::BTreeMap::new();
+        for (file, source) in product_sources() {
+            let code = without_test_items(&lex(&source));
+            for wrapped in wrapped_value_uses(&code) {
+                found.push(format!("{file}: a value wrapped outside a call: {wrapped}"));
+            }
+            let calls = log_calls(&file, &source);
+            // A lexer thrown off anywhere in the file finds fewer calls
+            // than a plain reading of its lines.
+            let plain = plain_log_lines(&source);
+            assert!(calls.len() >= plain, "{file}: {} < {plain}", calls.len());
+            seen.insert(file.clone(), calls.len());
+            for call in calls {
+                found.extend(violations(&file, &call, DEBUG_ALLOWED, FIXED_TEXT_ALLOWED));
+                for argument in debug_arguments(&call) {
+                    *debug_uses.entry((file.clone(), argument)).or_insert(0) += 1;
+                }
+                *fixed_uses
+                    .entry((file.clone(), text(&compact(&call))))
+                    .or_insert(0) += 1;
+            }
+        }
+        // These files mark a `#[cfg(test)]` item before real log calls, or
+        // are the vision crate's files that log; the first three of the
+        // other crates' hold calls after a marked statement, and the last
+        // holds listed fixed-text calls: a walk that missed them
+        // would pass on nothing.
+        for file in [
+            "window/controls.rs",
+            "platform/mod.rs",
+            "i18n.rs",
+            "garim-vision/yunet.rs",
+            "garim-vision/landmarks.rs",
+            "garim-capture/macos/reopen.rs",
+            "garim-capture/windows/owner.rs",
+            "garim-vcam/windows/watch.rs",
+            "garim-vcam/macos/setup.rs",
+        ] {
+            assert!(seen.get(file).is_some_and(|&n| n >= 1), "{file}: {seen:?}");
+        }
+        found.extend(count_faults(&debug_uses, DEBUG_ALLOWED));
+        found.extend(count_faults(&fixed_uses, FIXED_TEXT_ALLOWED));
         assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
@@ -1423,13 +1907,149 @@ mod tests {
         ] {
             let calls = log_calls("made_up.rs", call);
             assert_eq!(calls.len(), 1, "{call}");
-            assert!(!violations("x.rs", &calls[0]).is_empty(), "{call}");
+            let found = violations("x.rs", &calls[0], DEBUG_ALLOWED, FIXED_TEXT_ALLOWED);
+            assert!(!found.is_empty(), "{call}");
         }
         let fine = log_calls(
             "made_up.rs",
             "tracing::error!(kind = \"load\", dynamic = 1, \"a dyn\");",
         );
-        assert_eq!(violations("x.rs", &fine[0]), Vec::<String>::new());
+        assert_eq!(
+            violations("x.rs", &fine[0], DEBUG_ALLOWED, FIXED_TEXT_ALLOWED),
+            Vec::<String>::new()
+        );
+    }
+
+    /// What the rule says of the one call in `source`, read as `file`, under
+    /// the lists `debug` and `fixed`.
+    fn judged(file: &str, source: &str, debug: &[Allowed], fixed: &[Allowed]) -> Vec<String> {
+        let calls = log_calls("made_up.rs", source);
+        assert_eq!(calls.len(), 1, "{source}");
+        violations(file, &calls[0], debug, fixed)
+    }
+
+    #[test]
+    fn a_listed_fixed_text_call_skips_only_the_brace_ban() {
+        let fixed = [("x.rs", "(\"{}\",x.to_string())", 1)];
+        assert_eq!(
+            judged(
+                "x.rs",
+                "tracing::info!(\"{}\", x.to_string());",
+                &[],
+                &fixed
+            ),
+            ["x.rs: `to_string` in (\"{}\",x.to_string())"]
+        );
+        let fixed = [("x.rs", "(\"{}\",t)", 1)];
+        let listed = "tracing::info!(\"{}\", t);";
+        assert_eq!(judged("x.rs", listed, &[], &fixed), Vec::<String>::new());
+        assert!(!judged("y.rs", listed, &[], &fixed).is_empty());
+        for refused in [
+            "tracing::info!(%e, \"{}\", t);",
+            "tracing::info!(\"{}\", u);",
+            "tracing::info!(\"m {error}\");",
+        ] {
+            assert!(
+                !judged("x.rs", refused, &[], &fixed).is_empty(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_debug_entry_matches_exactly() {
+        let debug = [("x.rs", "hr=?error.code()", 1)];
+        let listed = "tracing::warn!(hr = ?error.code(), \"m\");";
+        assert_eq!(judged("x.rs", listed, &debug, &[]), Vec::<String>::new());
+        let wider = "tracing::warn!(hr = ?error, \"m\");";
+        assert!(!judged("x.rs", wider, &debug, &[]).is_empty());
+        assert!(!judged("y.rs", listed, &debug, &[]).is_empty());
+    }
+
+    #[test]
+    fn an_entry_must_be_used_exactly_its_count() {
+        let used = |uses: &[(&str, &str, usize)]| {
+            uses.iter()
+                .map(|&(file, text, n)| ((file.to_owned(), text.to_owned()), n))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let once = [("x.rs", "a", 1)];
+        assert_eq!(
+            count_faults(&used(&[("x.rs", "a", 1)]), &once),
+            Vec::<String>::new()
+        );
+        assert!(!count_faults(&used(&[]), &once).is_empty());
+        assert!(!count_faults(&used(&[("x.rs", "a", 2)]), &once).is_empty());
+        let twice = [("x.rs", "b", 2)];
+        assert!(!count_faults(&used(&[("x.rs", "b", 1)]), &twice).is_empty());
+        // Uses in two files do not pool under one file's entry.
+        let in_two = used(&[("x.rs", "a", 1), ("y.rs", "a", 1)]);
+        assert!(!count_faults(&in_two, &[("x.rs", "a", 2)]).is_empty());
+        let both = [("x.rs", "a", 1), ("y.rs", "a", 1)];
+        assert_eq!(count_faults(&in_two, &both), Vec::<String>::new());
+    }
+
+    /// `wrapped_value_uses` on `source` as the real test reads it.
+    fn wrapped_in(source: &str) -> Vec<String> {
+        wrapped_value_uses(&without_test_items(&lex(source)))
+    }
+
+    #[test]
+    fn a_wrapped_value_is_found_in_each_spelling() {
+        for (source, hits) in [
+            ("use tracing::field::DisplayValue;", 1),
+            ("fn f() -> DebugValue<u8> {}", 1),
+            ("let v = tracing::field::display(x);", 1),
+            ("let v = tracing_core::field::debug(x);", 1),
+            (
+                "use tracing::field; fn f() { let v = field::display(x); }",
+                1,
+            ),
+            ("use tracing::field::{display, Field};", 1),
+            ("use tracing::field::*;", 1),
+            ("use tracing::field as f;", 1),
+            ("use tracing::{field as f, info};", 1),
+            ("fn f() { return field::display(x); }", 1),
+            ("let v = tracing :: field :: display(x);", 1),
+            (
+                "use tracing::{dispatcher::{self, Dispatch}, field::{Field, display}};",
+                1,
+            ),
+            (
+                "use tracing::{dispatcher::{self, Dispatch}, field as f};",
+                1,
+            ),
+            ("use tracing::field::{self as f};", 1),
+            ("use tracing::field::{self, *};", 1),
+        ] {
+            let found = wrapped_in(source);
+            assert_eq!(found.len(), hits, "{source}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn other_uses_of_those_words_pass() {
+        for source in [
+            "let v = my_field::display(x);",
+            "let s = path.display();",
+            "enum Display { A }",
+            "use tracing::field::{Field, Visit};",
+            "tracing::field::FieldSet::new(a, b)",
+            "let s = \"tracing::field::display(\";",
+            "use tracing::{debug, field::Visit};",
+            "use tracing::{field::Field, info as i};",
+            "use tracing::field::{self, Field};",
+        ] {
+            assert_eq!(wrapped_in(source), Vec::<String>::new(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_crlf_source_is_read_as_its_lf_form_by_the_wrapped_value_check() {
+        let lf = "use tracing::field\n    ::*;\nfn f() {\n    let v = field::debug(x);\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(wrapped_in(lf).len(), 2, "{:?}", wrapped_in(lf));
+        assert_eq!(wrapped_in(&crlf), wrapped_in(lf));
     }
 
     #[test]
@@ -1462,13 +2082,21 @@ mod tests {
         assert_eq!(call_texts(source), ["(kept)"]);
     }
 
+    /// The log calls of `source` and how many of them the rule refuses.
+    fn calls_and_refused(source: &str) -> (Vec<String>, usize) {
+        let refused = log_calls("made_up.rs", source)
+            .iter()
+            .filter(|call| {
+                !violations("made_up.rs", call, DEBUG_ALLOWED, FIXED_TEXT_ALLOWED).is_empty()
+            })
+            .count();
+        (call_texts(source), refused)
+    }
+
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn an_unknown_marked_item_fails_the_scan() {
-        log_calls(
-            "made_up.rs",
-            "#[cfg(test)]\nunion S;\nfn a() { tracing::info!(n); }",
-        );
+    fn a_marked_union_hides_no_call_after_it() {
+        let source = "#[cfg(test)]\nunion S;\nfn a() { tracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     /// The product function after every planted marked thing below.
@@ -1487,65 +2115,66 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_fn_without_an_end_stops_the_scan() {
-        call_texts(&format!("#[cfg(test)]\nfn f() {{{KEPT}"));
+    fn a_marked_fn_without_an_end_hides_no_call_in_it() {
+        let source = "#[cfg(test)]\nfn f() { tracing::info!(%x);";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_use_without_its_end_in_a_block_stops_the_scan() {
-        call_texts(&format!("fn m() {{ #[cfg(test)]\nuse x::y }}{KEPT}"));
+    fn a_marked_use_without_its_end_hides_no_call_after_it() {
+        let source = "fn m() { #[cfg(test)]\nuse x::y }\nfn a() { tracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_const_generic_parameter_stops_the_scan() {
-        call_texts(&format!("fn g<#[cfg(test)] const N: usize>() {{}}{KEPT}"));
+    fn a_marked_const_generic_parameter_hides_no_call_in_the_body() {
+        let source = "fn g<#[cfg(test)] const N: usize>() { tracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_const_generic_parameter_behind_another_attribute_stops_the_scan() {
-        call_texts(&format!(
-            "fn g<#[allow(unused)] #[cfg(test)] const N: usize>() {{}}{KEPT}"
-        ));
+    fn a_marked_const_generic_parameter_behind_another_attribute_hides_no_call_in_the_body() {
+        let source = "fn g<#[allow(unused)] #[cfg(test)] const N: usize>() { tracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_macro_body_with_a_metavariable_stops_the_scan() {
-        call_texts(&format!(
-            "macro_rules! m {{ ($x:expr) => {{ #[cfg(test)]\nconst A: u8 = $x; }}; }}{KEPT}"
-        ));
+    fn a_macro_body_with_a_metavariable_hides_no_call_after_it() {
+        let source = concat!(
+            "macro_rules! m { ($x:expr) => { #[cfg(test)]\nconst A: u8 = $x; }; }",
+            "\nfn a() { tracing::info!(%x); }"
+        );
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_field_named_union_stops_the_scan() {
-        call_texts(&format!("struct S {{ #[cfg(test)]\nunion: u8 }}{KEPT}"));
+    fn a_marked_field_named_union_hides_no_call_after_the_struct() {
+        let source = "struct S { #[cfg(test)]\nunion: u8 }\nfn a() { tracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_arm_binding_union_stops_the_scan() {
-        call_texts(&format!(
-            "fn f(x: u8) {{ match x {{ #[cfg(test)]\nunion => {{}} }} }}{KEPT}"
-        ));
+    fn a_marked_arm_hides_no_call_in_its_body() {
+        let source = "fn f(x: u8) { match x { #[cfg(test)]\nunion => { tracing::info!(%x); } } }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "a log call that does not end")]
+    fn a_statement_under_not_test_is_judged() {
+        let source = "fn a() { #[cfg(not(test))]\ntracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
+    }
+
+    #[test]
+    fn a_statement_under_any_test_is_judged() {
+        let source = "fn a() { #[cfg(any(test, feature = \"fake\"))]\n{ tracing::info!(%x); } }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "a log call that does not end: made_up.rs")]
     fn a_log_call_that_does_not_end_stops_the_scan() {
         call_texts("fn a() { tracing::info!(x");
-    }
-
-    /// The scanner notes the line where the marked thing starts, after
-    /// the marker: one substring holds the file and that line.
-    #[test]
-    #[should_panic(expected = "made_up.rs: [\"fn f() {\"]")]
-    fn the_stop_names_the_file_and_the_place() {
-        call_texts("#[cfg(test)]\nfn f() {");
     }
 
     /// A prefixed raw string read as a plain one would end at its inner
@@ -1620,7 +2249,9 @@ mod tests {
         let start = file.find("fnopen_window(").unwrap();
         let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
         let expected = concat!(
-            "letsource=garim_app::source::RealSource::new(paths,artwork)",
+            "letsource=ifmarker.camera{",
+            "garim_app::source::RealSource::for_camera_start(paths,artwork)",
+            "}else{garim_app::source::RealSource::new(paths,artwork)}",
             ".with_reader",
             "_demand(garim_app::platform::reader_demand(garim_app::platform::SYSTEM));"
         );
@@ -1636,7 +2267,7 @@ mod tests {
             let body = &file[start..end];
             let asked = "lethas_segmenter=garim_app::install::has_segmenter(paths.as_ref());";
             let asked = body.find(asked);
-            let built = body.find("letsource=garim_app::source::RealSource::new(paths,artwork)");
+            let built = body.find("letsource=ifmarker.camera{");
             assert!(asked.is_some() && asked < built, "{ending:?}: {body}");
             // The settings are read before the artwork is decoded with the
             // stored picture and the own picture's copy from the settings'
@@ -1948,9 +2579,200 @@ mod tests {
             call.contains(",&mutstd::io::stderr())"),
             "main is: {main_only}"
         );
-        assert!(
-            call.contains(",open_window,take_instance_lock,&mutstd::io::stderr())"),
-            "main is: {main_only}"
+        let reads_lock_messages = concat!(
+            ",garim_app::start::CameraReads{",
+            "event:||garim_vcam::take_launch_event(LAUNCH_EVENT_BOUND),",
+            "console:garim_vcam::console_session,},",
+            "take_instance_lock,&mutstd::io::stderr())"
         );
+        assert!(call.contains(reads_lock_messages), "main is: {main_only}");
+    }
+
+    /// The window's picture holds the preview, which in the product is the
+    /// camera's picture: `main` passes no `Shot`, and `run` hands the
+    /// parts' one to the app by one line. Read through [`product_text`].
+    #[test]
+    fn the_product_never_asks_for_the_windows_picture() {
+        let main = product_text(include_str!("main.rs"));
+        assert_eq!(main.matches("shot:").count(), 1, "shot: in main");
+        assert_eq!(main.matches("shot:None,").count(), 1, "shot:None, in main");
+        let app = product_text(include_str!("window/app.rs"));
+        let start = app.find("pubfnrun(").expect("run");
+        let end = start + app[start..].find("Box::new(app)").expect("the app");
+        let handed = "app.shot=ShotState::from(parts.shot);";
+        assert_eq!(
+            app[start..end].matches(handed).count(),
+            1,
+            "{handed} in run"
+        );
+    }
+
+    /// `source`'s product code as the repository's scanner reads it, with
+    /// whitespace outside literals removed: the form the needles below are
+    /// written in. The scanner removes comments and each item marked
+    /// exactly `#[cfg(test)]` at an item position, wherever in the file it
+    /// stands; anything it cannot measure stays and is read as product
+    /// code, which can only make a guard stricter. A literal's text is
+    /// kept, so a call spelt in a string is found too.
+    fn product_text(source: &str) -> String {
+        text(&compact(&without_test_items(&lex(source))))
+    }
+
+    /// A file is read on past a test item: product code after it is kept,
+    /// and only the item itself is dropped.
+    #[test]
+    fn product_text_reads_past_a_test_item() {
+        let source = concat!(
+            "fn a() {}\n#[cfg(test)]\nfn t() { hidden_in_test(); }\n",
+            "fn late() { request_screenshot(); }\n"
+        );
+        let read = product_text(source);
+        assert!(read.contains("fna(){}"), "{read}");
+        assert!(read.contains("request_screenshot"), "{read}");
+        assert!(!read.contains("hidden_in_test"), "{read}");
+    }
+
+    /// Every `.rs` file under the crate's directory `dir`, as its path from
+    /// the crate (with `/`) and its [`product_text`]; none when `dir` does
+    /// not exist.
+    fn product_texts_under(dir: &str) -> Vec<(String, String)> {
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut pending = vec![crate_dir.join(dir)];
+        let mut files = Vec::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let shown = path.strip_prefix(crate_dir).unwrap().to_string_lossy();
+                let source = std::fs::read_to_string(&path).unwrap();
+                files.push((shown.replace('\\', "/"), product_text(&source)));
+            }
+        }
+        files
+    }
+
+    /// The crate's product files under `src`, as `product_sources` walks
+    /// them (whole test files left out), each named `src/<path>` with its
+    /// [`product_text`].
+    fn app_product_texts() -> Vec<(String, String)> {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        sources_under(&src, "src/")
+            .into_iter()
+            .map(|(shown, source)| (shown, product_text(&source)))
+            .collect()
+    }
+
+    /// Each file of `files` (name, text) in which `needle` occurs, with
+    /// how often, sorted by name.
+    fn occurrences(files: &[(String, String)], needle: &str) -> Vec<(String, usize)> {
+        let mut found: Vec<(String, usize)> = files
+            .iter()
+            .filter_map(|(name, text)| {
+                let count = text.matches(needle).count();
+                (count > 0).then(|| (name.clone(), count))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The names of the manifests among `manifests` (name, text) that
+    /// mention `feature`.
+    fn manifests_naming(manifests: &[(String, String)], feature: &str) -> Vec<String> {
+        manifests
+            .iter()
+            .filter(|(_, text)| text.contains(feature))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The workspace's root `Cargo.toml` and the manifest of every member
+    /// its `members` names, as a name from the workspace's root and the
+    /// text. An entry ending in `/*` stands for every directory under it
+    /// that holds a `Cargo.toml`; any other entry is the member's path.
+    fn workspace_manifests() -> Vec<(String, String)> {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::fs::read_to_string(workspace.join("Cargo.toml")).unwrap();
+        let table: toml::Table = root.parse().unwrap();
+        let members = table["workspace"]["members"].as_array().unwrap();
+        let mut dirs = Vec::new();
+        for member in members {
+            let member = member.as_str().unwrap();
+            let Some(parent) = member.strip_suffix("/*") else {
+                dirs.push(member.to_owned());
+                continue;
+            };
+            for entry in std::fs::read_dir(workspace.join(parent)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.join("Cargo.toml").is_file() {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    dirs.push(format!("{parent}/{name}"));
+                }
+            }
+        }
+        let mut manifests = vec![("Cargo.toml".to_owned(), root.clone())];
+        for dir in dirs {
+            let name = format!("{dir}/Cargo.toml");
+            let text = std::fs::read_to_string(workspace.join(&name)).unwrap();
+            manifests.push((name, text));
+        }
+        manifests
+    }
+
+    /// The picture of the window leaves it one way: the one screenshot
+    /// request in `window/app.rs`, whose callback is the `Shot`'s. No other
+    /// product code asks for pixels, builds or names a `Shot` beside its
+    /// declaration, and only the development example sets one. eframe's
+    /// `__screenshot` feature (a picture saved to a path from the
+    /// environment) is named in no workspace manifest. Every file through
+    /// [`product_text`].
+    #[test]
+    fn the_windows_picture_has_one_way_out() {
+        let src = app_product_texts();
+        // Files with a `#[cfg(test)]` item before product code are read.
+        for read in ["src/platform/mod.rs", "src/window/mod.rs", "src/lib.rs"] {
+            assert!(src.iter().any(|(name, _)| name == read), "{read}");
+        }
+        let app = vec![("src/window/app.rs".to_owned(), 1)];
+        assert_eq!(occurrences(&src, "ViewportCommand::Screenshot"), app);
+        assert_eq!(occurrences(&src, "ScreenshotCallback"), app);
+        assert_eq!(occurrences(&src, "Shot{"), app);
+        assert_eq!(occurrences(&src, "pubstructShot{"), app);
+        let none = ["Shot::", "shot:Some", "request_screenshot", "read_pixels"];
+        for needle in none.into_iter().chain(["read_screen_rgb", "copy_image"]) {
+            assert_eq!(occurrences(&src, needle), Vec::new(), "{needle}");
+        }
+        let others: Vec<_> = ["examples", "tests", "benches"]
+            .into_iter()
+            .flat_map(product_texts_under)
+            .collect();
+        for read in ["examples/replay_measure/main.rs", "benches/preview.rs"] {
+            assert!(others.iter().any(|(name, _)| name == read), "{read}");
+        }
+        let example = vec![("examples/fake_video.rs".to_owned(), 1)];
+        assert_eq!(occurrences(&others, "Shot{"), example);
+        for needle in ["Shot::", "shot:Some"] {
+            for (name, _) in occurrences(&others, needle) {
+                assert_eq!(name, "examples/fake_video.rs", "{needle}");
+            }
+        }
+        let manifests = workspace_manifests();
+        let names: Vec<&str> = manifests.iter().map(|(name, _)| name.as_str()).collect();
+        for member in [
+            "crates/garim-app/Cargo.toml",
+            "platform/linux/garim-camera-helper/Cargo.toml",
+        ] {
+            assert!(names.contains(&member), "{member} in {names:?}");
+        }
+        assert_eq!(
+            manifests_naming(&manifests, "__screenshot"),
+            Vec::<String>::new()
+        );
+        // The helper sees a feature where one is named.
+        let named = [(
+            "x".to_owned(),
+            r#"eframe = { features = ["__screenshot"] }"#.to_owned(),
+        )];
+        assert_eq!(manifests_naming(&named, "__screenshot"), ["x"]);
     }
 }

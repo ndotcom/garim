@@ -13,6 +13,8 @@ settings-camera-default-named = Default camera ({ $name })
 # draft (camera picker): not yet confirmed by the maintainer
 settings-camera-absent = { $name } · not connected
 # draft (camera picker): not yet confirmed by the maintainer
+settings-camera-unnamed = Unnamed camera
+# draft (camera picker): not yet confirmed by the maintainer
 settings-camera-note-in-use = The camera in use changes after the video app disconnects.
 # draft (A4-6): not yet confirmed by the maintainer
 settings-face-lost = When no face is found
@@ -38,6 +40,8 @@ settings-as-is-detail = Even when no face is found, the picture goes out as it i
 confirm-as-is-title = Show the picture as is when no face is found?
 # draft (A4-6): not yet confirmed by the maintainer
 confirm-as-is-body = While no face is found, the uncovered picture goes to the meeting app as it is.
+# draft (windows, not shown): not yet confirmed by the maintainer
+confirm-as-is-body-windows = { confirm-as-is-body } While Garim's window is minimised, is closed to the tray, or shows Settings, Help or a screen opened from Settings, this setting is not used: soon "Blur the whole picture" is used in its place.
 # draft (A4-6): not yet confirmed by the maintainer
 confirm-as-is-keep = Keep it covered
 # draft (A4-6): not yet confirmed by the maintainer

@@ -131,6 +131,7 @@ impl MaskRig {
             face_lost: self.rig.face_lost,
             margin: self.rig.margin,
             covering: self.rig.covering,
+            unreported_low: self.rig.unreported_low,
         }
     }
 
@@ -1328,6 +1329,7 @@ impl Input {
             face_lost: self.face_lost,
             margin: self.margin,
             covering: Covering::On,
+            unreported_low: false,
         }
     }
 }
@@ -1485,6 +1487,7 @@ proptest! {
                     face_lost: FaceLostSetting::StrongBlur,
                     margin: CoverMargin::Generous,
                     covering: Covering::On,
+                    unreported_low: false,
                 };
                 prop_assert_eq!(pair.plan(&input, (ready, ready)), Ok(()), "at {}", now);
             }
@@ -1700,6 +1703,7 @@ fn steady_input(stamp: FrameStamp, tracks: &[FaceTrack]) -> PolicyInput<'_> {
         face_lost: FaceLostSetting::StrongBlur,
         margin: CoverMargin::Generous,
         covering: Covering::On,
+        unreported_low: false,
     }
 }
 
@@ -2572,4 +2576,20 @@ fn a_neutral_window_drops_the_first_mask_bit() {
     assert_the_bit_is_dropped(|m| {
         assert_eq!(m.step(66, &crowd(), &[]), PolicyOutput::Neutral, "premise");
     });
+}
+
+/// The health-mask style's own plan (`fill_masked`) reads the tracker's
+/// bit for a detection under its start bar as `fill` does (#38).
+#[test]
+fn the_hold_plan_is_not_for_freeze_within_the_grace_of_an_unreported_low() {
+    let mut m = MaskRig::new();
+    let faces = [face(1, 100)];
+    m.rig.unreported_low = true;
+    assert_eq!(m.step(0, &faces, &[]), PolicyOutput::Covered);
+    assert!(!m.rig.plan.may_freeze(), "the frame with the bit");
+    m.rig.unreported_low = false;
+    assert_eq!(m.step(500, &faces, &[]), PolicyOutput::Covered);
+    assert!(!m.rig.plan.may_freeze(), "at the end of the grace");
+    assert_eq!(m.step(501, &faces, &[]), PolicyOutput::Covered);
+    assert!(m.rig.plan.may_freeze(), "past the grace");
 }

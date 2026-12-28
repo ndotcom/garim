@@ -417,6 +417,7 @@ pub fn run_masked(
                     face_lost: frame_step.face_lost,
                     margin: frame_step.margin,
                     covering: frame_step.covering,
+                    unreported_low: false,
                 };
                 if frame_step.mask_hold {
                     let landmarks = |targets| answer(frame_step, targets);

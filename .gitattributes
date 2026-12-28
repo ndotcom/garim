@@ -12,3 +12,5 @@ fuzz/seeds/update_manifest/** -text
 crates/garim-app/src/updater/keys/* -text
 # The list of released targets: check-draft.sh refuses a carriage return, so it keeps LF on every checkout.
 scripts/release-targets -text
+# Standard licence texts whose SHA-256 the licence page check holds (their SOURCE.md); keep the bytes.
+scripts/fixtures/licence-texts/*.txt -text

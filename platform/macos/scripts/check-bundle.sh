@@ -19,6 +19,17 @@
 #                 (Mach-O type DYLIB or BUNDLE, or a name ending in .dylib or
 #                 .so) outside Contents/Frameworks;
 #                 Contents/Resources/Garim.icns, the app icon, not empty
+#   agent         Contents/Library holds exactly SystemExtensions and
+#                 LaunchAgents; LaunchAgents holds exactly
+#                 me.netwalk.garim.camera-start.plist, a regular file that
+#                 lints, with exactly the keys of AGENT_KEYS (any other key,
+#                 KeepAlive or ThrottleInterval among them, fails), each in
+#                 the agent's one form: its Label, BundleProgram
+#                 Contents/MacOS/<CFBundleExecutable>, ProgramArguments
+#                 <CFBundleExecutable> --started-by-camera, LaunchEvents one
+#                 notifyd stream with one entry whose one Notification is
+#                 the camera extension's, RunAtLoad false,
+#                 LimitLoadToSessionType Aqua, ProcessType Interactive
 #   runtime-once  no other file has the runtime library's SHA-256 or a name
 #                 starting with libonnxruntime in any case (the extension
 #                 included)
@@ -82,11 +93,22 @@
 #                 included) carries com.apple.quarantine or
 #                 com.apple.metadata:kMDItemWhereFroms (a downloaded file's
 #                 marks); only names are read, never a value
+#   not-running   each extension holds Contents/Resources/not-running.png,
+#                 the "Garim is not running" picture (ADR-0012 rule 1), a
+#                 regular file (not a link) whose first 26 bytes are the PNG
+#                 signature and a header of width 1280, height 720, bit
+#                 depth 8 and colour type 2 or 6 (8-bit RGB or RGBA); with
+#                 --not-running, byte-equal to that file (the repository's
+#                 assets/not-running/not-running.png); and, while an
+#                 extension holds the picture, Contents/Resources/licenses/
+#                 assets/icons/LICENSE (Lucide's, for the picture's
+#                 camera-off glyph, Lucide's icon `video-off`) and
+#                 THIRD_PARTY.md, not empty
 #
 # usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml>
 #            [--workspace-manifest <Cargo.toml>] [--extension-version <CameraExtension/VERSION>]
 #            [--i18n <the repository's i18n>] [--release] [--minimum report]
-#            [--developer-team required]
+#            [--developer-team required] [--not-running <png>]
 # --release requires --workspace-manifest and --extension-version.
 # A model's NOTICE is required when the manifest's directory holds <model>/NOTICE.
 #
@@ -142,6 +164,15 @@ REPOSITORY_URL=https://github.com/ndotcom/garim
 APP_ID=me.netwalk.garim
 EXTENSION_ID=me.netwalk.garim.camera-extension
 EXECUTABLE=Garim
+# The launch agent (ADR-0012 item 2): HostApp/me.netwalk.garim.camera-start.plist,
+# whose keys are exactly these. The notification's name is the camera
+# extension's StartSignal.name and the argument garim-vcam's
+# STARTED_BY_CAMERA_ARGUMENT.
+AGENT_LABEL=me.netwalk.garim.camera-start
+AGENT_FILE=$AGENT_LABEL.plist
+AGENT_KEYS=(Label BundleProgram ProgramArguments LaunchEvents RunAtLoad LimitLoadToSessionType ProcessType)
+START_NOTIFICATION=me.netwalk.garim.camera-reader-started
+STARTED_BY_CAMERA=--started-by-camera
 # Names a bundle path may use. Anything else (a backslash, a newline, a
 # control character) fails `layout`: the bundle's own names never need it,
 # and a tool that prints or escapes such a name differently cannot then hide
@@ -152,11 +183,12 @@ BUILD_NUMBER='^[0-9]+(\.[0-9]+){0,2}$'
 scripts=$(cd "$(dirname "$0")" && pwd)
 
 usage() {
-    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--workspace-manifest <Cargo.toml>] [--extension-version <CameraExtension/VERSION>] [--i18n <dir>] [--release] [--minimum report] [--developer-team required]" >&2
+    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--workspace-manifest <Cargo.toml>] [--extension-version <CameraExtension/VERSION>] [--i18n <dir>] [--release] [--minimum report] [--developer-team required] [--not-running <png>]" >&2
     exit 64
 }
 
 app="" manifest="" workspace_manifest="" extension_file="" i18n="" release=0 minimum_mode=enforce developer_team_required=0
+not_running=""
 while [[ $# -gt 0 ]]; do
     case $1 in
     --manifest)
@@ -203,6 +235,13 @@ while [[ $# -gt 0 ]]; do
         developer_team_required=1
         shift 2
         ;;
+    # The picture the extension must carry byte for byte: the repository's
+    # assets/not-running/not-running.png.
+    --not-running)
+        [[ $# -ge 2 ]] || usage
+        not_running=$2
+        shift 2
+        ;;
     -*) usage ;;
     *)
         [[ -z $app ]] || usage
@@ -217,6 +256,7 @@ done
 [[ -z $workspace_manifest || -f $workspace_manifest ]] || usage
 [[ -z $extension_file || -f $extension_file ]] || usage
 [[ -z $i18n || -d $i18n ]] || usage
+[[ -z $not_running || -f $not_running ]] || usage
 # A release check compares with the workspace version and reports nothing
 # it would otherwise fail on.
 ((release == 0)) || [[ -n $workspace_manifest && -n $extension_file && $minimum_mode == enforce ]] || usage
@@ -340,6 +380,85 @@ layout_of_extension() {
     if [[ $executable == */ || ! -f $executable || -L $executable ]] || ! is_macho "$executable"; then
         fail layout "$(rel "$1") has no regular Mach-O executable named by its CFBundleExecutable"
     fi
+}
+
+# The launch agent that starts Garim when a reader opens Garim Camera
+# (ADR-0012 item 2). Each value is compared in the XML form plutil prints
+# for it, so another type, a second argument, a second event stream, entry
+# or key under the event fails, and every key outside AGENT_KEYS is refused,
+# not only the ones the agent must never have (KeepAlive, StandardErrorPath,
+# EnvironmentVariables).
+rule_agent() {
+    local entries=() entry plist=$contents/Library/LaunchAgents/$AGENT_FILE executable key keys
+    while IFS= read -r -d '' entry; do entries+=("$(basename "$entry")"); done < <(find "$contents/Library" \
+        -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+    # Name by name: a name may hold a space, so the list is not joined.
+    if [[ ${#entries[@]} -ne 2 ]] || ! { [[ ${entries[0]} == SystemExtensions && ${entries[1]} == LaunchAgents ]] ||
+        [[ ${entries[0]} == LaunchAgents && ${entries[1]} == SystemExtensions ]]; }; then
+        fail agent "Contents/Library must hold exactly SystemExtensions and LaunchAgents; it holds ${#entries[@]} entries"
+    fi
+    entries=()
+    while IFS= read -r -d '' entry; do entries+=("$(basename "$entry")"); done < <(find "$contents/Library/LaunchAgents" \
+        -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+    if [[ ${#entries[@]} -ne 1 || ${entries[0]} != "$AGENT_FILE" || ! -f $plist || -L $plist ]]; then
+        fail agent "Contents/Library/LaunchAgents must hold exactly $AGENT_FILE, a regular file; it holds ${#entries[@]} entries"
+    fi
+    [[ -f $plist && ! -L $plist ]] || return 0
+    if ! plist_parses "$plist"; then
+        fail agent "$(rel "$plist") does not pass plutil -lint"
+        return 0
+    fi
+    keys=$(top_level_keys "$plist")
+    while IFS= read -r key; do
+        [[ -z $key ]] || is_agent_key "$key" || fail agent "it holds the key $key, which the agent does not have"
+    done <<<"$keys"
+    for key in "${AGENT_KEYS[@]}"; do
+        grep -qxF -- "$key" <<<"$keys" || fail agent "it lacks the key $key"
+    done
+    executable=$(plist_value "$host_plist" CFBundleExecutable)
+    agent_value "$plist" Label "<string>$AGENT_LABEL</string>" "$AGENT_LABEL"
+    agent_value "$plist" BundleProgram "<string>Contents/MacOS/$executable</string>" "Contents/MacOS/$executable"
+    agent_value "$plist" ProgramArguments \
+        $'<array>\n\t<string>'"$executable"$'</string>\n\t<string>'"$STARTED_BY_CAMERA"$'</string>\n</array>' \
+        "$executable $STARTED_BY_CAMERA"
+    agent_value "$plist" LaunchEvents "$(agent_events)" "the one notification $START_NOTIFICATION"
+    agent_value "$plist" RunAtLoad '<false/>' false
+    agent_value "$plist" LimitLoadToSessionType '<string>Aqua</string>' Aqua
+    agent_value "$plist" ProcessType '<string>Interactive</string>' Interactive
+}
+
+# agent_events: LaunchEvents in plutil's XML form: one stream, one entry,
+# one Notification.
+agent_events() {
+    printf '%s\n' '<dict>' $'\t<key>com.apple.notifyd.matching</key>' $'\t<dict>' \
+        $'\t\t<key>camera-reader-started</key>' $'\t\t<dict>' $'\t\t\t<key>Notification</key>' \
+        $'\t\t\t<string>'"$START_NOTIFICATION"'</string>' $'\t\t</dict>' $'\t</dict>' '</dict>'
+}
+
+# top_level_keys <plist>: the keys of the plist's top dictionary, one per
+# line, as plutil's XML form spells them (one element per line).
+top_level_keys() {
+    plutil -convert xml1 -o - "$1" 2>/dev/null | awk '
+        { line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line) }
+        line == "<dict>" || line == "<array>" { depth++; next }
+        line == "</dict>" || line == "</array>" { depth--; next }
+        depth == 1 && line ~ /^<key>.*<\/key>$/ { sub(/^<key>/, "", line); sub(/<\/key>$/, "", line); print line }' || true
+}
+
+is_agent_key() {
+    local key
+    for key in "${AGENT_KEYS[@]}"; do [[ $key != "$1" ]] || return 0; done
+    return 1
+}
+
+# agent_value <plist> <key> <the value's XML form> <the value in words>: a
+# missing key is reported by rule_agent's key list, not here.
+agent_value() {
+    local xml
+    xml=$(plutil -extract "$2" xml1 -o - "$1" 2>/dev/null) || return 0
+    xml=${xml#*'<plist version="1.0">'$'\n'}
+    xml=${xml%$'\n</plist>'}
+    [[ $xml == "$3" ]] || fail agent "its $2 is not $4"
 }
 
 # ADR-0019: the runtime library exists once, in Contents/Frameworks, and
@@ -873,7 +992,43 @@ rule_attributes() {
     done <<<"$listing"
 }
 
+# The "Garim is not running" picture of each extension. The header is read
+# byte by byte (od), so no image tool is needed and nothing is decoded: the
+# signature, IHDR, the size (big-endian), the bit depth and the colour type.
+# A palette, grey-scale or 16-bit file is refused: the extension draws the
+# picture into an 8-bit RGB buffer, and only for 8-bit RGB is every value
+# known to arrive unchanged.
+PNG_HEADER='137 80 78 71 13 10 26 10 [0-9]+ [0-9]+ [0-9]+ [0-9]+ 73 72 68 82 0 0 5 0 0 0 2 208 8 (2|6)'
+rule_not_running() {
+    local path picture header f carried=0
+    for path in ${EXTENSIONS[@]+"${EXTENSIONS[@]}"}; do
+        picture=$path/Contents/Resources/not-running.png
+        if [[ ! -e $picture && ! -L $picture ]]; then
+            fail not-running "$(rel "$picture") is missing"
+            continue
+        fi
+        if [[ -L $picture || ! -f $picture ]]; then
+            fail not-running "$(rel "$picture") is not a regular file"
+            continue
+        fi
+        carried=1
+        header=$(od -An -tu1 -N26 "$picture" 2>/dev/null | tr -s ' \n' '  ' || true)
+        header=${header# }
+        header=${header% }
+        [[ $header =~ ^$PNG_HEADER$ ]] ||
+            fail not-running "$(rel "$picture") is not a PNG of 1280x720, 8-bit RGB or RGBA (colour type 2 or 6)"
+        [[ -z $not_running ]] || cmp -s "$not_running" "$picture" ||
+            fail not-running "$(rel "$picture") is not the file --not-running names"
+    done
+    ((carried)) || return 0
+    for f in assets/icons/LICENSE THIRD_PARTY.md; do
+        [[ -f $contents/Resources/licenses/$f && -s $contents/Resources/licenses/$f ]] ||
+            fail not-running "the extension carries the not-running picture, so Contents/Resources/licenses/$f must be there and not empty"
+    done
+}
+
 rule_layout
+rule_agent
 rule_runtime_once
 rule_model_once
 rule_plist
@@ -887,4 +1042,5 @@ rule_not_the_tool
 rule_licences
 rule_developer_team
 rule_attributes
+rule_not_running
 exit "$failed"

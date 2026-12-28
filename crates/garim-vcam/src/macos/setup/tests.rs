@@ -467,7 +467,7 @@ fn no_entry_is_not_requested() {
 fn no_switched_on_copy_never_submits() {
     for entries in [vec![], vec![OFF], vec![GOING], vec![OFF, GOING]] {
         assert_eq!(
-            launch_decision(&Read::Entries(entries)),
+            launch_decision(&Read::Entries(entries), true),
             Launch::Skip(Skip::NoSwitchedOnCopy)
         );
     }
@@ -476,15 +476,356 @@ fn no_switched_on_copy_never_submits() {
 #[test]
 fn a_failed_or_pending_read_never_submits() {
     for read in [Read::Failed, Read::Pending] {
-        assert_eq!(launch_decision(&read), Launch::Skip(Skip::ReadFailed));
+        assert_eq!(launch_decision(&read, true), Launch::Skip(Skip::ReadFailed));
     }
 }
 
 #[test]
 fn a_switched_on_copy_submits() {
     for entries in [vec![ON], vec![GOING, ON], vec![OFF, ON]] {
-        assert_eq!(launch_decision(&Read::Entries(entries)), Launch::Submit);
+        assert_eq!(
+            launch_decision(&Read::Entries(entries), true),
+            Launch::Submit
+        );
     }
+}
+
+/// A start without a window (a camera reader's, ADR-0012 item 2) never
+/// submits at launch; its other answers are the window start's.
+#[test]
+fn a_start_without_a_window_never_submits_at_launch() {
+    for entries in [vec![ON], vec![OLD_ON], vec![GOING, ON], vec![OFF, ON]] {
+        assert_eq!(
+            launch_decision(&Read::Entries(entries), false),
+            Launch::Skip(Skip::ReadingOnly)
+        );
+    }
+    assert_eq!(
+        launch_decision(&Read::Entries(vec![OFF]), false),
+        Launch::Skip(Skip::NoSwitchedOnCopy)
+    );
+    assert_eq!(
+        launch_decision(&Read::Failed, false),
+        Launch::Skip(Skip::ReadFailed)
+    );
+}
+
+// --- the start agent's rule -------------------------------------------------
+
+#[test]
+fn agent_step_registers_only_when_no_registration_is_known() {
+    for status in [3, 0] {
+        assert_eq!(agent_step(status), AgentStep::Register, "status {status}");
+    }
+    for status in [1, 2, -1, 7] {
+        assert_eq!(agent_step(status), AgentStep::Leave, "status {status}");
+    }
+}
+
+/// `ensure_agent` over scripted status reads; the reads made and the
+/// registrations made, with the outcome.
+fn ensured(statuses: &[isize], answer: Result<(), isize>) -> (AgentOutcome, usize, usize) {
+    let mut reads = 0;
+    let mut registrations = 0;
+    let outcome = ensure_agent(
+        || {
+            let status = statuses[reads.min(statuses.len() - 1)];
+            reads += 1;
+            status
+        },
+        || {
+            registrations += 1;
+            answer
+        },
+    );
+    (outcome, reads, registrations)
+}
+
+#[test]
+fn an_enabled_agent_is_never_registered() {
+    assert_eq!(ensured(&[1], Ok(())), (AgentOutcome::Left(1), 1, 0));
+}
+
+#[test]
+fn a_switched_off_agent_is_never_registered() {
+    assert_eq!(ensured(&[2], Ok(())), (AgentOutcome::Left(2), 1, 0));
+}
+
+#[test]
+fn an_unknown_status_is_never_registered() {
+    for status in [-1, 7] {
+        assert_eq!(
+            ensured(&[status], Ok(())),
+            (AgentOutcome::Left(status), 1, 0)
+        );
+    }
+}
+
+#[test]
+fn a_registration_is_one_call_followed_by_one_more_status_read() {
+    assert_eq!(
+        ensured(&[3, 1], Ok(())),
+        (AgentOutcome::Registered { status_after: 1 }, 2, 1)
+    );
+}
+
+#[test]
+fn an_error_is_not_tried_again_and_the_status_is_still_read() {
+    assert_eq!(
+        ensured(&[3, 1], Err(5)),
+        (
+            AgentOutcome::Answered {
+                code: 5,
+                status_after: 1
+            },
+            2,
+            1
+        )
+    );
+}
+
+#[test]
+fn a_registration_that_leaves_the_status_unregistered_reports_it() {
+    assert_eq!(
+        ensured(&[0, 3], Ok(())),
+        (AgentOutcome::Registered { status_after: 3 }, 2, 1)
+    );
+}
+
+// --- when the machine asks for the start agent ------------------------------
+
+/// A machine that counts `Effect::EnsureStartAgent` over every step it is
+/// given, its `Start` included.
+struct Asking {
+    machine: Machine,
+    asks: usize,
+}
+
+impl Asking {
+    /// Started from `here`; the launch read's id, if one was submitted.
+    fn started(window_start: bool, here: Here) -> (Asking, Option<u64>) {
+        let mut asking = Asking {
+            machine: Machine::new(Bounds::PRODUCT, window_start),
+            asks: 0,
+        };
+        let read = reads_in(&asking.step(Event::Start(here))).first().copied();
+        (asking, read)
+    }
+
+    /// The launch read's id of an installed window start.
+    fn installed() -> (Asking, u64) {
+        let (asking, read) = Asking::started(true, installed());
+        (asking, read.unwrap_or_default())
+    }
+
+    fn step(&mut self, event: Event) -> Vec<Effect> {
+        let effects = self.machine.step(event);
+        self.asks += asks_in(&effects);
+        effects
+    }
+
+    /// A refresh's read, answered with `entries`.
+    fn reread(&mut self, entries: &[Entry]) {
+        let read = one(reads_in(&self.step(Event::Refresh)));
+        self.step(found(read, entries));
+    }
+}
+
+fn asks_in(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|e| **e == Effect::EnsureStartAgent)
+        .count()
+}
+
+#[test]
+fn the_agent_is_asked_for_once_when_the_copy_is_on_and_the_user_opened_the_window() {
+    // The read first: the effect comes with the user's opening.
+    let (mut asking, read) = Asking::installed();
+    assert_eq!(asks_in(&asking.step(found(read, &[ON]))), 0);
+    assert_eq!(asks_in(&asking.step(Event::UserOpened)), 1);
+    asking.reread(&[ON]);
+    asking.step(Event::UserOpened);
+    asking.reread(&[ON]);
+    assert_eq!(asking.asks, 1, "the read first");
+    // The opening first: the effect comes with the read.
+    let (mut asking, read) = Asking::installed();
+    assert_eq!(asks_in(&asking.step(Event::UserOpened)), 0);
+    assert_eq!(asks_in(&asking.step(found(read, &[ON]))), 1);
+    asking.step(Event::UserOpened);
+    asking.reread(&[ON]);
+    asking.step(Event::UserOpened);
+    assert_eq!(asking.asks, 1, "the opening first");
+}
+
+/// The start an unattended install makes: its window is never opened by
+/// the user.
+#[test]
+fn a_window_the_user_never_opened_asks_for_nothing() {
+    let (mut asking, read) = Asking::installed();
+    let activation = one(activations_in(&asking.step(found(read, &[ON]))));
+    let reread = one(reads_in(&asking.step(completed(activation))));
+    asking.step(found(reread, &[ON]));
+    asking.reread(&[ON]);
+    asking.step(Event::Listed(true));
+    assert_eq!(asking.asks, 0);
+}
+
+#[test]
+fn the_user_opening_with_the_launch_read_still_pending_asks_for_nothing_until_it_answers() {
+    let (mut asking, read) = Asking::installed();
+    asking.step(Event::UserOpened);
+    asking.step(Event::Listed(true));
+    asking.step(Event::Refresh);
+    assert_eq!(asking.asks, 0, "the launch read has not answered");
+    assert_eq!(asks_in(&asking.step(found(read, &[ON]))), 1);
+    assert_eq!(asking.asks, 1);
+}
+
+#[test]
+fn a_read_with_no_switched_on_copy_asks_for_nothing() {
+    for entries in [vec![], vec![OFF], vec![OLD_AWAITING]] {
+        let (mut asking, read) = Asking::installed();
+        asking.step(Event::UserOpened);
+        asking.step(found(read, &entries));
+        asking.reread(&entries);
+        asking.step(Event::UserOpened);
+        assert_eq!(asking.asks, 0, "{entries:?}");
+    }
+}
+
+#[test]
+fn a_failed_read_asks_for_nothing() {
+    let (mut asking, read) = Asking::installed();
+    asking.step(Event::UserOpened);
+    asking.step(failed(read, 1));
+    asking.step(Event::UserOpened);
+    let (mut asking_bound, read) = Asking::installed();
+    asking_bound.step(Event::UserOpened);
+    asking_bound.step(Event::Timer(Timer::ReadBound(read)));
+    assert_eq!((asking.asks, asking_bound.asks), (0, 0));
+}
+
+#[test]
+fn a_failed_launch_read_then_a_read_with_the_copy_on_asks_once() {
+    let (mut asking, read) = Asking::installed();
+    asking.step(Event::UserOpened);
+    asking.step(failed(read, 1));
+    assert_eq!(asking.asks, 0);
+    asking.reread(&[ON]);
+    asking.reread(&[ON]);
+    asking.step(Event::UserOpened);
+    assert_eq!(asking.asks, 1);
+}
+
+#[test]
+fn an_enabled_copy_being_uninstalled_asks_for_nothing() {
+    for entries in [vec![GOING], vec![OLD_GOING], vec![GOING, OFF]] {
+        let (mut asking, read) = Asking::installed();
+        asking.step(Event::UserOpened);
+        asking.step(found(read, &entries));
+        asking.reread(&entries);
+        assert_eq!(asking.asks, 0, "{entries:?}");
+    }
+}
+
+/// The agent belongs to the host bundle, so the old copy that is still
+/// switched on while its replacement is in flight counts.
+#[test]
+fn a_replacement_in_flight_with_the_old_copy_on_asks_once() {
+    let (mut asking, read) = Asking::installed();
+    asking.step(Event::UserOpened);
+    let effects = asking.step(found(read, &[OLD_ON]));
+    let activation = one(activations_in(&effects));
+    assert_eq!(asks_in(&effects), 1);
+    asking.step(Event::Replacing { id: activation });
+    asking.reread(&[OLD_ON, OLD_AWAITING]);
+    asking.step(Event::UserOpened);
+    assert_eq!(asking.asks, 1);
+}
+
+#[test]
+fn a_reading_only_driver_never_asks_for_the_agent() {
+    let (mut asking, read) = Asking::started(false, installed());
+    let read = read.unwrap_or_default();
+    asking.step(Event::UserOpened);
+    asking.step(found(read, &[OLD_ON]));
+    let activation = one(activations_in(&asking.step(Event::Request)));
+    let reread = one(reads_in(&asking.step(completed(activation))));
+    asking.step(found(reread, &[ON]));
+    asking.step(Event::UserOpened);
+    asking.reread(&[ON]);
+    assert_eq!(asking.asks, 0);
+}
+
+/// In a bundle that is not installed no read is submitted, so no read can be
+/// accepted and no switched-on copy is ever known: the read's condition
+/// already keeps the agent from being asked. The `installed` condition is a
+/// second guard that no test can isolate; this test pins only the outcome.
+#[test]
+fn a_bundle_that_is_not_installed_never_asks_for_the_agent() {
+    let (mut asking, read) = Asking::started(true, not_installed());
+    assert_eq!(read, None);
+    asking.step(Event::UserOpened);
+    for event in [
+        Event::Refresh,
+        found(1, &[ON]),
+        Event::Request,
+        found(2, &[ON]),
+    ] {
+        asking.step(event);
+    }
+    asking.step(Event::UserOpened);
+    assert_eq!(asking.asks, 0);
+}
+
+/// The shell carries the machine's effect to the system once, from the
+/// user's opening through `Driver::user_opened_window`.
+#[test]
+fn the_driver_hands_the_agent_to_the_system_once_after_the_user_opened() {
+    let (system, _) = fake(false);
+    let agents = Arc::clone(&system.agents);
+    let driver = Driver::new(system, NEVER, installed);
+    barrier(&driver);
+    send(&driver, found(1, &[ON]));
+    assert_eq!(agents.load(Ordering::Relaxed), 0, "not opened yet");
+    driver.user_opened_window();
+    barrier(&driver);
+    assert_eq!(agents.load(Ordering::Relaxed), 1);
+    driver.user_opened_window();
+    driver.refresh();
+    barrier(&driver);
+    assert_eq!(agents.load(Ordering::Relaxed), 1, "once per run");
+}
+
+/// A switched-on copy is really read on the reading-only driver (by the
+/// press's route: the launch read shows the copy off, the press's
+/// activation completes and its re-read shows it on) after the user's
+/// opening: only the start without a window keeps the agent from being
+/// asked.
+#[test]
+fn a_reading_only_driver_hands_nothing_to_the_system() {
+    let (system, submits) = fake(false);
+    let agents = Arc::clone(&system.agents);
+    let driver = Driver::new_with(system, NEVER, installed, false);
+    barrier(&driver);
+    driver.user_opened_window();
+    send(&driver, found(1, &[OFF]));
+    driver.request();
+    barrier(&driver);
+    let activation = one(lock(&submits)
+        .iter()
+        .filter(|s| s.0 == Kind::Activation)
+        .map(|s| s.1)
+        .collect());
+    send(&driver, completed(activation));
+    let reread = lock(&submits).last().map_or(0, |&(_, id)| id);
+    assert_ne!(reread, activation, "the completion's re-read");
+    send(&driver, found(reread, &[ON]));
+    assert!(driver.snapshot().in_place, "the copy was read on");
+    driver.user_opened_window();
+    barrier(&driver);
+    assert_eq!(agents.load(Ordering::Relaxed), 0);
 }
 
 // --- replacement and error mapping -----------------------------------------
@@ -700,7 +1041,7 @@ fn one(ids: Vec<u64>) -> u64 {
 
 /// A machine whose `Start` (installed) has run; the launch read's id.
 fn started() -> (Machine, u64) {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     let read = one(reads_in(&machine.step(Event::Start(installed()))));
     (machine, read)
 }
@@ -758,7 +1099,7 @@ fn unlisted(machine: &mut Machine) -> (u64, u64) {
 
 #[test]
 fn the_step_submits_one_read_bounded_at_five_seconds() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     assert_eq!(
         machine.step(Event::Start(installed())),
         [
@@ -771,7 +1112,7 @@ fn the_step_submits_one_read_bounded_at_five_seconds() {
 
 #[test]
 fn outside_an_installed_bundle_the_step_ends_at_once() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     assert_eq!(
         machine.step(Event::Start(not_installed())),
         [Effect::LaunchEnded]
@@ -780,7 +1121,7 @@ fn outside_an_installed_bundle_the_step_ends_at_once() {
 
 #[test]
 fn outside_an_installed_bundle_nothing_is_ever_submitted() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     for event in [
         Event::Start(not_installed()),
         Event::Refresh,
@@ -800,6 +1141,72 @@ fn outside_an_installed_bundle_nothing_is_ever_submitted() {
         machine.face().0,
         DriverSetup::Failed(SetupFailure::NotInstalledBundle)
     );
+}
+
+/// A machine of a start without a window whose `Start` (installed) has
+/// run; the launch read's id.
+fn started_reading_only() -> (Machine, u64) {
+    let mut machine = Machine::new(Bounds::PRODUCT, false);
+    let read = one(reads_in(&machine.step(Event::Start(installed()))));
+    (machine, read)
+}
+
+const READING_ONLY_WORDS: &str = "a start for a camera reader: nothing is submitted at launch";
+
+#[test]
+fn a_reading_only_driver_reads_and_never_submits_at_launch() {
+    let (mut machine, read) = started_reading_only();
+    let mut effects = Vec::new();
+    let lines = log_record::logged(|| effects = machine.step(found(read, &[OLD_ON])));
+    assert_eq!(activations_in(&effects), [] as [u64; 0]);
+    assert_eq!(reads_in(&effects), [] as [u64; 0], "the launch read only");
+    assert!(
+        effects.contains(&Effect::LaunchEnded),
+        "the step ends with the read's answer: {effects:?}"
+    );
+    assert_eq!(count_of(&lines, READING_ONLY_WORDS), 1, "{lines:?}");
+    assert!(!machine.snapshot().replacing);
+    assert_eq!(machine.phase, Phase::Ended);
+}
+
+#[test]
+fn a_reading_only_driver_reports_the_extension_in_place() {
+    let (mut machine, read) = started_reading_only();
+    machine.step(found(read, &[OLD_ON]));
+    machine.step(Event::Listed(true));
+    let snapshot = machine.snapshot();
+    assert_eq!(snapshot.state, DriverSetup::Approved);
+    assert!(snapshot.in_place && snapshot.may_open, "{snapshot:?}");
+}
+
+#[test]
+fn a_press_after_a_reading_only_launch_submits_one_activation() {
+    let (system, submits) = fake(false);
+    let driver = Driver::new_with(system, NEVER, installed, false);
+    barrier(&driver);
+    send(&driver, found(1, &[OLD_ON]));
+    assert_eq!(
+        lock(&submits)
+            .iter()
+            .filter(|s| s.0 == Kind::Activation)
+            .count(),
+        0,
+        "nothing at launch"
+    );
+    assert!(driver.snapshot().requests_at_rest);
+    driver.request();
+    barrier(&driver);
+    let activations: Vec<u64> = lock(&submits)
+        .iter()
+        .filter(|s| s.0 == Kind::Activation)
+        .map(|s| s.1)
+        .collect();
+    let activation = one(activations);
+    assert!(!driver.snapshot().requests_at_rest, "the press is alive");
+    send(&driver, completed(activation));
+    let reread = lock(&submits).last().map_or(0, |&(_, id)| id);
+    send(&driver, found(reread, &[ON]));
+    assert!(driver.snapshot().requests_at_rest, "at rest again");
 }
 
 #[test]
@@ -1211,7 +1618,7 @@ fn a_second_request_while_one_is_in_flight_submits_nothing() {
 fn request_before_the_step_ended_or_outside_a_bundle_submits_nothing() {
     let (mut machine, _) = started();
     assert_eq!(machine.step(Event::Request), []);
-    let mut outside = Machine::new(Bounds::PRODUCT);
+    let mut outside = Machine::new(Bounds::PRODUCT, true);
     outside.step(Event::Start(not_installed()));
     assert_eq!(outside.step(Event::Request), []);
 }
@@ -1291,9 +1698,9 @@ fn a_refresh_during_the_launch_read_is_read_again_after_it() {
 fn a_refresh_outside_an_installed_bundle_says_nothing_to_read() {
     // The machine alone: in the driver `Start` is the queue's first block,
     // so no `Refresh` is stepped before it.
-    let mut before_start = Machine::new(Bounds::PRODUCT);
+    let mut before_start = Machine::new(Bounds::PRODUCT, true);
     assert_eq!(before_start.step(Event::Refresh), [Effect::NothingToRead]);
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     machine.step(Event::Start(not_installed()));
     assert_eq!(machine.step(Event::Refresh), [Effect::NothingToRead]);
     assert_eq!(machine.snapshot().last_read, LastRead::NothingRead);
@@ -1416,7 +1823,7 @@ fn may_open_needs_the_launch_step_and_in_place_and_latches() {
 
 #[test]
 fn a_host_that_is_not_installed_may_open_at_once() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     machine.step(Event::Start(not_installed()));
     assert_eq!(
         facts(&machine),
@@ -2160,7 +2567,10 @@ fn rests(machine: &Machine) -> bool {
 
 #[test]
 fn requests_are_not_at_rest_before_the_launch_step_has_ended() {
-    assert!(!rests(&Machine::new(Bounds::PRODUCT)), "a new machine");
+    assert!(
+        !rests(&Machine::new(Bounds::PRODUCT, true)),
+        "a new machine"
+    );
     let (machine, _) = started();
     assert!(!rests(&machine), "the launch read is pending");
 }
@@ -2180,7 +2590,7 @@ fn requests_are_at_rest_when_the_launch_submits_nothing() {
 
 #[test]
 fn requests_are_at_rest_outside_an_installed_bundle_once_started() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     assert!(!rests(&machine));
     machine.step(Event::Start(not_installed()));
     assert!(rests(&machine));
@@ -2368,6 +2778,8 @@ struct Fake {
     refuses: bool,
     tells: Tells,
     observes: bool,
+    /// Calls of `ensure_start_agent`; nothing is registered.
+    agents: Arc<AtomicUsize>,
 }
 
 type Tells = Arc<Mutex<Vec<Tell>>>;
@@ -2392,6 +2804,10 @@ impl System for Fake {
         lock(&self.tells).push(tell);
         self.observes.then(|| Observation::new(None))
     }
+
+    fn ensure_start_agent(&self) {
+        self.agents.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 type Submits = Arc<Mutex<Vec<(Kind, u64)>>>;
@@ -2409,6 +2825,7 @@ fn fake_observed(refuses: bool, observes: bool) -> (Box<Fake>, Submits, Tells) {
         refuses,
         tells: Arc::clone(&tells),
         observes,
+        agents: Arc::default(),
     });
     (system, submits, tells)
 }
@@ -2495,7 +2912,7 @@ fn wait_launch_step_returns_false_when_the_step_never_ends() {
 #[test]
 fn a_timer_that_cannot_be_scheduled_is_stepped_at_once() {
     let (system, submits) = fake(false);
-    let driver = Driver::with_schedule(system, NEVER, installed, |_, _, _| false);
+    let driver = Driver::with_schedule(system, NEVER, installed, true, |_, _, _| false);
     barrier(&driver);
     assert!(driver.launch_step_ended());
     // Every bound ends at once, the retries' too: three reads, counted in
@@ -3327,6 +3744,8 @@ impl System for Panicking {
     fn observe(&self, _: &DispatchQueue, _: Tell) -> Option<Observation> {
         None
     }
+
+    fn ensure_start_agent(&self) {}
 }
 
 #[test]
@@ -3604,6 +4023,8 @@ impl System for HeldActivation {
     fn observe(&self, _: &DispatchQueue, _: Tell) -> Option<Observation> {
         None
     }
+
+    fn ensure_start_agent(&self) {}
 }
 
 #[test]
@@ -3739,6 +4160,8 @@ impl System for Blocking {
     fn observe(&self, _: &DispatchQueue, _: Tell) -> Option<Observation> {
         None
     }
+
+    fn ensure_start_agent(&self) {}
 }
 
 #[test]
@@ -6133,7 +6556,7 @@ fn a_later_completed_request_does_not_bring_listed_stays_back_after_a_restart() 
 
 #[test]
 fn listed_stays_is_false_when_the_bundled_versions_could_not_be_read() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     let unread = Here {
         installed: true,
         ours: None,
@@ -6438,9 +6861,10 @@ enum EventKind {
     ReplacedWindow,
     LostCheck,
     Stayed,
+    UserOpened,
 }
 
-const EVENT_KINDS: [EventKind; 22] = [
+const EVENT_KINDS: [EventKind; 23] = [
     EventKind::Start,
     EventKind::Found,
     EventKind::Failed,
@@ -6463,6 +6887,7 @@ const EVENT_KINDS: [EventKind; 22] = [
     EventKind::ReplacedWindow,
     EventKind::LostCheck,
     EventKind::Stayed,
+    EventKind::UserOpened,
 ];
 
 /// Each kind's position in `EVENT_KINDS`. No wildcard arm, so a new
@@ -6494,6 +6919,7 @@ fn kind_index(kind: EventKind) -> usize {
         EventKind::ReplacedWindow => 19,
         EventKind::LostCheck => 20,
         EventKind::Stayed => 21,
+        EventKind::UserOpened => 22,
     }
 }
 
@@ -6521,6 +6947,7 @@ fn event_kind(event: &Event) -> EventKind {
         Event::Request => EventKind::Request,
         Event::Refresh => EventKind::Refresh,
         Event::Observed => EventKind::Observed,
+        Event::UserOpened => EventKind::UserOpened,
         Event::Timer(timer) => match timer {
             Timer::ReadBound(_) => EventKind::ReadBound,
             Timer::Cap(_) => EventKind::Cap,
@@ -6561,7 +6988,7 @@ type Built = (Machine, Vec<Vec<Effect>>);
 /// A new machine with each of `events` stepped in turn; the effects of
 /// each step.
 fn stepped(events: Vec<Event>) -> Built {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     let steps = events
         .into_iter()
         .map(|event| machine.step(event))
@@ -6828,6 +7255,7 @@ fn every_kind_but_request_submits_nothing() {
         Event::Listed(false),
         Event::Refresh,
         Event::Observed,
+        Event::UserOpened,
         Event::Timer(Timer::Burst(1)),
         Event::Timer(Timer::Burst(2)),
     ];
@@ -6881,7 +7309,11 @@ fn feed(pool: &mut Vec<Event>, effects: &[Effect]) {
                 let finishes = [Finish::Completed, Finish::AfterReboot, Finish::Unknown(1)];
                 pool.extend(finishes.map(|result| Event::Finished { id, result }));
             }
-            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe | Effect::NothingToRead => {}
+            Effect::Release(_)
+            | Effect::LaunchEnded
+            | Effect::Observe
+            | Effect::NothingToRead
+            | Effect::EnsureStartAgent => {}
         }
     }
 }
@@ -6905,6 +7337,10 @@ struct RestRecord {
     read: Option<u64>,
     /// How the last read that ended ended; `None` before any has.
     ended: Option<LastRead>,
+    /// `Event::UserOpened` was stepped.
+    opened: bool,
+    /// `Effect::EnsureStartAgent` given so far.
+    agent_asks: usize,
 }
 
 impl RestRecord {
@@ -6943,6 +7379,7 @@ impl RestRecord {
             }
             _ => {}
         }
+        self.opened |= *event == Event::UserOpened;
         for effect in effects {
             match *effect {
                 Effect::LaunchEnded => self.launch_ended = true,
@@ -6951,9 +7388,17 @@ impl RestRecord {
                     self.answered = false;
                 }
                 Effect::SubmitRead(id) => self.read = Some(id),
+                Effect::EnsureStartAgent => self.agent_asks += 1,
                 _ => {}
             }
         }
+        // Builder steps included: at most one ask per run, never before the
+        // user's opening.
+        assert!(self.agent_asks <= 1, "asked {} times", self.agent_asks);
+        assert!(
+            self.agent_asks == 0 || self.opened,
+            "asked before an opening"
+        );
     }
 
     fn at_rest(&self) -> bool {
@@ -6967,6 +7412,12 @@ impl RestRecord {
     /// Takes in one step and checks the machine's facts against the record.
     fn check(&mut self, machine: &Machine, event: &Event, effects: &[Effect], history: &[Event]) {
         self.take(event, effects);
+        if effects.contains(&Effect::EnsureStartAgent) {
+            assert!(
+                machine.window_start && machine.installed && machine.read.switched_on(),
+                "asked without a window start and a switched-on read: {history:?}"
+            );
+        }
         assert_eq!(rests(machine), self.at_rest(), "{history:?}");
         assert_eq!(
             machine.snapshot().last_read,
@@ -6981,7 +7432,9 @@ impl RestRecord {
 /// answers and timers the last steps made are often taken soon), else from
 /// all of it. After every step, "requests at rest" and the last read are
 /// what `RestRecord` says, the record having first taken in the builder's
-/// steps.
+/// steps; and the start agent is asked for at most once in the whole walk,
+/// only after `Event::UserOpened` and only at a step that leaves a window
+/// start from an installed bundle with a switched-on read.
 fn walk(start: usize, picks: &[(bool, proptest::sample::Index)]) {
     type Start = (fn() -> Vec<Event>, fn() -> Built);
     let builders: [Start; 5] = [
@@ -7015,6 +7468,7 @@ fn walk(start: usize, picks: &[(bool, proptest::sample::Index)]) {
         Event::Observed,
         Event::Listed(true),
         Event::Listed(false),
+        Event::UserOpened,
     ];
     pool.extend(id_samples(999));
     for effects in &steps {
@@ -7212,7 +7666,11 @@ fn feed_stays(pool: &mut Vec<Event>, effects: &[Effect]) {
                 pool.extend([failed(id, 1), Event::NotSubmitted { id }]);
             }
             Effect::SubmitActivation(_) | Effect::After(..) => feed(pool, &[*effect]),
-            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe | Effect::NothingToRead => {}
+            Effect::Release(_)
+            | Effect::LaunchEnded
+            | Effect::Observe
+            | Effect::NothingToRead
+            | Effect::EnsureStartAgent => {}
         }
     }
 }
@@ -7222,7 +7680,7 @@ fn feed_stays(pool: &mut Vec<Event>, effects: &[Effect]) {
 /// every step, "requests at rest" and the last read are also checked
 /// against `RestRecord`.
 fn walk_stays(picks: &[(bool, proptest::sample::Index)]) -> bool {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     let mut record = StaysRecord::default();
     let mut rest = RestRecord::default();
     let mut pool = vec![
@@ -7276,7 +7734,7 @@ proptest::proptest! {
 /// checker passes at every step.
 #[test]
 fn the_walk_reaches_listed_stays_true_on_a_fixed_path() {
-    let mut machine = Machine::new(Bounds::PRODUCT);
+    let mut machine = Machine::new(Bounds::PRODUCT, true);
     let mut record = StaysRecord::default();
     // Ids: read 1, activation 2, read 3, refresh 4, the button's 5, read
     // 6, refresh 7; no timer fires.
@@ -7373,7 +7831,7 @@ struct Run {
 impl Run {
     fn new(script: impl FnMut(usize, Duration) -> (Duration, Vec<Entry>) + 'static) -> Run {
         Run {
-            machine: Machine::new(Bounds::PRODUCT),
+            machine: Machine::new(Bounds::PRODUCT, true),
             now: Duration::ZERO,
             queue: Vec::new(),
             seq: 0,
@@ -7432,7 +7890,11 @@ impl Run {
                 self.armed.push((self.now, timer, self.now + delay));
                 self.at(self.now + delay, Event::Timer(timer));
             }
-            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe | Effect::NothingToRead => {}
+            Effect::Release(_)
+            | Effect::LaunchEnded
+            | Effect::Observe
+            | Effect::NothingToRead
+            | Effect::EnsureStartAgent => {}
         }
     }
 

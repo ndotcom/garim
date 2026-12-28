@@ -1904,7 +1904,7 @@ asked.**
   told a newer version exists and offered the releases page. One press
   stores the version as tried (below). NOTHING happens by itself in
   piece A.
-- **Piece B (designed; not built): by itself.** The guard: the setting
+- **Piece B (designed; not built [2026-12-24: built by #893; live on Windows only from #622, see the bracket at the end of this list]): by itself.** The guard: the setting
   자동 업데이트, on by default (item 3), and an update handle that is
   built with what allows an unasked check: on macOS the check of its
   own signature, as before; on Windows a release build that runs from
@@ -2054,11 +2054,41 @@ is installed. The stated limits, from the plan and the Setup notes:
 - A reader that takes a filter after Setup's last check: if it comes
   after the probe and before Garim has closed, the install is refused
   `in-use` after Garim has closed (the meeting saw "Garim is not
-  running" meanwhile; a Garim the filter started for that reader usually
+  running" meanwhile; a Garim the filter started for that reader [2026-12-24: stale: the
+  filter does not start the host (#619); from #622 it is a Garim already
+  running that starts a loop for the reader] usually
   holds the instance lock, so Setup's token start exits quietly, the old
   version runs and nothing is said); if it comes during the copy, Inno
   retries for about four seconds and stops with exit 5, and Setup starts
   Garim with `failed`.
+- [2026-12-24, found by the red team of #622's plan and read in the code,
+  not run: until #622 the three conditions that rest on the count of
+  Garim Camera's readers were never live on Windows. Without reader
+  demand the loop's source gives no count there, the keeper's copy is
+  never written, and "known, fresh and zero" never holds: Garim never
+  started Setup by itself; a press of 지금 설치 was never held back for
+  a reader; and Setup's signal always closed Garim, also while an
+  application read Garim Camera (that application then got the filter's
+  "Garim is not running" frame). True of v0.0.8, whose notes were
+  corrected that day. With #622 the count exists with no loop and the
+  three are live. They are not yet seen: the old version is the one
+  that starts Setup, so they can first be seen at a release newer than
+  a build that has #622. One more consequence the list above does not
+  say: a program that has the filter loaded without reading counts as
+  zero; Garim then starts Setup, Setup refuses in use (exit 7, before
+  its close signal), Garim keeps running, and that version is stored as
+  tried: it is not started by itself again, and a press still installs
+  it. Entered by the coordinator; wording to be reviewed by the
+  maintainer.]
+- **An announced install that did not happen is said on the main screen
+  (2026-12-23; #927).** When an install Garim announced by its notice did
+  not happen and Garim still runs, the strip under the picture says that
+  the update was not installed, until the user closes it or the Version
+  screen has shown its line for that version to a focused, unlocked
+  window; nothing of it is stored. Windows only; the fact that a start was
+  Garim's own lives in the run's state and is never stored. (Worded by the
+  UI lane; entered by the coordinator; wording to be reviewed by the
+  maintainer.)
 - **A copy that stops part-way is not undone on Windows.** Inno's
   roll-back undoes what that run created and does not restore files
   already replaced (the Windows lane's reading, not confirmed at
@@ -2240,3 +2270,39 @@ decisions lean on, at these commits:
 | [rxhanson/Rectangle](https://github.com/rxhanson/Rectangle/tree/99bfa5487867), [MonitorControl](https://github.com/MonitorControl/MonitorControl/tree/7cfe64500d19), [p0deje/Maccy](https://github.com/p0deje/Maccy/tree/4f63376667ef) | as linked | (see the note) | 7 |
 | [obsproject/obs-studio](https://github.com/obsproject/obs-studio/tree/069b13f5a7b5), [keepassxreboot/keepassxc](https://github.com/keepassxreboot/keepassxc/tree/2bc4c186808a) | as linked | (see the note) | 10, option 2 |
 | Apple, [WWDC22 session 10096](https://developer.apple.com/videos/play/wwdc2022/10096/); "Customizing the notarization workflow"; `NWPath` | read 2026-12-11 | | 3 (b), 5, 6, 7 |
+
+## Amendment, 2026-12-28: a start by a camera reader and the update (the revisit of 2026-12-12's trigger)
+
+Status: (entered by the coordinator on 2026-12-28 on the maintainer's word of 2026-12-27, "최대한 다 구현하고 공개"; wording to be reviewed by them).
+
+"A revisit trigger" above said that when a start by a camera's use is
+built, a check 30 s after such a start would tell GitHub when calls
+begin, and that this section and section 6 are decided again then. It is
+being built (ADR-0012's amendment of 2026-12-27). Decided:
+
+1. **A start by a camera reader asks nothing and fetches nothing while
+   its window has never been opened by the user.** No check, no download,
+   no unattended install's clock. About 30 seconds after the user first
+   opens the window it asks once, as any start does 30 seconds in; from
+   that moment the run is an ordinary one for every rule of this ADR.
+2. **It does not sweep the update directory while its window has never
+   been opened;** when the user first opens the window it sweeps once,
+   before any other act of the update (every later rule of the update
+   rests on "the start's sweep clean"). This replaces the sentence of the
+   amendment above that "the start caused by a camera's use does NOT
+   sweep" because it "exists to end at once": it no longer ends at once.
+3. **An unattended install is not begun by such a run** before its window
+   was opened (it has no check and no ready file of its own run; a file
+   left ready by an earlier run is not installed by it).
+
+What this costs, stated: a user who only ever lets readers start Garim
+and never opens its window is told of no update, and gets none, until
+they open it. "Install at quit", which the trigger named as the natural
+moment (Sparkle), is not built: a quit 30 s after the last reader would
+then replace the application between two calls without a word; it can be
+decided later with its own precedents.
+
+Why: the check's time would otherwise follow the start of every call,
+which is the one thing the request must not tell (it carries nothing
+about the user; its timing would). Narrower than before; nothing new is
+sent.

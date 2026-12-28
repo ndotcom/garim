@@ -414,16 +414,19 @@ bool within_two(uint8_t value, uint8_t expected) noexcept {
   return value + 2 >= expected && value <= expected + 2;
 }
 
-enum class Picture { Neutral, Host, Other };
+enum class Picture { Neutral, NotRunning, Host, Other };
 
-// The neutral frame when every byte equals it; the host's pattern when the
-// field has its colour within 2 at three points away from the blocks and
-// every block is black or white within 2.
+// The neutral frame, or the "not running" picture, when every byte equals
+// it; the host's pattern when the field has its colour within 2 at three
+// points away from the blocks and every block is black or white within 2.
 Picture classify(Format format, const uint8_t *data, const uint8_t *neutral,
-                 uint16_t &index) noexcept {
+                 const uint8_t *not_running, uint16_t &index) noexcept {
   const size_t size = info(format).image_size;
   if (std::memcmp(data, neutral, size) == 0) {
     return Picture::Neutral;
+  }
+  if (std::memcmp(data, not_running, size) == 0) {
+    return Picture::NotRunning;
   }
   const int r = kPatternBgra[2];
   const int g = kPatternBgra[1];
@@ -458,7 +461,7 @@ Sink *Sink::create(const SinkOptions &options) noexcept {
   Sink *sink = new (std::nothrow) Sink(options);
   if (sink != nullptr &&
       (!sink->not_paused_ || !sink->held_ || !sink->release_ ||
-       !sink->target_ || !sink->neutral_)) {
+       !sink->target_ || !sink->neutral_ || !sink->not_running_)) {
     sink->Release();
     return nullptr;
   }
@@ -471,7 +474,9 @@ Sink::Sink(const SinkOptions &options) noexcept
       held_(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
       release_(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
       target_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
-      neutral_(new(std::nothrow) uint8_t[static_cast<size_t>(kPixels) * 2]) {}
+      neutral_(new(std::nothrow) uint8_t[static_cast<size_t>(kPixels) * 2]),
+      not_running_(new(std::nothrow)
+                       uint8_t[static_cast<size_t>(kPixels) * 2]) {}
 
 // ---------------------------------------------------------------------------
 // Counters
@@ -598,10 +603,16 @@ uint64_t Sink::count(IMediaSample *sample) noexcept {
 void Sink::count_picture(const uint8_t *data) noexcept {
   SinkStats &s = stats_;
   uint16_t index = 0;
-  switch (classify(format_, data, neutral_.get(), index)) {
+  switch (classify(format_, data, neutral_.get(), not_running_.get(), index)) {
   case Picture::Neutral:
     ++s.placeholders;
     placeholder_after_host_ = have_host_;
+    break;
+  case Picture::NotRunning:
+    ++s.not_running;
+    if (have_host_) {
+      ++s.not_running_after_host;
+    }
     break;
   case Picture::Host:
     ++s.host_frames;
@@ -881,6 +892,7 @@ Sink::InputPin::ReceiveConnection(IPin *connector,
   sink_.peer_ = connector;
   sink_.format_ = *format;
   fill_neutral(*format, sink_.neutral_.get());
+  draw_not_running(*format, sink_.not_running_.get());
   sink_.interval_ = reinterpret_cast<const VIDEOINFOHEADER *>(type->pbFormat)
                         ->AvgTimePerFrame;
   sink_.connected_ = true;

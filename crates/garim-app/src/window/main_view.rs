@@ -25,8 +25,10 @@
 //!   no string is built from two messages. The 다시 시도 and 카메라 설정
 //!   열기 buttons are nodes of their own, not among the frame's labels.
 //! - Of the rows' actions two are drawn: [`Action::TryAgain`], as a button
-//!   at the strip's trailing end, and [`Action::OpenCameraSettings`], on
-//!   macOS only, as the same button under the permission panel's body, the
+//!   at the strip's trailing end, and [`Action::OpenCameraSettings`], where
+//!   the system has a camera settings page
+//!   ([`crate::platform::camera_settings_page`]: macOS and Windows), as the
+//!   same button under the permission panel's body, the
 //!   three centred as one group; neither takes the focus by itself.
 //! - The notice row of Garim's own update (Windows) is drawn only while
 //!   the facts carry it, over no panel, and only where it has room between
@@ -92,7 +94,9 @@ pub(crate) const NOTICE_SKIP_ID: &str = "about-update-notice-skip";
 /// pass's picture or its placeholder, the badge, the strip (when the pass
 /// shows it), or the permission panel. The texture is drawn only when the
 /// view's picture is [`Picture::Preview`]; without one the placeholder fill
-/// is drawn. The panel's 카메라 설정 열기 is drawn on macOS only.
+/// is drawn. The panel's 카메라 설정 열기 is drawn where the system has a
+/// camera settings page ([`crate::platform::camera_settings_page`]: macOS and
+/// Windows).
 pub fn main_view(ui: &mut Ui, shown: &PassOutput, system: System, strings: &Strings) -> MainOutput {
     let palette = tokens::palette(ui.ctx().theme());
     let side = space::X4 as i8;
@@ -189,7 +193,11 @@ fn strip_part(
 /// place is `free` (no panel): whether the row has room, answered on every
 /// pass, and the row itself for `notice`'s version when it has room and the
 /// place is free, its sentence added to `labels`. Returns the output's
-/// notice fields; the others are left at their defaults.
+/// notice fields; the others are left at their defaults. The strip's
+/// sentences are assumed not to reach the row's place at the window's
+/// width; for the sentence that an announced update was not installed,
+/// `the_not_installed_strip_leaves_the_notice_its_room_at_the_windows_width`
+/// pins it.
 fn notice_part(
     ui: &Ui,
     (frame, badge, floor, free): (Rect, Rect, f32, bool),
@@ -349,15 +357,16 @@ impl Trailing {
 }
 
 /// What the strip of `view` ends with: the close control when it may be
-/// closed (a notice's, the guide's sentence, or the sentence that this copy
-/// cannot update itself), 다시 시도 or 카메라 선택 when the row offers it.
-/// The view model's other actions are not drawn on the strip (the panel
-/// draws its own).
+/// closed (a notice's, the guide's sentence, the sentence that this copy
+/// cannot update itself, or the one that an announced update was not
+/// installed), 다시 시도 or 카메라 선택 when the row offers it. The view
+/// model's other actions are not drawn on the strip (the panel draws its
+/// own).
 fn trailing_for(ui: &Ui, view: &StateView, strings: &Strings, palette: &Palette) -> Trailing {
+    let own_close =
+        view.guide_strip() || view.cannot_update_strip() || view.update_not_installed_strip();
     match view.action {
-        _ if strip_can_close(view.row) || view.guide_strip() || view.cannot_update_strip() => {
-            Trailing::Close
-        }
+        _ if strip_can_close(view.row) || own_close => Trailing::Close,
         Some(action @ (Action::TryAgain | Action::ChooseCamera)) => {
             let name = strings.label(action.label_id());
             let colours = ButtonColours::on_picture_band(palette);
@@ -670,9 +679,8 @@ const TEXT_GAP: f32 = space::X1;
 const ACTION_GAP: f32 = 3.0 * TEXT_GAP;
 
 /// The panel's button, its accessible name and laid-out label: 카메라 설정
-/// 열기 when the row offers it and the window runs on macOS. On Windows a
-/// grant would need a way back to a picture that is not built yet; Linux
-/// has no such pane.
+/// 열기 when the row offers it and the system has a camera settings page
+/// Garim can open ([`crate::platform::camera_settings_page`]).
 fn panel_button(
     ui: &Ui,
     view: &StateView,
@@ -680,7 +688,8 @@ fn panel_button(
     strings: &Strings,
     palette: &Palette,
 ) -> Option<(String, Arc<Galley>)> {
-    let offered = view.action == Some(Action::OpenCameraSettings) && system == System::Macos;
+    let offered = view.action == Some(Action::OpenCameraSettings)
+        && crate::platform::camera_settings_page(system);
     offered.then(|| {
         let name = strings.label(Action::OpenCameraSettings.label_id());
         let label = button_label(ui, &name, ButtonColours::on_surface(palette).text);
@@ -787,10 +796,14 @@ mod tests {
             camera_outdated: false,
             mask_note: None,
             background_note: None,
+            background_note_leads: false,
             guide: false,
             cannot_update: false,
+            update_not_installed: false,
             own_note: None,
             update_notice: None,
+            replaced: crate::keeper::Replaced::default(),
+            tray_unconfirmed: false,
         }
     }
 
@@ -1088,7 +1101,9 @@ mod tests {
         for view in one_view_per_row() {
             let tree = shown(&view, &strings);
             let button = tree.named(&close);
-            let own_close = view.guide_strip() || view.cannot_update_strip();
+            let own_close = view.guide_strip()
+                || view.cannot_update_strip()
+                || view.update_not_installed_strip();
             if (strip_can_close(view.row) || own_close) && view.strip().is_some() {
                 let role = button.map(Node::role);
                 assert_eq!(role, Some(Role::Button), "{:?}", view.row);
@@ -1160,6 +1175,141 @@ mod tests {
             }
         }
         assert_eq!(measured, LOCALES.len() * SYSTEMS.len() * 2);
+    }
+
+    /// A covered picture or nobody, read by no program, after an announced
+    /// update was not installed.
+    fn not_installed_views() -> [StateView; 2] {
+        let covered = Facts {
+            readers: Readers::NoReader,
+            update_not_installed: true,
+            ..facts()
+        };
+        let nobody = Facts {
+            picture: Some(PolicyOutput::NoPerson),
+            composed: Some(PolicyOutput::NoPerson),
+            ..covered.clone()
+        };
+        [window_view(&covered), window_view(&nobody)]
+    }
+
+    #[test]
+    fn the_not_installed_strip_ends_with_the_close_control() {
+        let strings = english();
+        let ctx = themed();
+        let close = strings.label(STRIP_CLOSE_ID);
+        for view in not_installed_views() {
+            assert!(view.update_not_installed_strip(), "{:?}", view.row);
+            let shown = pass(&view, None, true);
+            let (tree, output) = draw(&ctx, Vec::new(), &shown, &strings);
+            assert!(!output.strip_closed);
+            let button = tree.named(&close).expect("no close");
+            assert_eq!(button.role(), Role::Button, "{:?}", view.row);
+            let mut closed = false;
+            click(&ctx, bounds(button).center(), |ui| {
+                closed |= main_view(ui, &shown, strings.system(), &strings).strip_closed;
+            });
+            assert!(closed, "{:?}", view.row);
+        }
+    }
+
+    /// Never cut, beside its close control, in English and Korean on both
+    /// rows that carry it.
+    #[test]
+    fn the_sentence_fits_the_strip_in_en_and_ko() {
+        let ctx = themed();
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::for_system(locale, System::Windows);
+            for view in not_installed_views() {
+                let case = format!("{locale:?} {:?}", view.row);
+                let tree = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings).0;
+                strip_fits(&tree, &view, &strings, &case);
+            }
+        }
+    }
+
+    /// The two sentences said while a chosen setting is replaced and Garim
+    /// cannot confirm its tray icon: on the face-covered row with covering
+    /// replaced, and on the blurred face-lost row with "show as is"
+    /// replaced.
+    fn tray_not_confirmed_views() -> [StateView; 2] {
+        let covered = Facts {
+            replaced: crate::keeper::Replaced {
+                covering_off: true,
+                show_as_is: false,
+            },
+            tray_unconfirmed: true,
+            ..facts()
+        };
+        let blurred_policy = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+        let blurred = Facts {
+            picture: Some(blurred_policy),
+            composed: Some(blurred_policy),
+            replaced: crate::keeper::Replaced {
+                covering_off: false,
+                show_as_is: true,
+            },
+            ..covered.clone()
+        };
+        [window_view(&covered), window_view(&blurred)]
+    }
+
+    /// In every locale (the pseudo one too) and worded for every system.
+    #[test]
+    fn the_tray_not_confirmed_strips_are_never_cut() {
+        let ctx = themed();
+        let wanted = [
+            crate::view_model::OFF_NOT_IN_EFFECT_STRIP_ID,
+            crate::view_model::BLURRED_KEPT_STRIP_ID,
+        ];
+        let mut measured = 0;
+        for locale in LOCALES {
+            for system in SYSTEMS {
+                let strings = Strings::for_system(locale, system);
+                for (view, id) in tray_not_confirmed_views().into_iter().zip(wanted) {
+                    let case = format!("{locale:?} {system:?} {:?}", view.row);
+                    let strip = view.strip().map(crate::view_model::Message::id);
+                    assert_eq!(strip, Some(id), "{case}");
+                    let tree = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings).0;
+                    strip_fits(&tree, &view, &strings, &case);
+                    measured += 1;
+                }
+            }
+        }
+        assert_eq!(measured, LOCALES.len() * SYSTEMS.len() * 2);
+    }
+
+    /// A pin (it passes without the change it guards): it fails if the
+    /// sentence, or the strip's layout, grew until the strip reached the
+    /// notice row's place at the window's width (a frame narrowed to 332 pt
+    /// makes it fail). The notice row's room is read by the conditions of
+    /// Garim's own start (`Rows::notice_room`): a sentence on the strip
+    /// that grew into that room would keep a newer version's notice from
+    /// rising. At the window's width, in English and Korean, the
+    /// not-installed sentence with its close control leaves the room, as
+    /// the same facts without it do.
+    #[test]
+    fn the_not_installed_strip_leaves_the_notice_its_room_at_the_windows_width() {
+        let ctx = themed();
+        let without = window_view(&Facts {
+            readers: Readers::NoReader,
+            ..facts()
+        });
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::for_system(locale, System::Windows);
+            for with in not_installed_views() {
+                let case = format!("{locale:?} {:?}", with.row);
+                let room = |view: &StateView| {
+                    let (tree, output) = draw(&ctx, Vec::new(), &pass(view, None, true), &strings);
+                    let frame = bounds(image(&tree)).width();
+                    assert_eq!(frame, size::WINDOW_WIDTH - 2.0 * space::X4, "{case}");
+                    output.notice_room
+                };
+                let (sentence, plain) = (room(&with), room(&without));
+                assert!(sentence, "{case}");
+                assert_eq!(sentence, plain, "{case}");
+            }
+        }
     }
 
     #[test]
@@ -1773,8 +1923,9 @@ mod tests {
         }
     }
 
-    /// A button is drawn for 다시 시도, and for 카메라 설정 열기 on macOS
-    /// only; the normal camera's action opens nothing yet. On every system,
+    /// A button is drawn for 다시 시도, and for 카메라 설정 열기 where the
+    /// system has a camera settings page (macOS and Windows); the normal
+    /// camera's action opens nothing yet. On every system,
     /// every view of every row draws each button exactly when it is
     /// offered.
     #[test]
@@ -1799,7 +1950,8 @@ mod tests {
                 assert_eq!(drawn, view.action == Some(Action::TryAgain), "{case}");
                 let drawn = settings_node(&tree, &strings).is_some();
                 let offered = view.action == Some(Action::OpenCameraSettings);
-                assert_eq!(drawn, offered && system == System::Macos, "{case}");
+                let has_page = matches!(system, System::Macos | System::Windows);
+                assert_eq!(drawn, offered && has_page, "{case}");
             }
         }
     }
@@ -2088,12 +2240,13 @@ mod tests {
     /// One test on every host: the button follows the system passed in,
     /// not the build's.
     #[test]
-    fn the_settings_button_is_drawn_on_macos_only() {
+    fn the_settings_button_is_drawn_where_the_system_has_a_camera_page() {
         for system in SYSTEMS {
             let strings = Strings::for_system(Locale::En, system);
             let tree = shown(&permission(), &strings);
             let drawn = settings_node(&tree, &strings).is_some();
-            assert_eq!(drawn, system == System::Macos, "{system:?}");
+            let has_page = matches!(system, System::Macos | System::Windows);
+            assert_eq!(drawn, has_page, "{system:?}");
         }
     }
 

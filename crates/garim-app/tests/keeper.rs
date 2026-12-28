@@ -45,7 +45,7 @@ use garim_app::keeper::{
     PASS_LEASE, Phase, QuitOutcome, READER_START_SPACING, RetryCause, RetryHandle, START_ALLOWANCE,
     StartError, Started, TICK, Timing,
 };
-use garim_app::pipeline::{InferenceState, Limits, Settings};
+use garim_app::pipeline::{InferenceState, Limits, SILENT_RUN, Settings};
 use garim_capture::{Access, Device, DeviceId};
 use garim_core::{
     CaptureErrorKind, FaceLostSetting, FrameSize, PolicyOutput, Recovery, Stage, StageError,
@@ -182,6 +182,9 @@ struct Faults {
     source_drop_panics: bool,
     /// The keeper's [`Timing::needs_shown`]; both switches off unless set.
     needs_shown: NeedsShown,
+    /// The rig never says that the tray's icon is there: the keeper as it
+    /// is before the window's first word ([`Keeper::set_tray_present`]).
+    tray_lost: bool,
 }
 
 type Asks = Arc<dyn Fn(u64) -> Option<Access> + Send + Sync>;
@@ -516,8 +519,10 @@ fn rig_with(attempts: Attempts, setups: Setups, initial: Settings) -> Rig {
     rig_faulty(attempts, setups, initial, Faults::default())
 }
 
-/// A rig on `faults`. Unless `faults.reader_starts_off`, it allows reader
-/// starts right after the keeper is spawned, as the app does while its
+/// A rig on `faults`. Unless `faults.tray_lost`, it says the tray's icon is
+/// there right after the keeper is spawned; unless
+/// `faults.reader_starts_off`, it then allows reader
+/// starts, as the app does while its
 /// tray is present; a turn or two may run before that call with the
 /// switch off, which can only delay a reader's start, never make a wrong
 /// one.
@@ -567,6 +572,10 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
     };
     let camera = faults.camera.clone().unwrap_or(CameraChoice::Automatic);
     let keeper = Keeper::spawn_with(Box::new(source), initial, camera, timing).unwrap();
+    // The window's order: the tray's word, then reader starts.
+    if !faults.tray_lost {
+        keeper.set_tray_present(true);
+    }
     if !faults.reader_starts_off {
         keeper.allow_reader_starts(true);
     }
@@ -1102,7 +1111,7 @@ fn a_reader_leaving_while_hidden_stops_the_camera() {
 }
 
 /// The keeper's behaviour on a source that answers `None` to `readers`
-/// (no reader demand: Windows and Linux) when its signals answer
+/// (no reader demand: Linux) when its signals answer
 /// `keeps_loop == false` on an unknown count (this rig's `FakeSignals`
 /// carries its own copy of that rule): with the window hidden the loop
 /// stops, and nothing starts it again until the window is shown, since a
@@ -3797,7 +3806,7 @@ fn signals_reader() -> Faults {
     }
 }
 
-/// On a source without reader demand (Windows, Linux): a loop that died by
+/// On a source without reader demand (Linux): a loop that died by
 /// itself after the window's demand ended, with no `not_shown` after the
 /// death, waits for the user when the window opens, since nothing grew
 /// the demand's epoch since the death. A window that keeps calling
@@ -7798,6 +7807,149 @@ fn with_only_the_as_is_switch_covering_off_is_left_alone() {
     assert_eq!(rig.next_frame_policy(), NOT_COVERING);
 }
 
+// The tray's word (`Keeper::set_tray_present`): while the tray's icon is not
+// there, a loop holds the default under the switches, also while the window
+// is shown.
+
+/// The call itself hands the default over: the keeper's thread is held.
+#[test]
+fn a_shown_loop_gets_the_default_when_the_tray_is_lost() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "premise");
+    rig.hold_keeper();
+    rig.keeper().set_tray_present(false);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+#[test]
+fn covering_off_becomes_on_when_the_tray_is_lost() {
+    let mut rig = gate_rig(
+        covering_off(),
+        Faults {
+            needs_shown: COVERING_SWITCH,
+            listing_hold: Some(Gate::default()),
+            ..Faults::default()
+        },
+    );
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), NOT_COVERING, "premise");
+    rig.hold_keeper();
+    rig.keeper().set_tray_present(false);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+#[test]
+fn the_users_settings_return_when_the_tray_is_back_and_the_window_is_shown() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    rig.keeper().set_tray_present(false);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED, "premise");
+    rig.hold_keeper();
+    rig.keeper().set_tray_present(true);
+    assert_eq!(rig.next_frame_policy(), AS_IS);
+}
+
+/// The tray's return does not open the gate for a window that is not
+/// shown; the next drawn pass does.
+#[test]
+fn a_tray_back_while_the_window_is_not_shown_keeps_the_gate_closed() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    rig.keeper().set_tray_present(false);
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED, "premise");
+    rig.hold_keeper();
+    rig.keeper().set_tray_present(true);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+    rig.full_pass();
+    assert_eq!(rig.next_frame_policy(), AS_IS);
+}
+
+/// The keeper starts with no word of the tray: a start made before the
+/// window's first word is given the default.
+#[test]
+fn a_loop_started_before_the_first_hand_over_gets_the_default() {
+    let mut rig = as_is_gate(Faults {
+        tray_lost: true,
+        ..Faults::default()
+    });
+    rig.begin_gated();
+    let given = rig.starts.lock().unwrap()[0];
+    assert_eq!(given.face_lost, FaceLostSetting::StrongBlur);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+#[test]
+fn a_tray_lost_during_a_slow_start_gates_the_first_frame() {
+    let mut rig = slow_start_rig(AS_IS_SWITCH, Faults::default());
+    rig.full_pass();
+    rig.gate.wait_entered();
+    rig.keeper().set_tray_present(false);
+    rig.gate.open();
+    rig.gated_loop_runs(1);
+    assert_eq!(
+        rig.starts.lock().unwrap()[0].face_lost,
+        FaceLostSetting::ShowAsIs,
+        "premise: the start was given the user's value"
+    );
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// The tray decides what the loop is handed, not whether the window wants
+/// it: with no reader keeping the loop (the signals count none), the
+/// window's shown passes keep it running after the tray is lost.
+#[test]
+fn the_windows_loop_goes_on_while_the_tray_is_lost() {
+    let mut rig = as_is_gate(Faults {
+        readers: count(0),
+        ..Faults::default()
+    });
+    rig.begin_gated();
+    rig.keeper().set_tray_present(false);
+    rig.turns(2);
+    let view = rig.view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    assert_eq!(rig.starts(), 1);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// "Show as is" chosen while the tray's icon is not there reaches the loop
+/// as the default, in the call: the keeper's thread is held. The rig is
+/// [`as_is_gate`]'s with the strong blur as the user's first setting.
+#[test]
+fn a_choice_made_while_the_tray_is_lost_is_held_at_the_default() {
+    let mut rig = gate_rig(
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            needs_shown: AS_IS_SWITCH,
+            listing_hold: Some(Gate::default()),
+            ..Faults::default()
+        },
+    );
+    rig.begin_gated();
+    rig.keeper().set_tray_present(false);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED, "premise");
+    rig.hold_keeper();
+    rig.keeper()
+        .set_settings(settings(FaceLostSetting::ShowAsIs));
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// macOS and Linux: no switch, so a lost tray leaves "show as is".
+#[test]
+fn without_the_switch_a_lost_tray_changes_nothing() {
+    let mut rig = gate_rig(settings(FaceLostSetting::ShowAsIs), Faults::default());
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "premise");
+    rig.keeper().set_tray_present(false);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), AS_IS);
+}
+
 // The window's wake: every write of the phase calls it once, with no lock
 // of the keeper held; nothing else does.
 
@@ -7913,4 +8065,298 @@ fn no_wake_is_called_under_the_keepers_lock() {
     rig.stopped();
     rig.turns(2);
     assert_eq!(views.load(Ordering::SeqCst), 4);
+}
+
+// A camera that answers only timeouts, with no error standing: silent for
+// long at `SILENT_RUN` of them in a row.
+
+const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);
+
+/// A setup whose capture times out for real every 50 ms while no frame
+/// comes, so a loop that gets none passes `SILENT_RUN` timeouts within a
+/// few seconds; the long output limit keeps the watchdog's frames away.
+/// For tests that need only "at or past the bound".
+fn timing_out() -> Setup {
+    Setup {
+        limits: Limits {
+            capture_timeout: Duration::from_millis(50),
+            output_limit: Duration::from_secs(60),
+        },
+        ..Setup::default()
+    }
+}
+
+impl Rig {
+    /// Waits until the running loop's camera has answered at least `run`
+    /// timeouts in a row with no error standing.
+    fn silent_at_least(&self, run: u64) {
+        self.wait(|view| {
+            view.status.is_some_and(|status| {
+                status.capture_standing.is_none() && status.capture_silent_run >= run
+            })
+        });
+    }
+
+    /// Publishes timeouts into the last loop one at a time, each awaited in
+    /// its status, until its run is exactly `run`. Its loop must wait for
+    /// frames longer than the test lasts (the default limits), so no timeout
+    /// comes but these.
+    fn silent_exactly(&mut self, run: u64) {
+        let now = self
+            .view()
+            .status
+            .map_or(0, |status| status.capture_silent_run);
+        for next in now + 1..=run {
+            self.last_feed().fail(TIMEOUT);
+            self.wait(|view| {
+                view.status
+                    .is_some_and(|status| status.capture_silent_run == next)
+            });
+        }
+    }
+}
+
+#[test]
+fn a_user_retry_on_a_long_silent_loop_asks_one_reopen() {
+    let mut rig = rig_of(Arc::new(|_| timing_out()));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::User]);
+    rig.turns(3);
+    assert_eq!(
+        rig.reopens(),
+        [RetryCause::User],
+        "one press, a second reopen"
+    );
+    assert_eq!((rig.starts(), rig.view().generation), (1, 1));
+}
+
+/// A reader keeps loop 1 on the default choice; "b" was picked while it
+/// sent frames (the pick's press used up), then its camera fell silent for
+/// long. The run is published, so the pick lands before it.
+fn silent_outdated_under_a_reader() -> Rig {
+    let mut rig = outdated_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+    );
+    pick_under_the_shown_loop(&mut rig);
+    rig.silent_exactly(SILENT_RUN);
+    rig
+}
+
+#[test]
+fn a_user_retry_on_a_silent_loop_with_an_outdated_choice_and_a_reader_replaces_it_when_shown() {
+    let rig = silent_outdated_under_a_reader();
+    still_loop_one(&rig, "the silence alone replaced the loop");
+    rig.retry(RetryCause::User);
+    replaced(&rig);
+    assert_eq!(rig.reopens(), [], "the old camera was reopened");
+}
+
+#[test]
+fn a_user_retry_on_a_silent_loop_with_an_outdated_choice_and_a_reader_does_nothing_while_not_shown()
+{
+    let rig = silent_outdated_under_a_reader();
+    rig.keeper().not_shown();
+    rig.turns(2);
+    rig.retry(RetryCause::User);
+    still_loop_one(&rig, "a hidden window's press replaced the loop");
+    assert_eq!(rig.reopens(), [], "the old camera was reopened");
+}
+
+/// One timeout short of the bound the loop is still warming up: the press
+/// is used up, so the bound reached later with no new press asks nothing.
+#[test]
+fn a_user_retry_on_a_loop_still_warming_up_is_used_up() {
+    let mut rig = rig();
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.silent_exactly(SILENT_RUN - 1);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "a warming-up loop was reopened");
+    rig.silent_exactly(SILENT_RUN);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "a used-up press reopened at the bound");
+}
+
+#[test]
+fn a_camera_pick_during_a_loops_warm_up_with_a_reader_does_not_replace_it() {
+    let mut rig = outdated_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+    );
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.silent_exactly(SILENT_RUN - 1);
+    rig.choose(chosen("b"));
+    still_loop_one(&rig, "a pick during the warm-up replaced the loop");
+    assert_eq!(rig.reopens(), []);
+}
+
+/// Only the user's retry fits a silent camera: a camera that arrived or a
+/// permission answer says nothing about it.
+#[test]
+fn a_device_or_permission_retry_on_a_silent_loop_asks_nothing() {
+    let mut rig = rig_of(Arc::new(|_| timing_out()));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.retry(RetryCause::Device);
+    rig.retry(RetryCause::Permission);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "an event reopened a silent camera");
+}
+
+/// A pick counts a user's retry: on a silent loop it replaces the loop
+/// while the window is shown and does nothing while it is not; in neither
+/// is the old camera reopened.
+#[test]
+fn a_camera_pick_on_a_silent_loop_never_reopens_the_old_camera() {
+    let mut rig = rig_of(Arc::new(|_| timing_out()));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.choose(chosen("b"));
+    rig.running(2);
+    assert_eq!(rig.reopens(), [], "the old camera was reopened");
+    let mut rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| timing_out()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults::default(),
+    );
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.choose(chosen("b"));
+    rig.turns(3);
+    let view = rig.view();
+    assert_eq!((rig.starts(), view.generation), (1, 1), "replaced unshown");
+    assert_eq!(rig.reopens(), [], "the old camera was reopened");
+}
+
+/// The run belongs to its loop: the replacement of a silent loop starts
+/// at zero, and the window does not read its camera as unavailable. The
+/// replacement waits for frames longer than the test lasts, so no timeout
+/// of its own comes.
+#[test]
+fn a_replacement_loop_after_a_silent_one_starts_with_no_silent_run() {
+    use garim_app::window::pass::{facts, shown_liveness};
+    let mut rig = rig_of(Arc::new(|k| {
+        if k == 0 {
+            timing_out()
+        } else {
+            Setup::default()
+        }
+    }));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.choose(chosen("b"));
+    rig.running(2);
+    let view = rig.wait(|view| view.generation == 2 && view.status.is_some());
+    assert_eq!(view.status.map(|status| status.capture_silent_run), Some(0));
+    let read = facts(&view, shown_liveness(&view, Duration::ZERO), None, false);
+    assert!(!read.camera_unavailable && !read.camera_silent, "{read:?}");
+}
+
+/// The press's reopen remembers every count of that moment, as for a
+/// standing error: a camera that arrived during the silence does not
+/// reopen a "not found" that stands later.
+#[test]
+fn a_press_on_a_silent_loop_takes_the_device_count_with_it() {
+    let mut rig = rig_of(Arc::new(|_| timing_out()));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::User]);
+    rig.answer_reopen();
+    break_with(&mut rig, NOT_FOUND);
+    rig.turns(3);
+    assert_eq!(
+        rig.reopens(),
+        [RetryCause::User],
+        "the earlier event reopened"
+    );
+}
+
+/// The shape of the outdated wait's test, with the camera silent for long:
+/// a silence is not a standing error to that wait, which still replaces
+/// the loop at its bound.
+#[test]
+fn with_no_reader_the_outdated_wait_still_replaces_a_silent_loop() {
+    let mut rig = outdated(ReaderCount::Known(0), SessionState::Owner);
+    rig.silent_exactly(SILENT_RUN);
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "replaced before the bound");
+    rig.advance(STEP);
+    replaced(&rig);
+    assert_eq!(rig.reopens(), []);
+}
+
+/// The hold is armed before the keeper is spawned, so its first turn waits
+/// in the source's `readers`, the turn's first call: no turn has finished
+/// until that one returns.
+#[test]
+fn the_keeper_has_finished_no_turn_until_its_first_one_returns() {
+    let gate = Gate::default();
+    let rig = rig_with_faults(Faults {
+        readers_hold: Some((gate.clone(), Arc::new(AtomicBool::new(true)))),
+        ..Faults::default()
+    });
+    gate.wait_entered();
+    assert_eq!(rig.keeper().turns_finished(), 0);
+    gate.open();
+    rig.wait_turn();
+    assert!(rig.keeper().turns_finished() >= 2);
+}
+
+/// A call of the window's that wakes the keeper (a listing asked again)
+/// while a listing holds its turn leaves the count of turns as it stood:
+/// it counts finished turns, not changes.
+#[test]
+fn the_count_of_turns_stands_while_a_listing_blocks() {
+    let gate = Gate::default();
+    let rig = rig_with_faults(Faults {
+        listing_hold: Some(gate.clone()),
+        ..Faults::default()
+    });
+    rig.hold_keeper();
+    let before = rig.keeper().turns_finished();
+    rig.keeper().list_cameras();
+    assert_eq!(rig.keeper().turns_finished(), before);
+    gate.open();
+    rig.wait_turn();
+    assert!(rig.keeper().turns_finished() > before);
+}
+
+#[test]
+fn the_keeper_says_when_its_thread_has_ended() {
+    let rig = rig();
+    rig.wait_turn();
+    assert!(!rig.keeper().thread_ended());
+    assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
+    assert!(rig.keeper().thread_ended());
 }

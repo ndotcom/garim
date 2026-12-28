@@ -29,11 +29,13 @@
 #
 # The keys of $PreprocessorKeys are also written as preprocessor strings,
 # `#define <Name>_en "<text>"` and `#define <Name>_ko "<text>"`: garim.iss
-# appends them to a message of Inno Setup's own in [Messages], whose values
-# take no {cm:...} constant and are read only as written in the script
-# (the preprocessor's file functions read text as ANSI, so they cannot
-# take the sentence from the include's UTF-8 lines instead). Their text may
-# not hold a double quote, which would end the string.
+# appends them to, or replaces with them, a message of Inno Setup's own in
+# [Messages], whose values take no {cm:...} constant and are read only as
+# written in the script (the preprocessor's file functions read text as
+# ANSI, so they cannot take the sentence from the include's UTF-8 lines
+# instead). Their text may not hold a double quote, which would end the
+# string. They are also written as [CustomMessages] lines, which nothing
+# reads.
 param(
     [string]$I18nDir,
     [string]$Out
@@ -51,6 +53,8 @@ $InstallerMessageNames = [ordered]@{
     'installer-downgrade'                = 'Downgrade'
     'installer-wrong-directory'          = 'WrongDirectory'
     'installer-directory-not-safe'       = 'DirectoryNotSafe'
+    'installer-needs-x64'                = 'NeedsX64'
+    'installer-needs-arm64'              = 'NeedsArm64'
     'installer-registration-failed'      = 'RegistrationFailed'
     'installer-settings-left'            = 'SettingsLeft'
     'installer-finished-open-from-start' = 'FinishedOpenFromStart'
@@ -68,7 +72,7 @@ $InstallerMessageNames = [ordered]@{
     'installer-runtime-missing-page'     = 'RuntimeMissingPage'
 }
 
-$PreprocessorKeys = @('installer-registration-failed')
+$PreprocessorKeys = @('installer-registration-failed', 'installer-needs-x64', 'installer-needs-arm64')
 
 # The keys whose text names the programs that hold Garim's files.
 $PlaceableKeys = @('installer-in-use-named', 'installer-in-use-named-more')

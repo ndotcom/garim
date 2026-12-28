@@ -768,6 +768,210 @@ fn background_follows_cover_policy_when_model_returns_nothing() {
     }
 }
 
+const BLUE: [u8; 4] = [0xFF, 0, 0, 0xFF];
+const RED: [u8; 4] = [0, 0, 0xFF, 0xFF];
+
+/// A 256 x 144 matte whose weight at (column, row) is `alpha`.
+fn matte_of(alpha: impl Fn(usize, usize) -> u8) -> Matte {
+    let mut matte = Matte::new(256, 144).unwrap();
+    for (i, weight) in matte.alpha_mut().iter_mut().enumerate() {
+        *weight = alpha(i % 256, i / 256);
+    }
+    matte
+}
+
+/// What 흐림 sends under "show as is" for `camera` with `matte`.
+fn blur_composite(camera: &FrameBuffer, matte: Matte) -> FrameBuffer {
+    let blur = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Blur);
+    let mut cover = cover_with(camera.size(), blur, artwork());
+    draw_m(&mut cover, camera, SHOW, &[], Some(matte))
+}
+
+/// 160 x 90, blue left of column 76 and red from it, the matte the red
+/// half: frame column `x` reads matte column 1.6 x, so columns up to 75
+/// read weights at or below 120 (0) and from 76 at or above 121 (255),
+/// and with factor 2 small texel 38 begins at column 76. Where the
+/// composite's alpha is 0 the backdrop shows: columns 0..=74 hold no red
+/// at all (a background texel takes nothing from a person texel in any
+/// pass, and a flat blue rounds nowhere). Column 75 is up-scaled a
+/// quarter from texel 38 (red, its own tile mean): some red, at most a
+/// quarter of it rounded (64). The strong blur
+/// spreads red about eight texels into the blue.
+#[test]
+fn the_backdrop_beside_a_red_person_holds_no_red() {
+    let camera = filled(size(160, 90), |x, _| if x < 76 { BLUE } else { RED });
+    let out = blur_composite(&camera, matte_of(|x, _| if x <= 120 { 0 } else { 255 }));
+    for y in 0..90 {
+        for x in 0..=74 {
+            assert_eq!(pixel(&out, x, y)[2], 0, "({x}, {y})");
+        }
+        let red = pixel(&out, 75, y)[2];
+        assert!(0 < red && red <= 255_u8.div_ceil(4), "(75, {y}): {red}");
+    }
+}
+
+/// `FaceNotFound(StrongBlur)` under 흐림 with a matte: the person is what
+/// is blurred, so the whole frame is the strong blur, byte for byte, never
+/// the backdrop made without the person; with either soft-edged matte and
+/// a flat half matte.
+#[test]
+fn face_lost_blur_under_blur_with_a_matte_is_the_whole_strong_blur() {
+    let camera = camera();
+    let blurred = pixels(&strong_blur_of(&camera));
+    let blur = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Blur);
+    let mattes = [
+        soft_edge_matte(),
+        garim_render::hooks::soft_edge_matte_square(),
+        flat_matte(128),
+    ];
+    for (i, matte) in mattes.into_iter().enumerate() {
+        let out = draw_m(&mut bg_cover(blur), &camera, BLUR, &[], Some(matte));
+        assert!(pixels(&out) == blurred, "matte {i}");
+    }
+}
+
+/// A frame with a partial last tile column and row draws the weighted
+/// backdrop with both matte sizes. 161 x 91 (factor 3; 54 x 31 tiles, the
+/// last column 2 wide and the last row 1 high) under `Covered` with one
+/// region: `Ok`. An exact step cannot be had at 161 wide: column x reads
+/// matte index 256 x / 161, whole only at x = 0 and 161, as 161 and 256
+/// share no factor. So the step is checked at 200 x 113 (factor 3; 67 x
+/// 38 tiles, the last column 2 wide and the last row 2 high): column x
+/// reads index 1.28 x, whole at multiples of 25, and column 50 reads index
+/// 64 exactly while tile 17 begins at column 51 (index 65.28). With
+/// indices up to 64 background and from 65 person, tiles 0..=16 are all
+/// background and 17.. all person. Blue up to column 50, red from 51:
+/// columns 0..=49 up-scale from texels 16 and below only (column 49 sits
+/// on texel 16's centre), so they hold no red at all. Column 50 is 2/6 of
+/// texel 17, a person texel, which takes some blue from the background
+/// texels beside it (the fill keeps the person out of the background, not
+/// the reverse): some red, at most 2/6 of it, (255 * 6 * 2 + 18) / 36 = 85.
+#[test]
+fn a_partial_tile_frame_draws_the_weighted_backdrop_with_both_mattes() {
+    let sizes = [(256, 144), (256, 256)];
+    let blur = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Blur);
+    let odd = pattern(size(161, 91));
+    for (width, height) in sizes {
+        let mut matte = Matte::new(width, height).unwrap();
+        matte.alpha_mut().fill(200);
+        let mut cover = cover_with(odd.size(), blur, artwork());
+        let face = [region(rect(40, 20, 50, 60))];
+        let drawn = try_draw_m(&mut cover, &odd, PolicyOutput::Covered, &face, Some(matte));
+        assert!(drawn.is_ok(), "{width} x {height}");
+    }
+    let camera = filled(size(200, 113), |x, _| if x <= 50 { BLUE } else { RED });
+    for (width, height) in sizes {
+        let mut matte = Matte::new(width, height).unwrap();
+        for (i, weight) in matte.alpha_mut().iter_mut().enumerate() {
+            *weight = if i % width <= 64 { 0 } else { 255 };
+        }
+        let mut cover = cover_with(camera.size(), blur, artwork());
+        let out = draw_m(&mut cover, &camera, SHOW, &[], Some(matte));
+        for y in 0..113 {
+            for x in 0..=49 {
+                assert_eq!(pixel(&out, x, y)[2], 0, "{width} x {height}: ({x}, {y})");
+            }
+            let red = pixel(&out, 50, y)[2];
+            assert!(0 < red && red <= 85, "{width} x {height}: (50, {y}): {red}");
+        }
+    }
+}
+
+/// The weighted draw cannot be made to fail through `FrameCover`: the
+/// cover refuses a frame of another size than it was built for before the
+/// composite runs, and with a frame of its own size every row the blur and
+/// the blend read exists. So this pins the public path: under 흐림 with a
+/// matte and a `Covered` plan (the weighted path), a frame of another size
+/// sends the neutral frame. The weighted draw's own failure is reachable
+/// only at the `Composite` level, where
+/// `the_weights_are_zero_after_a_draw_and_after_a_failed_draw` provokes it
+/// (a frame 160 x 40 against a 160 x 90 blur: the downscale reads a
+/// missing row).
+#[test]
+fn a_failed_weighted_draw_is_the_neutral_frame() {
+    let short = pattern(size(160, 40));
+    let input = frame(&short);
+    let mut matte = soft_edge_matte();
+    matte.commit(input.stamp());
+    let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &faces());
+    let blur = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Blur);
+    let mut cover = bg_cover(blur);
+    let mut slot = uniform(short.size(), [0; 4]);
+    let output = compose_with_matte(
+        input,
+        &plan,
+        Some(&matte),
+        &PolicyConfig::default(),
+        &mut cover,
+        OutputLoan::new(slot.frame_mut()),
+    );
+    assert!(output.is_neutral());
+    let (bytes, stride) = output.plane();
+    for y in 0..40 {
+        let row = &bytes[y * stride..][..4 * 160];
+        assert!(
+            row.chunks(4).all(|px| px == [0x80, 0x80, 0x80, 0xFF]),
+            "row {y}"
+        );
+    }
+}
+
+/// 240 x 135 (factor 3; frame position p reads matte index 16 p / 15 on
+/// both axes): the matte's background is a hole at columns 128..=143 and
+/// rows 64..=79, read only by small texels 40..=44 across and 20..=24 down
+/// (tile 40 begins at frame column 120, matte column 128 exactly; tile 45
+/// at 135, column 144), so those texels weigh 255 and all others 0. The
+/// camera is green in that island, red around it. Every island texel takes
+/// only island texels: the backdrop there is the island's own green, and
+/// at the frame columns and rows that read one small texel alone (x = 1
+/// mod 3) it is green exactly; the strong blur brings red in.
+#[test]
+fn a_background_island_inside_the_person_is_its_own_tile_mean() {
+    const GREEN: [u8; 4] = [0, 0xFF, 0, 0xFF];
+    let island = |x: u32, y: u32| (120..135).contains(&x) && (60..75).contains(&y);
+    let camera = filled(
+        size(240, 135),
+        |x, y| if island(x, y) { GREEN } else { RED },
+    );
+    let hole = |x: usize, y: usize| (128..=143).contains(&x) && (64..=79).contains(&y);
+    let out = blur_composite(&camera, matte_of(|x, y| if hole(x, y) { 0 } else { 255 }));
+    let blurred = strong_blur_of(&camera);
+    for y in (61..=73).step_by(3) {
+        for x in (121..=133).step_by(3) {
+            assert_eq!(pixel(&out, x, y), GREEN, "({x}, {y})");
+            assert_ne!(pixel(&blurred, x, y), GREEN, "({x}, {y})");
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+    /// The weighted backdrop is a mix of tile means: every channel of the
+    /// composite lies within that channel's range over the camera frame.
+    #[test]
+    fn the_weighted_backdrop_stays_within_the_frames_channel_range(
+        seed in proptest::prelude::any::<u64>(),
+        block in 1usize..48,
+    ) {
+        let noise = |a: u64, b: u64| ((a << 32 | b) ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let camera = filled(size(160, 90), |x, y| {
+            let v = noise(u64::from(x / 7), u64::from(y / 5)).to_le_bytes();
+            [v[3] / 2 + 40, v[4] / 3 + 90, v[5] / 4 + 10, 0xFF]
+        });
+        let matte = matte_of(|x, y| (noise(x as u64 / block as u64, y as u64 / block as u64) >> 56) as u8);
+        let out = blur_composite(&camera, matte);
+        let range = |b: &FrameBuffer, c: usize| {
+            let all = pixels(b).into_iter().map(|p| p[c]);
+            (all.clone().min().unwrap(), all.max().unwrap())
+        };
+        for c in 0..3 {
+            let (low, high) = range(&camera, c);
+            let (out_low, out_high) = range(&out, c);
+            proptest::prop_assert!(low <= out_low && out_high <= high, "channel {}", c);
+        }
+    }
+}
+
 /// `picture` is the application's number for the picture it asks for; the
 /// cover does not read it. Settings that differ only there are unequal (so
 /// asking for another picture is a change of settings) and covers built

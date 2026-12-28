@@ -197,6 +197,25 @@ fn with_camera(locale: Locale, items: &CameraItems, note: bool) -> Tree {
     })
 }
 
+/// A camera whose name is empty is offered under the window's word, in
+/// both languages, and the select shows that word when it is chosen.
+#[test]
+fn the_camera_select_shows_the_unnamed_word_for_a_camera_with_no_name() {
+    for (locale, word) in [
+        (Locale::En, "Unnamed camera"),
+        (Locale::Ko, "이름 없는 카메라"),
+    ] {
+        let strings = Strings::for_system(locale, System::Macos);
+        let list = listed(&[("a", "Desk"), ("b", "")]);
+        let items = camera_items(&strings, Some(&list), &chosen("b", ""));
+        assert_eq!(items.labels[2], word, "{locale:?}");
+        assert_eq!(items.chosen, 2, "{locale:?}");
+        let tree = with_camera(locale, &items, false);
+        let (_, combo) = camera_combo(&tree, &strings);
+        assert_eq!(combo.value(), Some(word), "{locale:?}");
+    }
+}
+
 /// The group is a `Label` node 카메라 with no language, then a combo box
 /// labelled by it whose value is the chosen item's whole label; it stands
 /// above every other group, and its field is inset as the language's.
@@ -313,7 +332,11 @@ fn long_names() -> [String; 2] {
 fn a_64_character_camera_name_is_shown_whole_closed_and_open() {
     for name in long_names() {
         let name = name.as_str();
-        assert_eq!(name.chars().count(), crate::keeper::LABEL_CHARS, "{name}");
+        assert_eq!(
+            name.chars().count(),
+            crate::view_model::LABEL_CHARS,
+            "{name}"
+        );
         let mut screen = Screen::new(Locale::Ko, UserSettings::default());
         let list = listed(&[("a", name), ("b", name)]);
         let items = camera_items(&screen.strings, Some(&list), &chosen("z", name));

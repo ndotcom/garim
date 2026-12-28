@@ -432,13 +432,14 @@ Test-Case 'a_relative_out_lands_under_the_current_location' {
     Assert-True (Test-Path -LiteralPath (Join-Path $here 'relative out.iss.inc')) 'the include file under the current location'
 }
 
-Test-Case 'the_real_fluent_files_produce_twenty_four_messages_each' {
+Test-Case 'the_real_fluent_files_produce_twenty_six_messages_each' {
     $include = Get-InstallerMessagesInclude (Join-Path $repository 'i18n')
     $lines = @($include -split '\r?\n')
     Assert-True ($lines -contains '[CustomMessages]') 'a [CustomMessages] section'
     foreach ($language in 'en', 'ko') {
-        $own = @($lines | Where-Object { $_ -match "^$language\.[A-Za-z]+=\S" })
-        Assert-Equal 24 $own.Count "$language messages"
+        # Names may hold digits (NeedsX64).
+        $own = @($lines | Where-Object { $_ -match "^$language\.[A-Za-z0-9]+=\S" })
+        Assert-Equal 26 $own.Count "$language messages"
         foreach ($name in 'InUseNamed', 'InUseNamedMore') {
             Assert-True (@($own | Where-Object { $_ -match "^$language\.$name=[^%]*%1[^%]*$" }).Count -eq 1) "$language.$name holds one %1"
         }
@@ -446,13 +447,17 @@ Test-Case 'the_real_fluent_files_produce_twenty_four_messages_each' {
         foreach ($name in $InstallerMessageNames.Values) {
             Assert-True (@($own | Where-Object { $_.StartsWith("$language.$name=") }).Count -eq 1) "$language.$name once"
         }
-        $define = @($lines | Where-Object { $_ -match "^#define RegistrationFailed_$language `"[^`"]+`"$" })
-        Assert-Equal 1 $define.Count "$language preprocessor string of the registration sentence"
+        foreach ($name in 'RegistrationFailed', 'NeedsX64', 'NeedsArm64') {
+            $define = @($lines | Where-Object { $_ -match "^#define ${name}_$language `"[^`"]+`"$" })
+            Assert-Equal 1 $define.Count "$language preprocessor string $name"
+        }
     }
 }
 
 Test-Case 'a_double_quote_is_refused_where_the_sentence_becomes_a_preprocessor_string' {
     Assert-Throws { Read-InstallerMessages @('installer-registration-failed = See "README".') 'en.ftl' } '^en\.ftl:1: a double quote'
+    Assert-Throws { Read-InstallerMessages @('installer-needs-x64 = Needs "x64".') 'en.ftl' } '^en\.ftl:1: a double quote'
+    Assert-Throws { Read-InstallerMessages @('installer-needs-arm64 = Needs "ARM64".') 'ko.ftl' } '^ko\.ftl:1: a double quote'
     $messages = Read-InstallerMessages @('installer-settings-left = Kept "as is".') 'en.ftl'
     Assert-Equal 'Kept "as is".' $messages['installer-settings-left'] 'a quote elsewhere'
 }
@@ -2151,6 +2156,85 @@ Test-Case 'each_architecture_has_its_own_machine_and_windows_rules' {
     }
 }
 
+Test-Case 'each_arch_overrides_the_refusal_with_its_own_sentence_in_both_languages' {
+    # Walked here rather than through Get-IssSection, which drops the #if
+    # lines and so cannot tell the two branches apart. Any directive other
+    # than the one block is an error: an #else or a nested #if would change
+    # which Setup gets which sentence without this walk seeing it.
+    $lines = Get-IssLines
+    $start = [Array]::IndexOf($lines, '[Messages]')
+    Assert-True ($start -ge 0) "garim.iss has no line '[Messages]'"
+    $branch = ''
+    $found = @{ 'x64' = @(); 'arm64' = @() }
+    for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i].Trim()
+        if ($line -match '^\[[A-Za-z]+\]$') { break }
+        if ($branch -eq '' -and $line -ceq '#if Arch == "x64"') { $branch = 'x64'; continue }
+        if ($branch -eq 'x64' -and $line -ceq '#elif Arch == "arm64"') { $branch = 'arm64'; continue }
+        if ($branch -eq 'arm64' -and $line -ceq '#endif') { $branch = 'done'; continue }
+        Assert-True (-not $line.StartsWith('#')) "a directive in [Messages] other than the one Arch block: $line"
+        if ($line.Contains('WindowsVersionNotSupported')) {
+            Assert-True ($branch -eq 'x64' -or $branch -eq 'arm64') "WindowsVersionNotSupported outside an Arch branch: $line"
+            $found[$branch] += $line
+        }
+    }
+    Assert-Equal 'done' $branch 'the Arch block in [Messages] ends with #endif'
+    $names = @{ 'x64' = 'NeedsX64'; 'arm64' = 'NeedsArm64' }
+    foreach ($arch in 'x64', 'arm64') {
+        $other = if ($arch -eq 'x64') { 'arm64' } else { 'x64' }
+        $name = $names[$arch]
+        Assert-Equal "en.WindowsVersionNotSupported={#${name}_en}|ko.WindowsVersionNotSupported={#${name}_ko}" `
+            ($found[$arch] -join '|') "the $arch branch"
+        Assert-True (-not ($found[$other] -join '|').Contains($name)) "$name in the $other branch"
+    }
+}
+
+Test-Case 'each_refusal_sentence_states_its_branchs_minimum' {
+    # The one message replaced per Setup serves a Windows below MinVersion
+    # as well as the wrong processor, so its sentence names the minimum. A
+    # MinVersion not in this table fails until the table and the sentence
+    # follow it.
+    $minimumText = @{ '19044' = '21H2'; '22000' = 'Windows 11' }
+    $lines = Read-SourceLines $issPath
+    $start = [Array]::IndexOf($lines, 'ArchitecturesAllowed=x64os')
+    Assert-True ($start -gt 0 -and $lines[$start - 1] -eq '#if Arch == "x64"') 'the x64 rules follow #if Arch == "x64"'
+    Assert-Equal '#elif Arch == "arm64"' $lines[$start + 3] 'the arm64 rules follow the x64 ones'
+    $minimum = @{ 'x64' = $lines[$start + 2]; 'arm64' = $lines[$start + 6] }
+    $keys = @{ 'x64' = 'installer-needs-x64'; 'arm64' = 'installer-needs-arm64' }
+    $sentences = @{}
+    foreach ($language in 'en', 'ko') {
+        $path = Join-Path $repository "i18n\$language\installer.ftl"
+        $sentences[$language] = Read-InstallerMessages (Read-SourceLines $path) $path
+    }
+    foreach ($arch in 'x64', 'arm64') {
+        Assert-True ($minimum[$arch] -match '^MinVersion=10\.0\.(\d+)$') "the $arch MinVersion line: $($minimum[$arch])"
+        $build = $Matches[1]
+        Assert-True ($minimumText.ContainsKey($build)) "MinVersion 10.0.$build of $arch is not in this test's table"
+        foreach ($language in 'en', 'ko') {
+            $sentence = $sentences[$language][$keys[$arch]]
+            Assert-True ($sentence.Contains($minimumText[$build])) "$language $($keys[$arch]) does not name '$($minimumText[$build])': $sentence"
+        }
+    }
+    # The processor and the width of Windows, in each language's own words;
+    # 'Windows 10' so that "Windows 11 21H2" cannot pass for the x64 one.
+    $named = @(
+        @('en', 'x64', '64-bit'), @('en', 'x64', '(x64)'), @('en', 'x64', 'Windows 10'),
+        @('ko', 'x64', ('64' + [char]0xBE44 + [char]0xD2B8)), @('ko', 'x64', '(x64)'), @('ko', 'x64', 'Windows 10'),
+        @('en', 'arm64', '(ARM64)'), @('ko', 'arm64', '(ARM64)'))
+    foreach ($row in $named) {
+        $sentence = $sentences[$row[0]][$keys[$row[1]]]
+        Assert-True ($sentence.Contains($row[2])) "$($row[0]) $($keys[$row[1]]) does not name '$($row[2])': $sentence"
+    }
+    # And neither sentence names what the other Setup needs.
+    $foreign = @(
+        @('en', 'arm64', '(x64)'), @('en', 'arm64', '21H2'), @('en', 'x64', '(ARM64)'),
+        @('ko', 'arm64', '(x64)'), @('ko', 'arm64', '21H2'), @('ko', 'x64', '(ARM64)'))
+    foreach ($row in $foreign) {
+        $sentence = $sentences[$row[0]][$keys[$row[1]]]
+        Assert-True (-not $sentence.Contains($row[2])) "$($row[0]) $($keys[$row[1]]) names '$($row[2])': $sentence"
+    }
+}
+
 Test-Case 'no_code_line_begins_with_a_bracket' {
     # Inno Setup reads any line whose first non-blank character is [ as a
     # section tag, in [Code] too.
@@ -2585,6 +2669,8 @@ Test-Case 'the_host_exit_bound_is_thirty_seconds_in_a_release_build' {
 
 Test-Case 'every_custom_message_the_script_reads_is_generated' {
     # CustomMessage with an unknown name fails only when Setup runs.
+    # NeedsX64 and NeedsArm64 hold digits and are not matched here: nothing
+    # reads them through CustomMessage ([Messages] takes their #define).
     $issLines = Get-IssLines
     $used = @($issLines | ForEach-Object { [regex]::Matches($_, "CustomMessage\('([A-Za-z]+)'\)") } | ForEach-Object { $_.Groups[1].Value } |
             Sort-Object -Unique)

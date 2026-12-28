@@ -182,6 +182,28 @@ the lanes, the paths each owns and the session that holds each.
   request. A guest still belongs to its lane, and nothing of this
   reaches the Mac host beyond what is said above: no password of the
   maintainer's or of the Mac is ever handled.
+- Inside a test guest a session may download what the work needs,
+  through the guest's browser or any other way, and install or start
+  it there, without asking the maintainer, each time or ever again
+  (maintainer, 2026-12-23, asked to allow one such download in the
+  Windows lane's session: "세션에 허락 안하고 내가 그냥 허락할게 문서
+  바꿔", and then, of this paragraph: "그럼 범위를 넓혀줘 최대한").
+  This is their standing word, given once for every session and every
+  guest, so that no session asks them for it again: Garim's own
+  release files and build artifacts from `github.com/ndotcom/garim`;
+  the operating system's and its vendor's own files and tools;
+  development tools, runtimes, drivers and test programs from their
+  publisher's own address or the system's package source; pages a
+  test needs to open. A guest holds nothing of the maintainer's and
+  may be rebuilt, which is why this is theirs to give so widely. What
+  stays, and is the agents' own: a file whose publisher is not known,
+  or that comes from an address other than its publisher's, is not
+  started; where a hash or a signature is published it is compared
+  first; a consent prompt is answered by a click and a password
+  prompt is cancelled at once; no account is made and no licence
+  accepted without the maintainer; nothing fetched in a guest is
+  brought to the Mac host or into the repository; what was fetched
+  and what was left installed is recorded where the run is reported.
 
 ## Review
 
@@ -200,19 +222,31 @@ The worker that wrote a change never signs it off. The three red teams of
    when the checks and the reviews have passed, with the commands and
    results quoted.
 
-## When CI's macOS job gets no runner (maintainer, 2026-12-03 and 2026-12-22)
+## When CI's macOS job gets no runner (maintainer, 2026-12-03, 2026-12-22 and 2026-12-28)
 
 GitHub's hosted macOS runners are at times not assigned: the job ends
 cancelled with no step run and the annotation "The job was not acquired
 by Runner of type hosted even after multiple attempts". That is a runner
 error, not a failing test.
 
-- Such a job is re-requested once (`gh run rerun <run> --failed`), and the
-  pull request says so in a comment. A job that ran and failed is never
-  re-run into green.
-- If the re-requested job again ends with no step run, or has waited an
-  hour unassigned, a run on the development Mac may stand in for it and
-  the pull request may be merged over the red check (maintainer,
+- Where a run on the development Mac can stand in for such a job, it
+  does, at once: the job is not re-requested first and is not waited
+  for (maintainer, 2026-12-28, after a day on which the hosted macOS
+  job went unassigned in nearly every run: "맥에서 실행하고 있다면,
+  로컬맥으로 갈음이 가능한 상황에서는 최대한 로컬맥을 쓰자"; entered by
+  the coordinator that day; wording to be reviewed by them. Until then
+  the job was re-requested once first, and the Mac stood in only when it
+  again had no step run or had waited an hour). "Can stand in" is the
+  conditions below, all of them; a job that is still queued with no
+  runner assigned and no step run counts as one that has no step run.
+  A job that ran and failed is never re-run into green and never stood
+  in for.
+- Where the Mac cannot stand in (a job whose steps the Mac cannot run:
+  another system's job, a release job), the job is re-requested once
+  (`gh run rerun --job <id>`, that job only), and the pull request says
+  so in a comment.
+- The stand-in: a run on the development Mac stands in for the macOS
+  job and the pull request is merged over the red check (maintainer,
   2026-12-03: "배정이 너무 안되면 2번까지는 고려 허용"; 2026-12-22, asked
   whether a merge with `--admin` is then allowed: "어드민이라도 해서 하는게
   나을 것 같아 이렇게 안되는 상황이면"). The conditions (the coordinator's,
@@ -231,19 +265,25 @@ error, not a failing test.
     commands and their results, and the head;
   - then `gh pr merge <n> --squash --admin`, and nothing else is merged
     that way.
-  As tried on 2026-12-22 (#920, #923): the repository's ruleset refuses
-  it ("Repository rule violations found: Required status check "ci-ok" is
-  failing"): its bypass list does not include the administrator, and no
-  agent changes a ruleset. Until the maintainer has added that bypass, a
-  pull request in this state waits: a fresh run comes when main moves
-  (`gh pr update-branch`), never a third request of the same job.
+  On 2026-12-22 (#920, #923) the repository's ruleset refused it
+  ("Repository rule violations found: Required status check "ci-ok" is
+  failing"): its bypass list did not include the administrator. On
+  2026-12-24 the maintainer had that bypass added, for pull requests
+  only (asked how it is set and whether an agent can set it by CLI, and
+  told that it can but that they should: "네가 해"): the ruleset
+  `main: pull request, CI, no force-push, no deletion` lists
+  "Repository admin" with the mode "for pull requests only"; its rules
+  and the two tag rulesets were not changed. First used for #939 that
+  day. That one change was made by the coordinator on that word; it is
+  not a leave to change a ruleset again.
 - This Mac is not registered as a runner (the repository is public;
   maintainer, 2026-12-03).
 - It does not reach the release workflows: their macOS jobs sign and
   notarise with secrets that exist only there, so a run without a runner
   is re-requested and waited for.
 - Outside this case `--admin` is not used, and no protection setting of
-  the repository is changed by an agent.
+  the repository is changed by an agent without the maintainer's word
+  for that change.
 
 ## The rules are binding
 

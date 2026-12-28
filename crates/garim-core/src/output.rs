@@ -349,8 +349,11 @@ impl<'a> CoverInput<'a> {
 
     /// `false` while the policy holds a record that does not count
     /// (ADR-0004's second amendment of 2026-12-20), detected or within its
-    /// grace: such a frame, which may show that face bare, is never kept for
-    /// "the last covered frame held still"; it may still stand. `true` for every plan
+    /// grace, or while a detection under the tracker's start bar had no
+    /// reported track, in this frame or within one grace period before it
+    /// (#38): such a frame, which may show that face or that detection bare,
+    /// is never kept for "the last covered frame held still"; it may still
+    /// stand. `true` for every plan
     /// the policy did not mark, `Neutral` included.
     pub fn may_freeze(&self) -> bool {
         self.plan.may_freeze()

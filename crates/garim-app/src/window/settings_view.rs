@@ -78,6 +78,7 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     TITLE_ID,
     CAMERA_ID,
     CAMERA_DEFAULT_ID,
+    CAMERA_UNNAMED_ID,
     CAMERA_NOTE_ID,
     FACE_LOST_ID,
     FACE_LOST[0].label_id,
@@ -91,6 +92,7 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     AS_IS_DETAIL_ID,
     CONFIRM_TITLE_ID,
     CONFIRM_BODY_ID,
+    CONFIRM_BODY_NOT_SHOWN_ID,
     CONFIRM_KEEP_ID,
     CONFIRM_SHOW_ID,
     MARGIN_ID,
@@ -115,6 +117,8 @@ const CAMERA_DEFAULT_ID: &str = "settings-camera-default";
 const CAMERA_DEFAULT_NAMED_ID: &str = "settings-camera-default-named";
 /// Takes the absent camera's stored name as `$name`.
 const CAMERA_ABSENT_ID: &str = "settings-camera-absent";
+/// In place of a camera's name that draws nothing.
+const CAMERA_UNNAMED_ID: &str = "settings-camera-unnamed";
 const CAMERA_NOTE_ID: &str = "settings-camera-note-in-use";
 const FACE_LOST_ID: &str = "settings-face-lost";
 /// Under the face-lost rows while covering is off: the setting is kept and
@@ -135,6 +139,10 @@ pub(crate) const STORY_ID: &str = "settings-story";
 /// sentence, the button that keeps the cover and the one that stores it.
 pub(crate) const CONFIRM_TITLE_ID: &str = "confirm-as-is-title";
 pub(crate) const CONFIRM_BODY_ID: &str = "confirm-as-is-body";
+/// The confirmation's sentence where "show as is" is replaced while the
+/// window is not shown (`platform::needs_shown(system).as_is`): the body,
+/// then the cases in which the setting is not used.
+pub(crate) const CONFIRM_BODY_NOT_SHOWN_ID: &str = "confirm-as-is-body-windows";
 pub(crate) const CONFIRM_KEEP_ID: &str = "confirm-as-is-keep";
 pub(crate) const CONFIRM_SHOW_ID: &str = "confirm-as-is-show";
 
@@ -861,6 +869,7 @@ pub(crate) fn camera_items(
     view_model::camera_items(
         list,
         stored,
+        &strings.label(CAMERA_UNNAMED_ID),
         |resolved| match resolved {
             Some(name) => strings.with_camera_name(CAMERA_DEFAULT_NAMED_ID, name),
             None => strings.label(CAMERA_DEFAULT_ID),

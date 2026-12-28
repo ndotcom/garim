@@ -854,11 +854,20 @@ fn run<S: Segment>(
         {
             Next::Stop => return buffers,
             Next::DropAll => {
+                // The slot is decided before the held segmenter is dropped.
+                // It is emptied unless the effect is wanted and the
+                // multiclass model is still allowed: a step taken late (the
+                // off and the next on both land before it) then finds the
+                // one model the new period will take and keeps it. With the
+                // effect off it is emptied, so under 그대로 no model stays
+                // loaded once this step is taken. A stage closed by rule
+                // while the effect is on keeps what waits until the next
+                // switch-off or the loop's end.
+                if let Some(slot) = slot {
+                    slot.empty_unless_wanted();
+                }
                 dropped(segmenter.take());
                 buffers.forget();
-                if let Some(slot) = slot {
-                    slot.empty();
-                }
             }
             // A new capture generation: the segmenter is the same model.
             Next::Forget => {
@@ -2183,6 +2192,10 @@ mod tests {
         landscape_pattern: Option<fn(usize) -> f32>,
         /// A multiclass segmenter's next run panics.
         multiclass_run_panics: bool,
+        /// When set, each drop records these flags' `waits()` in
+        /// `waits_at_drop`.
+        flags: Option<Arc<Flags>>,
+        waits_at_drop: Vec<bool>,
     }
 
     type Shared = Arc<Mutex<Script>>;
@@ -2191,7 +2204,11 @@ mod tests {
 
     impl Drop for Fake {
         fn drop(&mut self) {
-            super::super::lock(&self.0).alive -= 1;
+            let mut script = super::super::lock(&self.0);
+            script.alive -= 1;
+            if let Some(waits) = script.flags.as_ref().map(|flags| flags.waits()) {
+                script.waits_at_drop.push(waits);
+            }
         }
     }
 
@@ -2891,20 +2908,218 @@ mod tests {
         stop(&link, thread);
     }
 
-    /// "Drop everything" also empties the slot.
+    /// "Drop everything" with the effect off also empties the slot.
     #[test]
     fn drop_everything_empties_the_slot() {
         let link = link();
         let script = Shared::default();
         let slot = ready_slot(&script);
         let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
-        link.mailbox.section(|desk| desk.drop_all());
-        wait_until(&link, |mail| !mail.drop_all);
+        link.mailbox.section(|desk| {
+            slot.flags.set_wanted(false);
+            desk.drop_all();
+        });
         assert!(
             step(&link, stamp(1, 1)).0.built.is_some(),
             "the drop was handled"
         );
         assert!(!slot.flags.waits() && slot.take().is_none());
+        stop(&link, thread);
+    }
+
+    /// "Drop everything" with the effect off empties the slot before it
+    /// drops the segmenter it holds, so that, with the effect off, no
+    /// segmenter alive means the slot was emptied.
+    #[test]
+    fn drop_everything_empties_the_slot_before_the_held_segmenter_drops() {
+        let link = link();
+        let script = Shared::default();
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
+        assert!(
+            step(&link, stamp(1, 1)).0.built.is_some(),
+            "premise: a segmenter held"
+        );
+        // A run, so that the drop has probabilities and a matte to zero.
+        assert_eq!(step(&link, stamp(1, 2)).0.successes, [1, 0]);
+        {
+            let mut shared = super::super::lock(&script);
+            assert_eq!(shared.alive, 2, "premise: the held one and the slot's");
+            shared.flags = Some(Arc::clone(&slot.flags));
+        }
+        link.mailbox.section(|desk| {
+            slot.flags.set_wanted(false);
+            desk.drop_all();
+        });
+        assert!(
+            step(&link, stamp(1, 3)).0.built.is_some(),
+            "the drop was handled"
+        );
+        assert_eq!(
+            super::super::lock(&script).waits_at_drop,
+            [false, false],
+            "the slot emptied before either drop"
+        );
+        let buffers = stop(&link, thread);
+        assert!(all(&buffers.probabilities, 0.0), "probabilities");
+        for matte in &buffers.work {
+            assert_eq!(matte.stamp(), None, "working matte");
+            assert!(matte.alpha().iter().all(|&a| a == 0));
+        }
+    }
+
+    /// The thread holding a landscape segmenter it built, and an empty slot
+    /// of a loop with the effect on.
+    fn holding_with_empty_slot(
+        link: &Arc<MatteLink>,
+        script: &Shared,
+    ) -> (
+        Arc<PreparedSlot<Fake>>,
+        std::thread::JoinHandle<MatteBuffers>,
+    ) {
+        let slot = Arc::new(PreparedSlot::new(wanted_flags()));
+        let thread = start_with_slot(link, script, false, Some(Arc::clone(&slot)));
+        assert!(
+            step(link, stamp(1, 1)).0.built.is_some(),
+            "premise: a segmenter held"
+        );
+        (slot, thread)
+    }
+
+    /// The product's order with the request still pending: the off writes
+    /// `wanted` and asks for the drop, the next on writes `wanted` again
+    /// and a preparation is put, all before the matte thread takes the
+    /// request (the section holds the mailbox, so it cannot take it
+    /// sooner). The drop keeps that preparation and drops the thread's own
+    /// segmenter.
+    #[test]
+    fn a_switch_offs_late_drop_keeps_a_preparation_made_for_the_effect_on_again() {
+        let link = link();
+        let script = Shared::default();
+        let (slot, thread) = holding_with_empty_slot(&link, &script);
+        link.mailbox.section(|desk| {
+            slot.flags.set_wanted(false);
+            desk.switch_off();
+            slot.flags.set_wanted(true);
+            super::super::lock(&script).alive += 1;
+            slot.put(Fake(Arc::clone(&script), SegmenterKind::Multiclass));
+        });
+        assert!(
+            step(&link, stamp(1, 2)).0.built.is_some(),
+            "the drop was handled: the held segmenter went and one was built"
+        );
+        {
+            let shared = super::super::lock(&script);
+            assert_eq!(shared.built, 2, "the thread's own segmenter was dropped");
+            assert_eq!(shared.alive, 2, "the new build and the kept preparation");
+        }
+        assert!(slot.flags.waits(), "the preparation was kept");
+        assert!(slot.take().is_some());
+        stop(&link, thread);
+    }
+
+    /// The mirror of the late drop: the request is made while the effect
+    /// is wanted, and the off is written before the thread takes it. What
+    /// counts is `wanted` when the drop is taken, so the slot is emptied.
+    #[test]
+    fn a_switch_offs_drop_with_the_effect_still_off_empties_the_slot() {
+        let link = link();
+        let script = Shared::default();
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
+        link.mailbox.section(|desk| {
+            desk.switch_off();
+            slot.flags.set_wanted(false);
+        });
+        assert!(
+            step(&link, stamp(1, 1)).0.built.is_some(),
+            "the drop was handled"
+        );
+        assert!(!slot.flags.waits() && slot.take().is_none());
+        assert_eq!(super::super::lock(&script).alive, 1, "only the build");
+        stop(&link, thread);
+    }
+
+    /// A fall-back's drop: the choice no longer allows the multiclass
+    /// model, so the slot is emptied though the effect is wanted.
+    #[test]
+    fn a_fall_backs_drop_empties_the_slot_though_the_effect_is_wanted() {
+        let link = link();
+        let script = Shared::default();
+        let choice = Arc::new(SegmenterChoice::new(SegmenterKind::Multiclass));
+        let flags = Arc::new(Flags::new(Arc::new(Preparing::new()), Arc::clone(&choice)));
+        flags.set_wanted(true);
+        let slot = Arc::new(PreparedSlot::new(flags));
+        super::super::lock(&script).alive += 1;
+        slot.put(Fake(Arc::clone(&script), SegmenterKind::Multiclass));
+        assert!(slot.flags.waits(), "premise: ready");
+        let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
+        link.mailbox.section(|desk| {
+            choice.fall_back();
+            desk.switch_off();
+        });
+        assert!(
+            step(&link, stamp(1, 1)).0.built.is_some(),
+            "the drop was handled"
+        );
+        assert!(!slot.flags.waits() && slot.take().is_none());
+        assert_eq!(super::super::lock(&script).alive, 1, "only the build");
+        stop(&link, thread);
+    }
+
+    /// A close by rule while the effect is on and the multiclass model
+    /// allowed keeps what waits: an accepted cost (the model stays loaded
+    /// while the stage is closed and the effect on, until the next
+    /// switch-off or the loop's end) that a fix of that limit will change.
+    #[test]
+    fn a_close_by_rules_drop_keeps_the_slot_while_the_effect_is_wanted_and_multiclass_allowed() {
+        let link = link();
+        let script = Shared::default();
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
+        link.mailbox.section(|desk| desk.drop_all());
+        assert!(
+            step(&link, stamp(1, 1)).0.built.is_some(),
+            "the drop was handled"
+        );
+        assert!(slot.flags.waits(), "kept");
+        assert!(slot.take().is_some());
+        stop(&link, thread);
+    }
+
+    /// A preparation kept by a late drop is freed by the next switch-off
+    /// taken with the effect off: no model stays loaded under 그대로.
+    #[test]
+    fn a_kept_preparation_is_freed_by_the_next_switch_off() {
+        let link = link();
+        let script = Shared::default();
+        let (slot, thread) = holding_with_empty_slot(&link, &script);
+        link.mailbox.section(|desk| {
+            slot.flags.set_wanted(false);
+            desk.switch_off();
+            slot.flags.set_wanted(true);
+            super::super::lock(&script).alive += 1;
+            slot.put(Fake(Arc::clone(&script), SegmenterKind::Multiclass));
+        });
+        assert!(
+            step(&link, stamp(1, 2)).0.built.is_some(),
+            "premise: handled"
+        );
+        assert!(slot.flags.waits(), "premise: kept");
+        link.mailbox.section(|desk| {
+            slot.flags.set_wanted(false);
+            desk.switch_off();
+        });
+        assert!(
+            step(&link, stamp(1, 3)).0.built.is_some(),
+            "the second drop was handled"
+        );
+        assert!(!slot.flags.waits() && slot.take().is_none());
+        assert_eq!(
+            super::super::lock(&script).alive,
+            1,
+            "only the newest build: the kept session was freed"
+        );
         stop(&link, thread);
     }
 

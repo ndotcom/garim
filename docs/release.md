@@ -62,8 +62,10 @@ A signing rehearsal `v0.0.<n>` differs in these points ("The order before
 the first release", item 4): the version is set on a branch that starts
 from `main` and is never merged, and the tag goes on that branch's commit
 (step 2 has no pull request, and step 3, where it is run, runs on that
-branch); steps 10 and 11 are not done, since its draft is not published;
-and its draft is removed only on the maintainer's word (item 5 there).
+branch); steps 10 and 11 are done only for a rehearsal the maintainer has
+given their word to publish (item 5 there: `v0.0.6` and `v0.0.7` were
+published on 2026-12-21 as normal releases); and the draft of any other
+is not published and is removed only on the maintainer's word.
 
 ## The order before the first release
 
@@ -87,11 +89,15 @@ and its draft is removed only on the maintainer's word (item 5 there).
    workflow refuse the tag. The signing rehearsal is not run before step
    3: without a key the signing workflow's `sign` fails and nothing is
    signed. What only this rehearsal can prove, each failing safe if it
-   does not hold (beside each, as of 2026-12-17, what rehearsal 0.0.5
-   showed):
+   does not hold (beside each, as of 2026-12-23, what rehearsals 0.0.5,
+   0.0.6 and 0.0.7 showed):
    - the environment hands the key to a dispatch on a tag;
-     open: `sign-update.yml` has not been started on a tag (its one run,
-     48756232754 of 2026-12-11, is the first start on `main`);
+     seen at rehearsals 0.0.6 and 0.0.7 (runs 50740795002 and
+     50747383136 of 2026-12-21, each started with `gh workflow run
+     sign-update.yml --ref v0.0.<n>`): the job that signs, in the
+     environment, passed and the manifest it signed was attached (the
+     run before them, 48756232754 of 2026-12-11, was a start on `main`
+     and failed);
    - the job token, with `contents: write`, lists a draft, downloads a
      draft's file by its id (if `gh api` does not follow the download's
      redirect, the hash comparison refuses; the line for the fix is
@@ -100,8 +106,11 @@ and its draft is removed only on the maintainer's word (item 5 there).
      draft by its tag;
      listing the draft and `gh release upload` by the tag: seen at
      rehearsal 0.0.5 (run 49923507798), where `release.yml`'s `attach`,
-     with the same permission, does both and passed; the download by id
-     is `sign-update.yml`'s alone: open;
+     with the same permission, does both and passed; the download by id:
+     seen at rehearsals 0.0.6 and 0.0.7 (runs 50740795002 and
+     50747383136): the signing workflow's first job downloads the zip by
+     its id with `gh api`, compares its hash with the input and refuses
+     when they differ, and it passed in both;
    - an asset's `state` is `uploaded` as soon as `gh release upload`
      returns, and `gh release upload` without `--clobber` refuses a name
      that exists (not relied on: the re-check refuses first);
@@ -116,17 +125,22 @@ and its draft is removed only on the maintainer's word (item 5 there).
      upload, and it passed; the re-run: open;
    - a re-run of one job reuses the earlier attempt's `needs` outputs and
      can read its artifact, and a half-uploaded asset's state;
-     open: run 49923507798 had one attempt and no job of it was re-run;
+     open: runs 49923507798, 50737224040 and 50743914218 each had one
+     attempt and no job of them was re-run;
    - `actionlint` runs shellcheck on the `run:` blocks: open (not
      looked at in a run's log).
 5. The update rehearsal of ADR-0029 ("How the rehearsal is done", R-1)
    publishes two 0.0.x releases, each only on the maintainer's word for
    that release, after what goes out has been shown to them (the check
    before publishing, below). A signing rehearsal's draft that is not one
-   of those releases is removed after its report. As of 2026-12-17 the
-   drafts of 0.0.4 and 0.0.5 still exist; 0.0.5's stays until the
-   maintainer has tried it on their other Mac, and a draft is removed
-   only on the maintainer's word.
+   of those releases is removed after its report, and only on the
+   maintainer's word. The drafts of 0.0.4 and 0.0.5 were removed on
+   2026-12-21 on the maintainer's word of that day (`gh release delete
+   <tag> --yes`, without `--cleanup-tag`: both tags stay); 0.0.5's
+   signed files existed only on that draft, so the try of 0.0.5 on the
+   maintainer's other Mac was not made and cannot be made with 0.0.5.
+   The two releases were published on 2026-12-21: `v0.0.6` and
+   `v0.0.7`.
    What a person looks at on the real screen in the update rehearsal,
    for the pressed update (slices G9b2 and G9d; none of it can be seen
    by a test):
@@ -618,10 +632,10 @@ a refused upload leaves in the run's artifacts.
 (ADR-0029, amendment of 2026-12-12: with no roll-back after an update,
 one real start of the released bundle stands before every unattended
 install. Worded by the macOS lane; entered by the coordinator; wording
-to be reviewed by the maintainer. As of 2026-12-17 it has not been run
-in its written form at any rehearsal and stays unproven, with its open
-point below (whether `lsregister -u` undoes the registration); it is on
-the update rehearsal's list.)
+to be reviewed by the maintainer. It was run in its written form at
+rehearsals 0.0.6 and 0.0.7 (2026-12-21, on each draft's zip, on the
+development Mac) and passed both times; what shows it is the macOS
+lane's record of those two runs, not a workflow's log.)
 
 - Who and when: the macOS lane's session, on the maintainer's word for
   that release and the coordinator's word that the Mac is free (the
@@ -662,9 +676,10 @@ the update rehearsal's list.)
   the installed Garim nor its extension is replaced); it writes nothing
   to the settings file, only the lock file every start touches.
   Afterwards the copy is unregistered from Launch Services
-  (`lsregister -u <scratch>/Garim.app`; that this undoes the
-  registration is to be seen at the step's first run), removed by its
-  literal path, and `open -a Garim` is seen to start the installed one.
+  (`lsregister -u <scratch>/Garim.app`; at rehearsals 0.0.6 and 0.0.7
+  the scratch path was in `lsregister -dump` before and not after),
+  removed by its literal path, and `open -a Garim` is seen to start the
+  installed one (at 0.0.6 it did).
 
 ## Before a tag
 
@@ -696,16 +711,16 @@ the update rehearsal's list.)
   checks that the recorded day equals the profile's end (an earlier day
   is accepted); the form that only signs a bundle built elsewhere makes
   no five-year check (the job that built the bundle did).
-  Not yet run with the real profile: the signing forms' check of the
-  extension profile's end against the recorded day (`sign.sh --host
-  --extension-profile-not-before`, added by #817) has run only against
-  fixtures, since rehearsal 0.0.5's tag is on a commit before #817. The
-  five-year check of the building form runs in every manual run of
-  `release.yml` (`macos-dmg` runs form B), so that half is proven before
-  a tag; the other half first runs with the real profile in the next
-  tag's `sign` job. A signing rehearsal `v0.0.<n>` from a `main` that
-  holds #817, before 0.1.0, would prove it; the coordinator proposes one
-  to the maintainer.
+  Run with the real profile: the signing forms' check of the extension
+  profile's end against the recorded day (`sign.sh --host
+  --extension-profile-not-before`, added by #817) ran in the `sign` job
+  of rehearsals 0.0.6 and 0.0.7 (runs 50737224040 and 50743914218,
+  2026-12-21), whose tags are on commits that hold #817: the log reads
+  the extension profile "valid until 2044-11-24T12:33:47Z" against the
+  recorded day 2044-11-24, and the job passed. A refusal has been seen
+  only against fixtures. The five-year check of the building form runs
+  in every manual run of `release.yml` (`macos-dmg` runs form B), so
+  that half is proven before a tag.
 - No release is published between the merge of the automatic update
   check (the setting 자동 업데이트, on by default) and the merge of the
   install (ADR-0029's install slices; the hold ends with the last of
@@ -974,11 +989,13 @@ gh release download v<x.y.z> -p '*.exe.sha256' -O -
      printed (in a tag's run, read as "Where the zip's SHA-256 is read"
      under "A tag's run" says). It is also the hex the fifth command
      prints.
-  2. `sha256` in the signed manifest. The third command prints the
-     manifest, which ends with `[platforms.macos-arm64]`.
+  2. `sha256` under `[platforms.macos-arm64]` in the signed manifest.
+     The third command prints the manifest, which holds one table for
+     each target of `scripts/release-targets`:
+     `[platforms.macos-arm64]` and `[platforms.windows-x64]`.
   3. The zip's hex in the second command.
 
-  In the manifest, `file` is the zip's name, `size` equals the zip's size
+  In that table, `file` is the zip's name, `size` equals the zip's size
   in the second command and in `release.sh`'s `size <n> bytes` line
   under the zip's name (in a tag's run, in the `sign` job's log), and
   `version` is `<x.y.z>`.
@@ -1025,6 +1042,76 @@ maintainer's decision at that moment:
    status), macOS is untouched, and the retries follow ADR-0029.
 4. Publish the next patch version: the only way to replace bytes, since
    a tag is never moved.
+
+## The licence page's check
+
+Every job that makes `THIRD_PARTY_LICENSES.html` (`release.yml`'s `build`,
+`windows-setup` and `macos-dmg`; CI's Windows installer job) runs
+`scripts/check_licence_page.py` on the page right after it. The page lists
+the same crates and texts in every job: the dependencies of all six targets,
+the crates that only the macOS package contains included. The check reads the page
+offline and fails unless:
+
+- each of the two crate versions `about.toml` clarifies (`dpi`,
+  `minisign-verify`) is listed under a text that holds its copyright line;
+- no crate is listed under the bare standard text of a licence that calls for
+  a copyright line of the project's own (MIT, MIT-0, 0BSD, BSD-2-Clause,
+  BSD-3-Clause, ISC, Zlib, OFL-1.1), except the thirteen versions the script
+  lists with their reasons in two lists (eight with no notice to carry or in
+  no package; five whose notice is in their repository and is given in the
+  page's note); a listed version that no longer needs the exception fails too;
+- the page's two notes are there, the second naming exactly the five versions
+  of the script's second list, and every crate has its authors line.
+
+Making the page needs no request whose failure can change this check. (Until
+#986 cargo-about fetched `LICENSE.txt` for the crates of madsmtm/objc2 at
+build time, and the host's failed answers (503 in the two logs that were
+read) failed this check three times in a day.) One fetch remains, read in cargo-about 0.9.3's source and not part of
+Garim's configuration: its built-in `rustls` workaround (`workarounds` in
+`about.toml`) asks raw.githubusercontent.com for three licence files of
+`rustls`. That fetch cannot fail this check: `rustls`'s package ships the
+same three files (`LICENSE-APACHE`, `LICENSE-ISC`, `LICENSE-MIT`), which
+cargo-about reads from the package when the fetch fails (it logs that at
+debug level only), and none of them is a bare standard text.
+
+When `Cargo.lock` moves a listed crate to another version, the check fails
+and names it: look at the new version's package (does it ship its licence
+text, with its copyright line?), then update the script's lists and what
+goes with them together: `about.toml` for a clarified crate; the note in
+`about.hbs` for a version of the second list (the script builds the note it
+expects from that list, and a unit test compares it with the template).
+When cargo-about's pin changes, a convention test fails until the script's
+hashes of the standard texts have been derived again for the new version
+(the recipe is in `scripts/fixtures/licence-texts/SOURCE.md`).
+A licence added to `about.toml`'s `accepted` has to be placed in one of the
+script's two tables; a convention test says so.
+
+### NOTICE files
+
+The licence page carries licence texts, not `NOTICE` files. Apache-2.0 (section
+4(d)) asks that the attribution notices of a `NOTICE` file a work ships go with
+its distribution. `scripts/check_notice_files.py` watches for one: it asks
+`cargo metadata` for every package the lock resolves (every target, so also
+crates that are in no package) and fails unless the files at a package's top
+level whose name starts with "notice" (in any letter case) are exactly those the
+script lists with a reason. Today that is one file, `cfg_aliases` 0.2.2's
+`NOTICES.md`, an MIT text that is on the licence page already. Files below a
+package's top level, and names that only contain the word, are outside the
+watch.
+
+It runs in CI's `rustfmt` job, on every pull request and every push to main.
+That job has no cache, so the step fetches about 500 crate files each time: a
+red `rustfmt` job can mean a new notice file or that crates.io could not be
+reached. When it names a new file: read it; if it holds attribution notices of
+an Apache-2.0 work that Garim ships, the licence page has to carry them, which
+is decided with the licence auditor when the first such file appears; then add
+the file to the script's list with the reason. A version bump of a listed crate
+fails too, until the list names the new version.
+
+A tag on a branch that has no pull request (a signing rehearsal's version
+commit) runs no CI, so nothing checks that commit's lock. That its third-party
+crates are main's rests on the procedure: the version commit changes only the
+versions of Garim's own crates, and whoever tags reads that diff.
 
 ## Pinned actions
 

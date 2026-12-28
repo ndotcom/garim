@@ -69,6 +69,7 @@ fn input<'a>(stamp: FrameStamp, tracks: &'a [FaceTrack]) -> PolicyInput<'a> {
         face_lost: FaceLostSetting::StrongBlur,
         margin: CoverMargin::Generous,
         covering: Covering::On,
+        unreported_low: false,
     }
 }
 

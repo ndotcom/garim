@@ -359,16 +359,82 @@ pub(super) enum Launch {
 pub(super) enum Skip {
     ReadFailed,
     NoSwitchedOnCopy,
+    /// A start without a window, for a camera reader (ADR-0012 items 2
+    /// and 6): replacing the extension at that launch could cut off the
+    /// very reader that caused it.
+    ReadingOnly,
 }
 
 /// Whether the launch submits an activation. Reached only from an installed
 /// bundle (a `Start` whose `Here` is not installed ends the step before any
-/// read).
-pub(super) fn launch_decision(read: &Read) -> Launch {
+/// read). `window_start` is false for a start without a window, which
+/// never submits at launch.
+pub(super) fn launch_decision(read: &Read, window_start: bool) -> Launch {
     match read {
         Read::Failed | Read::Pending => Launch::Skip(Skip::ReadFailed),
         Read::Entries(_) if !read.switched_on() => Launch::Skip(Skip::NoSwitchedOnCopy),
+        Read::Entries(_) if !window_start => Launch::Skip(Skip::ReadingOnly),
         Read::Entries(_) => Launch::Submit,
+    }
+}
+
+/// What to do with the start agent (ADR-0012 item 6) at one reading of its
+/// `SMAppService` status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AgentStep {
+    Register,
+    Leave,
+}
+
+/// How one `ensure_agent` ended; the numbers are the system's status and
+/// error code, logged as numbers only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AgentOutcome {
+    /// The status said a registration is known (or is a value Garim does
+    /// not know); nothing was registered.
+    Left(isize),
+    Registered {
+        status_after: isize,
+    },
+    /// The registration answered an error.
+    Answered {
+        code: isize,
+        status_after: isize,
+    },
+}
+
+/// Registers only when the system knows no registration: `notFound` (3) and
+/// `notRegistered` (0). `enabled` (1) is left, also after an update (the
+/// bundle replaced at the same path was started by launchd with nothing
+/// registered again, on macOS 26). `requiresApproval` (2) is the user's
+/// switch turned off, and is left for ever: a registration would bring the
+/// system's banner back; firezone and Karabiner-Elements leave it too.
+/// Garim never unregisters, so 0 is not a user's "no". Any other value is
+/// left.
+pub(super) fn agent_step(status: isize) -> AgentStep {
+    match status {
+        0 | 3 => AgentStep::Register,
+        _ => AgentStep::Leave,
+    }
+}
+
+/// Reads the status once and registers at most once, with no retry: the
+/// next run that asks is the retry. After a registration the status is read
+/// again whatever it answered, since `register` can answer success when it
+/// did not work, and an error with status 1 after it is the wanted state.
+pub(super) fn ensure_agent(
+    mut status: impl FnMut() -> isize,
+    register: impl FnOnce() -> Result<(), isize>,
+) -> AgentOutcome {
+    let before = status();
+    if agent_step(before) == AgentStep::Leave {
+        return AgentOutcome::Left(before);
+    }
+    let answer = register();
+    let status_after = status();
+    match answer {
+        Ok(()) => AgentOutcome::Registered { status_after },
+        Err(code) => AgentOutcome::Answered { code, status_after },
     }
 }
 
@@ -632,6 +698,10 @@ pub(super) enum Event {
     Refresh,
     /// The system reported a change of Garim's extension.
     Observed,
+    /// The user asked to see Garim's window (opened Garim, or chose Open,
+    /// Settings or Help in its tray, or opened it again). Posted only at
+    /// those acts, never when the window shows unasked.
+    UserOpened,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -646,6 +716,9 @@ pub(super) enum Effect {
     /// A refresh was stepped and no read will be made for it: there is
     /// nothing to read here.
     NothingToRead,
+    /// See that the start agent is registered (ADR-0012 item 6); at most
+    /// once per run.
+    EnsureStartAgent,
 }
 
 /// Why a read gave no entries.
@@ -675,6 +748,9 @@ enum Replaced {
 /// failure the value is `Failed(StateUnreadable)` until a read answers.
 pub(super) struct Machine {
     bounds: Bounds,
+    /// A start with a window; false for a camera reader's start, whose
+    /// launch only reads (ADR-0012 item 2). A press still submits.
+    window_start: bool,
     installed: bool,
     /// The bundled extension's versions, from `Event::Start`; `None`: not
     /// installed, or unreadable.
@@ -785,12 +861,17 @@ pub(super) struct Machine {
     /// A request of this run answered "after a restart of the Mac", alive
     /// or after its cap. Never cleared.
     after_restart_seen: bool,
+    /// `Event::UserOpened` came in this run. Never cleared.
+    user_opened: bool,
+    /// `Effect::EnsureStartAgent` was given in this run. Never cleared.
+    agent_asked: bool,
 }
 
 impl Machine {
-    pub(super) fn new(bounds: Bounds) -> Machine {
+    pub(super) fn new(bounds: Bounds, window_start: bool) -> Machine {
         Machine {
             bounds,
+            window_start,
             installed: false,
             ours: None,
             phase: Phase::NotStarted,
@@ -838,6 +919,8 @@ impl Machine {
             listed_looks_after_read: 0,
             foreign_listed: false,
             after_restart_seen: false,
+            user_opened: false,
+            agent_asked: false,
         }
     }
 
@@ -1042,6 +1125,10 @@ impl Machine {
                 tracing::info!("the system reported a change of the camera extension");
                 self.burst(out);
             }
+            Event::UserOpened => {
+                self.user_opened = true;
+                self.maybe_ask_for_agent(out);
+            }
             answer => self.answer(answer, out),
         }
     }
@@ -1129,6 +1216,26 @@ impl Machine {
         }
     }
 
+    /// Asks for the start agent once both facts hold in a window start from
+    /// an installed bundle: a read has shown a switched-on copy (during a
+    /// replacement in flight the old copy counts: the agent belongs to the
+    /// host bundle) and the user asked to see the window. Never in a start
+    /// without a window, which a camera caused: that process was started by
+    /// the very agent, and nothing here may act on the job that runs it.
+    /// Waiting for the user's own act keeps the system's banner about the
+    /// background item from coming after an unattended update.
+    fn maybe_ask_for_agent(&mut self, out: &mut Vec<Effect>) {
+        if self.window_start
+            && self.installed
+            && self.user_opened
+            && self.read.switched_on()
+            && !self.agent_asked
+        {
+            self.agent_asked = true;
+            out.push(Effect::EnsureStartAgent);
+        }
+    }
+
     fn is_read(&self, id: u64) -> bool {
         self.read_alive.is_some_and(|(alive, _)| alive == id)
     }
@@ -1213,6 +1320,7 @@ impl Machine {
                 }
                 self.read_failing = false;
                 self.read = Read::Entries(entries);
+                self.maybe_ask_for_agent(out);
                 // A re-read that qualifies again keeps the looks.
                 let qualifies = self.qualifies(id);
                 if !qualifies || !self.qualified {
@@ -1274,7 +1382,7 @@ impl Machine {
     }
 
     fn decide(&mut self, out: &mut Vec<Effect>) {
-        match launch_decision(&self.read) {
+        match launch_decision(&self.read, self.window_start) {
             Launch::Submit => {
                 if let Some(id) = self.submit_activation(out) {
                     self.phase = Phase::Requesting(id);
@@ -1286,6 +1394,10 @@ impl Machine {
             }
             Launch::Skip(Skip::NoSwitchedOnCopy) => {
                 tracing::info!("the launch submits no activation: no copy is switched on");
+                self.end_launch(out);
+            }
+            Launch::Skip(Skip::ReadingOnly) => {
+                tracing::info!("a start for a camera reader: nothing is submitted at launch");
                 self.end_launch(out);
             }
         }
@@ -1920,7 +2032,7 @@ struct Covering {
     due: u64,
 }
 
-/// The system's two operations; a seam so that no test submits anything.
+/// The system's operations; a seam so that no test submits anything.
 /// Each returns at once; answers come back as `Event`s, on `queue`. `None`
 /// means nothing was submitted.
 pub(super) trait System: Send + Sync {
@@ -1931,6 +2043,11 @@ pub(super) trait System: Send + Sync {
     /// must only queue. `None`: no notice will come (not offered, or not
     /// registered), which is not an error.
     fn observe(&self, queue: &DispatchQueue, tell: Tell) -> Option<Observation>;
+    /// Sees that the start agent is registered (ADR-0012 item 6): reads the
+    /// system's state of it and registers it only when the system knows no
+    /// registration. Returns at once; the work runs elsewhere and no answer
+    /// comes back.
+    fn ensure_start_agent(&self);
 }
 
 /// What an observer calls for a notice about Garim's extension.
@@ -2009,20 +2126,40 @@ impl Driver {
     /// The product's driver: the system's requests, the product's bounds and
     /// the real bundle check. Queues the launch step and returns at once.
     pub(crate) fn system() -> Driver {
-        Driver::new(Box::new(Apple), Bounds::PRODUCT, here)
+        Driver::new_with(Box::new(Apple), Bounds::PRODUCT, here, true)
+    }
+
+    /// The product's driver for a start without a window that a camera
+    /// reader caused (ADR-0012 items 2 and 6): it reads as `system` does
+    /// and never submits an activation at launch; a press still does.
+    pub(crate) fn reading_only() -> Driver {
+        Driver::new_with(Box::new(Apple), Bounds::PRODUCT, here, false)
     }
 
     /// Tests pass a fake `System`, their own bounds and a function that
     /// gives what the shell finds at start. The bundle check and the read
     /// of the bundled versions run on the queue, not the caller's thread.
+    #[cfg(test)]
     pub(super) fn new(system: Box<dyn System>, bounds: Bounds, here: fn() -> Here) -> Driver {
-        Driver::with_schedule(system, bounds, here, dispatch_after)
+        Driver::new_with(system, bounds, here, true)
+    }
+
+    /// `window_start`: false for a start without a window, whose launch
+    /// only reads (`launch_decision`).
+    pub(super) fn new_with(
+        system: Box<dyn System>,
+        bounds: Bounds,
+        here: fn() -> Here,
+        window_start: bool,
+    ) -> Driver {
+        Driver::with_schedule(system, bounds, here, window_start, dispatch_after)
     }
 
     fn with_schedule(
         system: Box<dyn System>,
         bounds: Bounds,
         here: fn() -> Here,
+        window_start: bool,
         schedule: Schedule,
     ) -> Driver {
         let shared = Arc::new(Shared {
@@ -2030,9 +2167,9 @@ impl Driver {
             system,
             bounds,
             schedule,
-            machine: Mutex::new(Machine::new(bounds)),
+            machine: Mutex::new(Machine::new(bounds, window_start)),
             in_flight: Mutex::new(Vec::new()),
-            word: AtomicU32::new(pack(Machine::new(bounds).snapshot())),
+            word: AtomicU32::new(pack(Machine::new(bounds, window_start).snapshot())),
             asked: AtomicU32::new(0),
             refreshes: AtomicU64::new(0),
             served: AtomicU64::new(0),
@@ -2134,6 +2271,12 @@ impl Driver {
             shared.handle(Event::Request);
             shared.request_stepped();
         });
+    }
+
+    /// The user asked to see Garim's window. Called by the public handle at
+    /// the user's own acts only; a window shown unasked does not call it.
+    pub(crate) fn user_opened_window(&self) {
+        self.shared.post(Event::UserOpened);
     }
 
     pub(crate) fn refresh(&self) -> RefreshTicket {
@@ -2372,6 +2515,9 @@ impl Shared {
                 let mut covering = lock(&self.covering);
                 covering.due = covering.due.max(tickets);
             }
+            // No event comes back, so the launch step and its limit are
+            // not touched.
+            Effect::EnsureStartAgent => self.system.ensure_start_agent(),
         }
     }
 
@@ -2606,6 +2752,10 @@ impl System for Apple {
                 None
             }
         }
+    }
+
+    fn ensure_start_agent(&self) {
+        super::start_agent::ensure_elsewhere();
     }
 }
 

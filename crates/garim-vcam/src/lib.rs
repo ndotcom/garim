@@ -87,9 +87,12 @@ pub use reader_watch::{ReaderWatch, reader_count_stale_after};
 pub use setup::{
     DriverSetup, DriverSetupHandle, FRESH_READ_WITHIN, LAUNCH_STEP_LIMIT, LastRead,
     NOT_LISTED_VERDICT_WITHIN, RefreshTicket, SetupFailure, SetupSnapshot, Wake,
-    system_driver_setup,
+    camera_start_driver_setup, system_driver_setup,
 };
-pub use start::STARTED_BY_CAMERA_ARGUMENT;
+pub use start::{
+    CAMERA_READER_STARTED_NOTIFICATION, CAMERA_START_AGENT_LIST, Console, LaunchEvent,
+    STARTED_BY_CAMERA_ARGUMENT, console_session, take_launch_event,
+};
 pub use usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
 #[cfg(windows)]
 pub use windows::SectionCamera;

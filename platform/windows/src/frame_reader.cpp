@@ -46,75 +46,82 @@ bool counts(uint64_t t, uint64_t now, uint64_t allowance_ticks) noexcept {
   return t != 0 && (t > now || now - t < allowance_ticks);
 }
 
-// On every tick whose header says "starting", whatever the tick delivers:
-// the count begins at the tick that sees the header, unless the word's
-// stamp counts, which is preferred. A count already running is not moved.
-void note_header(WaitState &w, uint64_t now, uint64_t under_way,
-                 uint64_t allowance_ticks) noexcept {
-  w.header_said = true;
-  if (w.wait == Wait::Fresh) {
-    const bool stamped = counts(under_way, now, allowance_ticks);
-    w.wait = Wait::Counting;
-    w.since = stamped ? under_way : now;
-    w.remembered = stamped ? under_way : 0;
+// Takes a sign at `t`; never moves the latest sign back.
+void take_sign(WaitState &w, uint64_t t) noexcept {
+  if (!w.has_sign || !(w.sign > t)) {
+    w.sign = t;
   }
+  w.has_sign = true;
 }
 
-// Only on a tick with no fresh frame to show. A fresh frame and the lapped
-// reader's Neutral leave the state alone.
-Delivered placeholder_kind(WaitState &w, uint64_t now, uint64_t allowance_ticks,
-                           uint64_t under_way) noexcept {
-  if (w.wait == Wait::Fresh && counts(under_way, now, allowance_ticks)) {
-    w.wait = Wait::Counting;
-    w.since = under_way;
-    w.remembered = under_way;
+// A delivered host frame, or the host seen to lap this reader: a sign, and
+// it arms a gap.
+void note_host_frame(WaitState &w, uint64_t now) noexcept {
+  take_sign(w, now);
+  w.armed = true;
+}
+
+// On every tick that reads a header: a sign at the first tick that says
+// "starting" after one that did not (or after the frames name was gone),
+// never on every tick of a long start.
+void note_header(WaitState &w, bool said_starting, uint64_t now) noexcept {
+  if (said_starting && !w.starting) {
+    take_sign(w, now);
+    w.armed = true;
   }
-  // A proof is used up here, the one place a placeholder's kind is chosen,
-  // after the word (which wins on one tick) and after a "starting" header
-  // on this tick was noted. It counts once in a run, from the first look,
-  // and only while that look is inside the allowance.
+  w.starting = said_starting;
+}
+
+// A tick that found no frames section under the name: only a live host
+// makes and removes that section, so its next "starting" is a new start.
+void note_no_section(WaitState &w) noexcept { w.starting = false; }
+
+// Only on a tick with no fresh frame to show. The gap is judged first, with
+// the `now` the kind is chosen with.
+Delivered placeholder_kind(WaitState &w, uint64_t now, uint64_t allowance_ticks,
+                           uint64_t gap_ticks, uint64_t under_way) noexcept {
+  note_step(w, now, gap_ticks);
+  // A stamp still in the word but older than the allowance changes nothing.
+  if (counts(under_way, now, allowance_ticks)) {
+    w.remembered = under_way;
+  } else if (under_way == 0) {
+    w.remembered = 0;
+  }
+  // A proof is used up here, the one place a placeholder's kind is chosen.
+  // It counts once in a run, from the first look, and only while that look
+  // is inside the allowance (a clock earlier than the look wraps the
+  // difference and counts nothing).
   if (w.proof) {
     w.proof = false;
     w.proved = true;
-    if (w.wait == Wait::Fresh && !w.proof_spent && w.looked &&
-        now - w.first_look < allowance_ticks) {
-      w.wait = Wait::Counting;
-      w.since = w.first_look;
-      w.remembered = 0;
+    if (!w.proof_spent && w.looked && now - w.first_look < allowance_ticks) {
+      take_sign(w, w.first_look);
       w.proof_spent = true;
     }
   }
-  if (w.wait != Wait::Counting) {
-    return Delivered::NotRunning;
-  }
-  if (!(w.since > now) && now - w.since >= allowance_ticks) {
-    w.wait = Wait::Over;
-    return Delivered::NotRunning;
-  }
-  // The start counted from failed before creating the host (its stamp was
-  // cleared), and no header said "starting": the run may count again.
-  if (w.remembered != 0 && under_way == 0 && !w.header_said) {
-    w.wait = Wait::Fresh;
-    w.remembered = 0;
-    return Delivered::NotRunning;
-  }
-  return Delivered::Neutral;
+  const bool sign_counts =
+      w.has_sign && (w.sign > now || now - w.sign < allowance_ticks);
+  return sign_counts || counts(w.remembered, now, allowance_ticks)
+             ? Delivered::Neutral
+             : Delivered::NotRunning;
 }
 
 TickResult no_fresh_frame(Format format, uint8_t *dst, WaitState &w,
                           uint64_t now, uint64_t allowance_ticks,
-                          uint64_t under_way, bool served) noexcept {
+                          uint64_t gap_ticks, uint64_t under_way,
+                          bool served) noexcept {
   fill_neutral(format, dst);
-  return {placeholder_kind(w, now, allowance_ticks, under_way), false, served,
-          false};
+  return {placeholder_kind(w, now, allowance_ticks, gap_ticks, under_way),
+          false, served, false};
 }
 
 enum class Try { Failed, Stale, Delivered };
 
-// One try at the newest slot. `stamp` is set when Delivered.
+// One try at the newest slot. `stamp`, and `now` (the clock read after the
+// second check), are set when Delivered.
 Try try_slot(const uint8_t *view, uint32_t p, Format format, uint8_t *dst,
              const Clock &clock, uint64_t limit, void (*between_checks)(void *),
-             void *seam, uint64_t &stamp) noexcept {
+             void *seam, uint64_t &stamp, uint64_t &now) noexcept {
   const size_t slot = slot_offset(p);
   if (sequence_of(view, slot) != p) {
     return Try::Failed;
@@ -136,28 +143,44 @@ Try try_slot(const uint8_t *view, uint32_t p, Format format, uint8_t *dst,
   if (sequence_of(view, slot) != p) {
     return Try::Failed;
   }
-  // The clock is read after the second check, so a frame that aged past the
-  // limit during the copy is not shown.
-  if (!fresh_before || !is_fresh(stamp, clock.now(clock.context), limit)) {
+  if (!fresh_before) {
     return Try::Stale;
   }
+  // The clock is read after the second check, so a frame that aged past the
+  // limit during the copy is not shown.
+  const uint64_t after = clock.now(clock.context);
+  if (!is_fresh(stamp, after, limit)) {
+    return Try::Stale;
+  }
+  now = after;
   return Try::Delivered;
 }
 
 } // namespace
 
 void begin_own_start(WaitState &w, uint64_t stamp) noexcept {
-  w.wait = Wait::Counting;
-  w.since = stamp;
   w.remembered = stamp;
+}
+
+void note_step(WaitState &w, uint64_t now, uint64_t gap_ticks) noexcept {
+  if (w.stepped && now > w.last_step && now - w.last_step > gap_ticks &&
+      w.armed) {
+    take_sign(w, now);
+    w.armed = false;
+  }
+  w.stepped = true;
+  w.last_step = now;
 }
 
 void note_first_look(WaitState &w, uint64_t now) noexcept {
   if (!w.looked) {
     w.looked = true;
     w.first_look = now;
+    w.armed = true;
   }
 }
+
+void note_beat_changed(WaitState &w) noexcept { w.armed = true; }
 
 void note_proof(WaitState &w, bool served) noexcept {
   if (!served) {
@@ -165,46 +188,45 @@ void note_proof(WaitState &w, bool served) noexcept {
   }
 }
 
-void note_let_go(WaitState &w) noexcept {
-  if (w.wait == Wait::Counting && w.remembered == 0 && !w.header_said) {
-    w.wait = Wait::Fresh;
-  }
-  if (w.proof) {
-    w.proof = false;
-    w.proved = true;
-  }
-}
-
 bool withheld(const WaitState &w, Delivered kind, bool holding, bool stopping,
               uint64_t now, uint64_t bound_ticks) noexcept {
   // `now` earlier than the look cannot happen (one clock, read later under
   // the same lock); if it did, the difference wraps and nothing is withheld.
-  return kind == Delivered::NotRunning && w.wait == Wait::Fresh && !w.proved &&
-         holding && !stopping && w.looked && now - w.first_look < bound_ticks;
+  return kind == Delivered::NotRunning && !w.has_sign && w.remembered == 0 &&
+         !w.proved && holding && !stopping && w.looked &&
+         now - w.first_look < bound_ticks;
 }
 
 TickResult read_tick(const uint8_t *view, Format format, uint8_t *dst,
                      ReaderState &s, WaitState &w, uint64_t under_way,
                      const Clock &clock, uint64_t allowance_ticks,
-                     void (*between_checks)(void *), void *seam) noexcept {
+                     uint64_t gap_ticks, void (*between_checks)(void *),
+                     void *seam) noexcept {
   const uint64_t limit = limit_ticks(clock.frequency);
   const uint32_t host_state = static_cast<uint32_t>(
       ReadNoFence(word_at(view, GARIM_FRAMES_OFFSET_HOST_STATE)));
   const bool starting = host_state == GARIM_HOST_STARTING;
   if (starting) {
-    note_header(w, clock.now(clock.context), under_way, allowance_ticks);
+    // The gap is judged before this tick's own sign arms the next one.
+    const uint64_t now = clock.now(clock.context);
+    note_step(w, now, gap_ticks);
+    note_header(w, true, now);
+  } else {
+    note_header(w, false, 0);
   }
   // Any other value than starting or stopping reads as running: the
   // frames' stamps decide.
   if (host_state == GARIM_HOST_STOPPING) {
     // The host is leaving and still beats until its process ends: a proof
-    // seen now begins no count.
+    // seen now begins no count. The kind is chosen as on any tick with no
+    // fresh frame: a camera change writes "stopping" as a quit does.
     if (w.proof) {
       w.proof = false;
       w.proved = true;
     }
-    TickResult result = no_fresh_frame(format, dst, w, clock.now(clock.context),
-                                       allowance_ticks, under_way, false);
+    TickResult result =
+        no_fresh_frame(format, dst, w, clock.now(clock.context),
+                       allowance_ticks, gap_ticks, under_way, false);
     result.stopping = true;
     return result;
   }
@@ -223,19 +245,22 @@ TickResult read_tick(const uint8_t *view, Format format, uint8_t *dst,
     s.has_published = true;
     s.last_published = p;
     uint64_t stamp = 0;
+    uint64_t delivered_at = 0;
     const Try got = try_slot(view, p, format, dst, clock, limit, between_checks,
-                             seam, stamp);
+                             seam, stamp, delivered_at);
     // A consistent but stale slot is the answer, unless the host has
     // published since: then the second try takes the newer frame.
     if (got == Try::Stale &&
         (attempt == 1 || static_cast<uint32_t>(ReadAcquire(word_at(
                              view, GARIM_FRAMES_OFFSET_PUBLISHED))) == p)) {
       return no_fresh_frame(format, dst, w, clock.now(clock.context),
-                            allowance_ticks, under_way, starting);
+                            allowance_ticks, gap_ticks, under_way, starting);
     }
     if (got == Try::Delivered) {
       s.has_last = true;
       s.last_stamp = stamp;
+      note_step(w, delivered_at, gap_ticks);
+      note_host_frame(w, delivered_at);
       return {Delivered::HostFrame, true, true, false};
     }
   }
@@ -247,26 +272,33 @@ TickResult read_tick(const uint8_t *view, Format format, uint8_t *dst,
   const uint64_t now = clock.now(clock.context);
   if (s.has_last && is_fresh(s.last_stamp, now, limit)) {
     // Not delivered; neutral all the same, so the torn bytes do not stay in
-    // a buffer the consumer owns.
+    // a buffer the consumer owns. No step is noted: such a tick lies within
+    // the freshness limit of a tick that delivered and noted its step.
     fill_neutral(format, dst);
     return {Delivered::Nothing, true, served, false};
   }
   // The lapped reader: Neutral, whatever the allowance says, and the
-  // section is kept.
+  // section is kept. A lap proves a running host: a sign.
   if (lapped) {
+    note_step(w, now, gap_ticks);
+    note_host_frame(w, now);
     fill_neutral(format, dst);
     return {Delivered::Neutral, true, served, false};
   }
   // A sequence that never matches under a published value that never
   // moves: a broken section, judged as one with no fresh frame.
-  return no_fresh_frame(format, dst, w, now, allowance_ticks, under_way,
-                        served);
+  return no_fresh_frame(format, dst, w, now, allowance_ticks, gap_ticks,
+                        under_way, served);
 }
 
 Delivered absent_tick(WaitState &w, uint64_t under_way, const Clock &clock,
-                      uint64_t allowance_ticks) noexcept {
+                      uint64_t allowance_ticks, uint64_t gap_ticks,
+                      bool no_section) noexcept {
+  if (no_section) {
+    note_no_section(w);
+  }
   return placeholder_kind(w, clock.now(clock.context), allowance_ticks,
-                          under_way);
+                          gap_ticks, under_way);
 }
 
 } // namespace garim

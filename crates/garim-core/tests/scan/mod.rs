@@ -319,11 +319,14 @@ fn line_at(code: &[(char, bool)], at: usize) -> String {
 }
 
 /// In the kept code `code`, each `#[cfg(…)]` whose text holds the word
-/// `test` (`all(test, …)`, `any(test, …)`, `not(test)`) and that stands
-/// on something the scan would keep if it were the exact marker (by the
-/// same position and first-word rules): the text of the line that thing
-/// starts on. Such a thing is read as product code with no marker left
-/// to show it was test-only.
+/// `test` (`all(test, …)`, `any(test, …)`, `not(test)`) outside string
+/// literals and that stands on something the scan would keep if it were
+/// the exact marker (by the same position and first-word rules): the
+/// text of the line that thing starts on. Such a thing is read as product
+/// code with no marker left to show it was test-only. A word inside a
+/// literal does not count, so a feature named like a test (`feature =
+/// "test-hooks"`) is a feature like any other; only the bare predicate
+/// `test` marks test-only code.
 fn kept_test_cfgs(code: &[(char, bool)]) -> Vec<String> {
     let opening: Code = "#[cfg(".chars().map(|c| (c, false)).collect();
     let mut noted = Vec::new();
@@ -335,7 +338,10 @@ fn kept_test_cfgs(code: &[(char, bool)]) -> Vec<String> {
             noted.push(line_at(code, i));
             continue;
         };
-        let text: String = code[i..end].iter().map(|&(c, _)| c).collect();
+        let text: String = code[i..end]
+            .iter()
+            .map(|&(c, literal)| if literal { ' ' } else { c })
+            .collect();
         let names_test = text.split(|c: char| !is_identifier(c)).any(|w| w == "test");
         if names_test && (!at_item_position(code, i) || past_marked_item(code, end) == end) {
             noted.push(line_at(code, skip_whitespace(code, end)));

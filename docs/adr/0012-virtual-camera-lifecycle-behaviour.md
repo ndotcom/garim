@@ -41,6 +41,20 @@ and both macOS shapes; the spike only picks between them.
    chosen by the locale the driver sees. The allowance is a driver
    parameter owned by B1 and B2, set from the start-up time phase 2 now
    measures (roadmap); until then their tests take it as a parameter.
+   [2026-12-27, two changes (maintainer, 2026-12-27: "전부 권고대로 진행", to the rule and the picture as they were put to them; entered by the coordinator; wording to be reviewed by them): (a) THE PICTURE HAS NO
+   WORDS: the app icon and a camera-off glyph on the neutral frame's grey,
+   ONE picture for every language, committed as a file and made by lane
+   A4's generator (`assets/not-running/not-running.png`; a driver decodes
+   it and draws nothing itself); no locale is read by a driver (measured: the macOS
+   camera extension sees the system-wide language, not the user's; OBS's
+   placeholder carries no text either). (b) ON macOS "a start is under
+   way" is counted, since the extension has no other sign of a host than
+   a fed frame: the neutral frame while within the start-up allowance
+   counted from the latest of a host frame, a reader's stream start (the
+   reader count leaving zero) and a wake seen by the source stream's own
+   ticks; the picture otherwise. So a resident Garim never shows the
+   picture at the start of a call or after a wake; with Garim not running
+   the picture comes one allowance late. THE ALLOWANCE ON macOS IS 10 s (entered by the coordinator on 2026-12-28 from the macOS lane's design and measurements; wording to be reviewed by the maintainer): on macOS 26 on an M1 the time from a reader's open to the first fed frame was about 5 s for a host that launchd starts cold (with the host half as built: 3.5 to 3.9 s from the reader application's own launch, 1.8 to 1.9 s from the extension's post to the sink session in two warm starts) and under 1 s for a resident one; a slow camera's open of 4 to 8 s was seen once. Not covered, a stated limit: a cold start meeting a slow camera (about 13 s), where a Garim that is starting would show the picture until its first frame. The Windows filter's same number (`kStartAllowanceMs = 10000`) is unmeasured by its own comment. The macOS camera extension shows the picture from its version 1.0.3 (the file is an input of the extension's digest from then on; a picture that cannot be loaded is the neutral frame). ON WINDOWS (2026-12-28; #163's Windows half; ADR-0021's amendment of that day) the filter shows the picture too: the neutral frame while the run's latest sign that a host may feed soon is less than 10 s ago, the picture otherwise; with no Garim at a reader's open the picture shows at once (macOS: after 10 s); the Windows figure of 10 s is not measured against real starts; a picture that cannot be loaded has no run-time case there (the pixels are compiled in: on Windows the filter decodes nothing, the generator does at development time, and the filter converts the compiled-in rectangle itself).]
 2. **On demand.** The first reader starts the host without a window; the
    start request carries nothing. The host learns how it was started (the
    launch event on macOS; an argument from the filter or agent elsewhere).
@@ -316,7 +330,7 @@ minimised, covered, or on Settings or About).
   the life of the process.
 
 - **Where.** On macOS only. The loop's source passes the reader count to
-  the keeper only where `platform::reader_demand` says so. On Windows it does not yet. Of its three entry conditions two are met by
+  the keeper only where `platform::reader_demand` says so. On Windows it does not yet [2026-12-24: it does, since #622; the amendment "on Windows a readers record is a hint" below and its bracket of that day]. Of its three entry conditions two are met by
   the watch since 2026-12-03 (pull requests #312 and #318; ADR-0021,
   note of that day), both by answering an UNKNOWN count, not zero (what
   the watch's public doc promises "while Garim Camera is absent" and
@@ -490,6 +504,36 @@ minimised, covered, or on Settings or About).
   shown or the tray's presence is lost; it sends what the default
   setting would. macOS is unchanged. See the amendment "on Windows a
   readers record is a hint" below.]
+  [2026-12-24: the clause on the tray's presence is built (#952). The
+  keeper decides by one more input: whether the tray's icon is known
+  to be in the notification area, which the window tells it once per
+  pass from a check made at most every 250 ms. Not known (no icon, a
+  show the system refused, a newest check refused, and from Garim's
+  start until the window has first said the icon is there) replaces
+  "show as is" and covering off as a window that is not shown does. An
+  icon in the overflow counts as there. While the system's shell does
+  not answer, the check blocks the interface thread, and the loss is
+  seen when it returns or at the stall bound (a limit the maintainer
+  accepted on 2026-12-24: "응 받아들임"; `privacy-invariants.md`).
+  Measured in the guest on 2026-12-24 for #618 (x64 under emulation):
+  no refused check with Explorer alive over 30.8 idle minutes, a file
+  copy of about 7 minutes, four scale changes and 5 minutes after
+  log-on; after Explorer was killed the icon read unknown 0.13 s later
+  and present again 6.3 s later; from a first start to present 10.7 s
+  cold, 0.4 s warm, 1.3 s after a reboot, the default holding until
+  then. Until #618 is in, presence on Windows is never known, so the
+  two settings are never in force there.]
+  [2026-12-24, later: #618 is in. The Windows tray reports presence:
+  present while the newest show took (icon and tooltip) and the newest
+  probe (the stored tooltip set again, one `NIM_MODIFY` per refresh)
+  was accepted; unknown otherwise; never absent. "Present" means the
+  shell holds the icon, not that it is seen: an overflow icon and one
+  the user cannot reach count. A loss is known up to about half a
+  second late. With it the gate opens while the icon is there and a
+  close hides the window; a reader still starts no loop on Windows
+  (reader demand is off there: #622), so "no loop starts for a reader
+  there" above stays true for another reason. The tray library does not
+  report a failed add: presence is then unknown until the next start.]
 - Confirmation: `a_spurious_trigger_does_not_open_the_camera` and
   `the_camera_is_closed_when_the_last_reader_leaves`
   (`crates/garim-app/tests/keeper.rs`), with the keeper's other tests of
@@ -1172,7 +1216,7 @@ reported to the maintainer that day.
   - Microsoft's VirtualCamera sample, microsoft/Windows-Camera at 626f8b19c5f3: `Samples/VirtualCamera/VirtualCameraSystray/SystrayApplicationContext.cs` L77-81 (a pipe granted to `WorldSid`, ReadWrite), L101-102 (`// Launch main app` on any connection); `AugmentedMediaSource.cpp` L154-156, L269; README L17, L205. There the physical camera is opened by the media source in the Frame Server on a real client's start, not by the app the pipe launches; Garim's host opens the camera itself, so Garim's guard is visibility, not architecture.
   - No sentence of Microsoft's was found that processes of the same user are not a security boundary (the MSRC servicing criteria name user, session and process boundaries and say nothing of same-user processes); the decision does not rest on one.
 - **Decided** (option (a), the record as a hint):
-  1. A readers record is a hint that a reader may be present, not a grant: it may ask the keeper for a loop, and the loop still starts only through the keeper's existing guards (camera access known to be granted, the tray icon present: `crates/garim-app/src/keeper.rs:609-614`), with the neutral frame first ("A reader's demand", above). [Corrected 2026-12-09: on Windows the guard "camera access known to be granted" holds nothing back: the status always answers granted (the trait's default, `crates/garim-capture/src/capture.rs:86-92`); Windows' own per-user switch refuses the open, the start fails and Garim sends nothing (`crates/garim-app/src/source.rs:944-995`); the reader sees the filter's own frame (`platform/windows/src/frame_reader.cpp:65-103`: for a run not yet served: grey while its start-up allowance of 10 s is counted, `platform/windows/src/frame_source.h:85`, then "not running").]
+  1. A readers record is a hint that a reader may be present, not a grant: it may ask the keeper for a loop, and the loop still starts only through the keeper's existing guards (camera access known to be granted, the tray icon present: `crates/garim-app/src/keeper.rs:609-614`), with the neutral frame first ("A reader's demand", above). [Corrected 2026-12-09: on Windows the guard "camera access known to be granted" holds nothing back: the status always answers granted (the trait's default, `crates/garim-capture/src/capture.rs:86-92`); Windows' own per-user switch refuses the open, the start fails and Garim sends nothing (`crates/garim-app/src/source.rs:944-995`); the reader sees the filter's own frame (`platform/windows/src/frame_reader.cpp:65-103`: for a run not yet served: grey while its start-up allowance of 10 s is counted, `platform/windows/src/frame_source.h:85` [`kStartAllowanceMs`, line 92 since #163's Windows half], then "not running"). 2026-12-28: that code is `placeholder_kind` in the same file since #163's Windows half, and the allowance is counted from the run's latest sign, ADR-0021's amendment of that day; "not running" is now a picture.]
   2. The objects keep the security they have today: created by the host; the filter never creates a named object; owner the user; a protected DACL for the user, SYSTEM and OWNER RIGHTS; a medium label with no-write-up (`objects.rs:157-179`). No code change is needed for this; any change that widens it reopens this decision.
   3. Garim holding the camera for a reader is always visible: in Garim's tray (row 7, solid mask, "얼굴 가리는 중 / Face covered" while an application reads Garim Camera, `docs/ui-spec.md:63,99`; row 1, the Camera glyph, when a bare face is sent, `:92` [Corrected 2026-12-20: bare faces sent by a setting; the candidate rule's, ADR-0004's amendment of 2026-12-20, are not marked.]) and in the system's camera indicator. [Corrected 2026-12-09: on Windows 11 a new icon sits in the notification area's overflow by default, so it is visible only to a user who opens the overflow or has promoted the icon; the Windows lane measured that the shell answers the same for an overflow icon and a promoted one (build 26300). The maintainer was told and decided: on Windows a loop sends no bare face under "show as is" while the window is not shown. Beside ADR-0012's macOS limit on an icon that was built but cannot be seen.] An application reads Garim Camera while the filter's streaming thread beats its record, which it does only while the graph runs (`platform/windows/src/filter.cpp:650,657`): a graph left paused does not count, and one paused after running stops counting by the rule of sentence 5.
   4. A record alone never changes a setting and never starts a process. (The filter, loaded in a real reader, may start the host; that is "camera starts Garim", a separate item.)
@@ -1185,6 +1229,8 @@ reported to the maintainer that day.
 - **Open facts, not verified.** An AppContainer writer against the product's descriptor (`0021:268-273`). The system's camera indicator and privacy page on a real PC (`docs/roadmap.md:1924`). Readers other than Edge 158 and Chrome 158 (L331-335): Teams, Zoom, Firefox. A reader's start with the screen locked. The guest's window has not opened in any boot since 2026-12-09 10:35, so the reader-demand rows may be CI-only (the two runners) for a while.
 
 Approved by the maintainer on 2026-12-09 ("승인", to the six sentences as put to them). Entered by the coordinator; wording to be reviewed by them. Nothing is built by this amendment: `platform::reader_demand` still answers no on Windows until the change that switches it, which also needs the Windows tray to report its presence: a reader's start passes only while the tray icon is present (`keeper.rs:2085-2089`), and the Windows tray reports "unknown" today (`crates/garim-app/src/platform/windows.rs:285-287`), so with `reader_demand` alone a reader would still start nothing. What holds the rules by test: the keeper's and the source's tests on every system, `garim-vcam`'s Windows watch tests on both runners, and the filter's own (a paused source opens nothing; the count returns to zero after pause and after stop). The end-to-end rows (a streaming probe and a minimised real host: its capture opens, and closes within the bounds after the probe stops (a scan, then the keeper's two seconds for a known zero, `crates/garim-app/src/platform/mod.rs:117-131`); a forged record: the host starts and the tray says so) need a machine whose window opens and that has a camera; no CI runner has either, so they are run by hand and recorded, not claimed. A stated limit: on Windows the host does not read the per-user switch that lets desktop applications use the camera before a reader's start; with it off the start ends as a capture error, that is the neutral frame. [Corrected 2026-12-09: Garim sends no frame then; the reader sees the filter's own frame (see the note to sentence 1).]
+
+[2026-12-24: built by #622. `platform::reader_demand` answers yes on Windows; the amendment's condition, the tray's presence, is met by #618. An application that opens Garim Camera while Garim's window is hidden starts a loop when the tray's icon is known to be there, the session is not locked and the reader count is known above zero; the loop is handed the replaced settings while the window is not shown (#874, #952). What the amendment did not say and the code does: (1) a record that keeps beating also holds back an update by Garim, pressed or automatic, for as long as the count is known above zero (the amendment named only the camera and Quit); (2) Quit asks first only while a loop runs or is being started: with no loop (a start that failed) it quits without asking; (3) with demand on, what keeps a running loop on Windows is the reader watch's count, not the loop's own signals, and with the window not shown a loop that feeds nothing within the start allowance (10 seconds) is released; (4) after a loop that ended by itself a reader does not start one again until the user retries or the window has been shown and then hidden again; (5) after a failed start the same count does not try again. Seen on 2026-12-24 in the Windows 11 ARM64 guest, which has no camera (filters registered by the Arm64 Setup, the x64 application unpacked and run under emulation; every start fails there, and an attempt is read from its warning line): one attempt 0.15 s after an x64 reader's arrival and exactly one in 30 s, one more for a second arrival, one for an x86 reader; none in 40 s while Explorer was held down, and one 0.55 s after the icon was there again; none in 30 s at the lock screen (the unlock was not seen: no password is typed); Quit with a reader and no loop quits at once; closing to the tray, or opening Settings, with a reader attached makes one more attempt (the window going from shown to not shown re-arms a start; not traced further). NOT SEEN: a loop that runs for a reader on Windows and what it is sent (no camera in the guest), the native Arm64 application, real call applications, Windows 10, a real PC. Entered by the coordinator; wording to be reviewed by the maintainer.]
 
 Also switched on for Windows by reader demand, existing keeper logic (2026-12-09). A loop that died by itself while the window was hidden is not started again by a reader nor by the window's return; it waits for Retry or another hide-and-show (`crates/garim-app/src/keeper.rs:2152-2156`, `:1602-1609`). A record that keeps beating makes the tray's Quit ask first as well as holding the camera (`quit_cuts_a_reader` in `crates/garim-app/src/view_model/tray.rs`; until pull request #912 of 2026-12-22 the rule was `quit_allowed` and the Quit was refused): the keeper lets go of a reader's loop only when the feed is stalled (`keeper.rs:2580-2583`), and the feed counts for a session that is the owner or not (`keeper.rs:1352`); on Windows the session reads as owner from the host's first frame on, whoever reads (`crates/garim-vcam/src/windows/camera.rs:425-428`), so with a count known above zero the loop is kept for as long as the record beats. A loop that only a reader wants stops once the count has read unknown for 6 s while the window is hidden (so today already; `keeper.rs:232-236`; `crates/garim-app/src/platform/mod.rs:149-153`); new with reader demand: a reader starts one again on a count known above zero (`keeper.rs:1259-1263`), with the window not shown at most once in 10 s (`READER_START_SPACING`, `keeper.rs:302`). (Entered by the coordinator on 2026-12-09 on the maintainer's word of 2026-12-09; wording to be reviewed by them.)
 
@@ -1351,3 +1397,154 @@ what the two exchange must not rely on it (`docs/release.md`, "Before
 a tag"); the strip can be closed and the tray says nothing; a Garim at
 `/Applications/Garim.app` that its user cannot write also never
 updates and says so only when a newer version is found.
+
+## Amendment, 2026-12-27: the start on demand on macOS (item 2), as it is built
+
+Status: in work; (entered by the coordinator on 2026-12-27 on the maintainer's word of that day, "최대한 다 구현하고 공개"; wording to be reviewed by them). Decided where a decision was the coordinator's;
+what is the maintainer's is named at the end.
+
+**What was missing.** Item 2 ("the first reader starts the host without a
+window") was never built on macOS, and the host half (a start by a camera
+that stays, bound to the reader count, and quits 30 s after the last
+reader) on no system: a host started with `--started-by-camera` ended at
+once. With Garim quit, a reader of Garim Camera saw an even grey and
+nothing started (the maintainer, 2026-12-27; five reader programs seen).
+
+**Measured first (three probes on the development Mac, macOS 26; scratch
+branches, never merged).** A camera extension cannot start anything
+itself (no exec, no Launch Services; it runs as a system role account).
+Its `notify_post` at a stream's start reaches the user's session. A
+per-user agent that the host registers with `SMAppService.agent`,
+carrying a launch event on that notification and running the host's own
+binary with `--started-by-camera`, is started by launchd with no Garim
+running; that Garim holds the camera permission and fed Garim Camera 5 s
+after the reader's open, with no prompt. The registration shows one
+banner ("앱 백그라운드 활동") and a row with a switch under Login Items &
+Extensions, and asks for no approval. A start must take its launch event
+first, or launchd starts it again every 10 s. After Garim's own kind of
+install (the bundle renamed in /Applications) the registered agent
+starts the new build with nothing registered again. Switching the item
+off kills a job-started Garim at once and nothing starts afterwards. A
+user's open of Garim while a job-started Garim runs reaches that process
+as a reopen.
+
+**The shape (pieces A to F; E last).**
+- The extension posts one Darwin notification where its reader count
+  leaves zero; it carries nothing but its name. Any local process can
+  post it (a spurious start: a Garim that finds no reader and quits by
+  the rule below) and can observe it (learning when a reader started, as
+  the device's running state already tells): accepted.
+- A start by a camera takes its launch event before the one-instance
+  lock, then the lock, then asks whether its session is on the console
+  (not: one log line, the lock released, exit).
+- It asks nothing of the set-up driver at launch (a reading-only handle:
+  the extension's state is read, no activation is submitted, so an
+  extension a reader holds is never replaced by such a start); it reads
+  camera access and never asks until its window was shown; it shows no
+  window by itself; it neither checks for an update nor sweeps the
+  update directory until the user first opens its window.
+- Reader starts keep the tray's condition: with no tray item no loop
+  starts and the reader sees the driver's own picture. (What a Garim
+  with no tray and no visible window should do stays the maintainer's.)
+- It quits after 30 s not busy: a reader count known zero; a count that
+  cannot be read with no loop (no precedent found: systemd, PulseAudio,
+  geoclue and Apple's pages count known clients only); a reader counted
+  with no tray. With a reader counted, the tray present and no loop (a
+  start that failed) it stays for as long as the reader is counted. Not
+  while a restart, a quit, an install or a download is in hand.
+- "The window is first shown by the user" ends all of this for that
+  process: asking for camera access is allowed, the quit clock is off for
+  good, the update's check and sweep run as at any start, and a restart's
+  successor no longer inherits "started by a camera".
+- The registration (piece E): by a Garim not started by a camera, from
+  the installed bundle, once this run's read has shown a switched-on
+  extension and the user has asked to see the window: status never
+  registered: one register call; enabled: left, also after an update;
+  switched off by the user: left for ever. Never from an unattended
+  update's start (the banner would tell of it). No unregistration.
+
+**As built (2026-12-28; #1006, #1019; the registration, piece E, #1024).**
+The registration as built: once in a run, when a read has shown the camera
+extension switched on and the user has asked to see Garim's window (opened
+Garim, opened it again, or chose Open, Settings or Help in the tray), in a
+process not started by a camera reader and from the installed bundle, and
+only when the system knows no registration (status 0 or 3); an enabled
+agent, one the user switched off and an unknown status are left; it never
+retries and never unregisters. Seen on macOS 26 (an M1), on the merged
+code: a user's start registered (status 1; the system's banner; the row
+"Garim.app" under Login Items & Extensions); a second run left it; a start
+marked as an unattended update's registered nothing until the tray's Open,
+then in 1.5 s; with the registered agent a reader's open started a quit
+Garim in 2.4 s, and it quit 31.5 s after the reader's quit; the switch off
+in System Settings: the job gone, status 2 left alone, no start by a
+reader; a start right after the bundle was renamed out and in registered
+at the one call in 1.3 s with no error. Not seen: macOS 14 and 15; a true
+status 3; a registration that answers an error (the warning path is not
+tried by hand); whether a log-in's "reopen windows" starts Garim as a
+plain start (it would then show the window and register). Limits: a window
+shown unasked, minimised and restored from the Dock tells nothing; in the
+run an unattended update starts, nothing is registered until the next
+opening; a Garim a camera started never registers; dragging Garim to the
+bin leaves the system's registration.
+The host started with `--started-by-camera` on macOS opens Garim with its
+window HIDDEN (not without one). The first show the user causes (the
+tray's Open, Settings or Help, opening Garim again, or the quit question,
+which a close request that meets a counted reader raises as in any Garim)
+makes the run an ordinary one. A camera start whose camera access is
+undetermined or refused counts no reader (the source reports the count as
+unknown), opens no camera, raises no prompt and ends after 30 s; opened
+then, it shows the set-up's access step and starts no loop by itself: the
+step's button asks the system, and after the grant the loop starts as in
+any first run. When the driver's state asks for a restart of Garim, an
+unopened camera start shows nothing, starts no loop, never restarts
+itself and ends after 30 s; each first reader starts one again; the
+user's next open meets the restart question. After a camera-started
+Garim has ended under a reader that keeps reading (a quit, a crash, the
+30 s end with no tray), nothing starts it again until that reader's
+stream goes through zero or the user opens Garim: the extension posts
+only where its reader count leaves zero. Seen on the development Mac
+with a signed host (macOS 26, M1, Photo Booth): one start per reader's
+open, no window, fed 1.7 to 2.0 s after the start's first log line (the
+source's first make 1.1 to 1.4 s); ended 30.2 to 30.5 s after the loop's
+stop; no start in a minute under a reader that kept reading after a kill
+or a quit, one start when its stream was toggled; access undetermined or
+refused: ended after 30 s under the open reader; the loop 0.56 s after
+the grant. Not seen: macOS 14 and 15, a start after a log-in, a second
+session, sleep and wake, the registered agent. Since #1021 (2026-12-28) the 30 s are counted only on a
+fresh view of the keeper: an idle pass counts when the keeper has
+finished a turn since the pass before, or its thread has ended; a busy
+pass or a wake starts the count again. So the clock does not run while
+the keeper has not yet looked (its first turn makes the source: 1.1 to
+1.4 s measured, bounded by nothing). Limits of that rule: a keeper
+blocked for good keeps a camera-started Garim (no watchdog); the end
+stretches if the keeper's turns come less often than the window's
+passes; the 30 s end has not been timed on a Mac with this rule.
+
+**Stated limits.** With a start on demand and no tray item, the reader
+sees the driver's picture although a Garim process exists for up to 30 s.
+A camera start with a fault to tell (access refused, camera busy) and no
+tray says nothing. A user who only ever lets readers start Garim is told
+of no update until they open the window. "Enabled: left" after an update
+rests on one measurement on macOS 26, against Apple's header's advice to
+register again: on macOS 14 and 15 it is not seen (if it fails there, a
+reader's open starts nothing after an update; opening Garim by hand
+works). Dragging Garim to the bin leaves the registration (item 6's "and
+removed with it" asks for a removal step that is not built). Two users
+logged in, a managed Mac, an update that changes the agent's property
+list: not seen. Windows: the shipped filter does not start the host
+(ADR-0019's conditions); nothing changes there.
+
+**Precedent.** Apple's own agents have this shape (application
+executables started by `com.apple.notifyd.matching`, no `KeepAlive`, no
+`RunAtLoad`, session type Aqua: IOUIAgent, PowerChime,
+SoftwareUpdateNotificationManager); no open-source project was found
+that pairs `SMAppService.agent` with launch events; OBS's camera
+extension shows a bundled picture and starts nothing; firezone registers
+when not enabled and leaves "requires approval" alone, which Garim
+follows.
+
+**The maintainer's word (2026-12-27, to the question whether the background
+item is registered by default, put with the recommendation "yes": "전부
+권고대로 진행"):** the item is registered by default, in the shape above
+(piece E); no switch in Garim's Settings. A user who switches it off in
+Login Items & Extensions is left alone.

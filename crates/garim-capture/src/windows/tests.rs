@@ -21,26 +21,27 @@ use std::time::Duration;
 
 use ::windows::Win32::Foundation::{E_FAIL, HWND, S_OK};
 use ::windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer2, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample,
-    IMFSourceReaderCallback, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_HW_MFT_FAILED_START_STREAMING,
-    MF_E_INVALIDREQUEST, MF_E_SHUTDOWN, MF_E_VIDEO_DEVICE_LOCKED,
-    MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED, MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
-    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PAN_SCAN_APERTURE, MF_MT_SAMPLE_SIZE,
-    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_ASYNC_CALLBACK,
+    CLSID_VideoProcessorMFT, IMF2DBuffer2, IMFActivate, IMFAttributes, IMFMediaBuffer,
+    IMFMediaType, IMFSample, IMFSourceReaderCallback, IMFTransform,
+    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+    MF_E_HW_MFT_FAILED_START_STREAMING, MF_E_INVALIDREQUEST, MF_E_SHUTDOWN,
+    MF_E_VIDEO_DEVICE_LOCKED, MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED,
+    MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_PAN_SCAN_APERTURE, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_YUV_MATRIX, MF_SOURCE_READER_ASYNC_CALLBACK,
     MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FLAG,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
-    MF_SOURCE_READERF_STREAMTICK, MF_VERSION, MF2DBuffer_LockFlags_Write, MFCreate2DMediaBuffer,
-    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateVideoRendererActivate, MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235,
-    MFSTARTUP_LITE, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_CATEGORY_VIDEO_PROCESSOR, MFVideoFormat_H264, MFVideoFormat_MJPG, MFVideoFormat_NV12,
-    MFVideoFormat_YUY2, MFVideoTransferMatrix_BT601,
+    MF_SOURCE_READERF_STREAMTICK, MF_VERSION, MF_XVP_DISABLE_FRC, MF2DBuffer_LockFlags_Write,
+    MFCreate2DMediaBuffer, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateVideoRendererActivate, MFMediaType_Video, MFNominalRange_0_255,
+    MFNominalRange_16_235, MFSTARTUP_LITE, MFShutdown, MFStartup, MFVideoFormat_H264,
+    MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_YUY2, MFVideoTransferMatrix_BT601,
 };
 use ::windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
+    CoInitializeEx, CoUninitialize,
 };
 use ::windows::core::{Error, GUID, HRESULT, Interface, PCWSTR, w};
 use garim_core::test_support::{FakeCover, fake_plan, fixed_generation};
@@ -58,10 +59,10 @@ use super::callback::{
 use super::clock::{capture_now, nanos};
 use super::owner::{
     Built, Checked, Command, Configured, FLUSH_BOUND, Job, Listed, NO_MEDIA_FOUNDATION, OPEN_BOUND,
-    Owner, Parts, ScaledMode, Seams, Seen, Step, Trace, chain_has_processor, checked_plan, choose,
-    close, decoded_copy, decoding_holds, device_of, devices_with, formats_with,
-    is_the_decoding_asked, is_the_type_set, listed, native_type_of, reader_attributes, scaled_copy,
-    scaling_holds, serve, serve_until_closed, start, whole_frame_apertures,
+    Owner, Parts, ScaledMode, Seams, Seen, Step, Trace, checked_plan, choose, close, decoded_copy,
+    decoding_holds, device_of, devices_with, formats_with, is_the_decoding_asked, is_the_type_set,
+    keep_the_cameras_frames, listed, native_type_of, reader_attributes, scaled_copy, scaling_holds,
+    serve, serve_until_closed, start, whole_frame_apertures,
 };
 use super::reopen::{Counts, Reopen};
 use super::sample::{test_seams as sample_seams, with_picture};
@@ -1447,6 +1448,34 @@ fn a_source_without_a_name_has_an_empty_name() {
     assert_eq!(device_of(&listed), Some(device("\\\\?\\usb#test", "")));
 }
 
+/// The name is read strictly: one that is not valid UTF-16 is empty, and
+/// the device is kept (its id is the link). A valid unit stands before
+/// the lone surrogate, so a conversion that drops or replaces the bad
+/// unit would leave a name that is not empty. Whether such a name should
+/// be shown with replacement characters is open:
+/// <https://github.com/ndotcom/garim/issues/189>.
+#[test]
+fn a_source_whose_name_is_not_valid_utf16_has_an_empty_name() {
+    let _mf = MediaFoundationForTest::start();
+    let name: [u16; 3] = [u16::from(b'A'), 0xD800, 0];
+    let listed = source(Some(w!("\\\\?\\usb#test")), Some(PCWSTR(name.as_ptr())));
+    assert_eq!(device_of(&listed), Some(device("\\\\?\\usb#test", "")));
+}
+
+#[test]
+fn a_source_whose_name_is_not_a_string_has_an_empty_name() {
+    let _mf = MediaFoundationForTest::start();
+    let listed = source(Some(w!("\\\\?\\usb#test")), None);
+    // SAFETY: the fixture started Media Foundation; a live store; the key
+    // and the value are static GUIDs.
+    unsafe {
+        listed
+            .SetGUID(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &MFVideoFormat_NV12)
+            .unwrap();
+    }
+    assert_eq!(device_of(&listed), Some(device("\\\\?\\usb#test", "")));
+}
+
 #[test]
 fn a_name_with_non_ascii_text_is_kept() {
     let _mf = MediaFoundationForTest::start();
@@ -2526,13 +2555,25 @@ fn plan_scaled_to_another_ask_is_format_not_offered() {
     assert_eq!(checked_plan(plan, &types, Some(mode)), Err(not_offered()));
 }
 
+/// The attribute lands in the transform's own attribute store, under the
+/// documented key: on the system's Video Processor MFT
+/// (`CLSID_VideoProcessorMFT`).
 #[test]
-fn chain_has_processor_only_with_a_processor() {
-    let (decoder, processor) = (MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_PROCESSOR);
-    assert!(!chain_has_processor(&[]));
-    assert!(!chain_has_processor(&[decoder]));
-    assert!(chain_has_processor(&[decoder, processor]));
-    assert!(chain_has_processor(&[processor]));
+fn keep_the_cameras_frames_sets_the_attribute_on_a_real_processor() {
+    let _mf = MediaFoundationForTest::start();
+    // SAFETY: COM is initialised on this thread (`MediaFoundationForTest`);
+    // the class id is static; no outer object.
+    let processor: IMFTransform =
+        unsafe { CoCreateInstance(&CLSID_VideoProcessorMFT, None, CLSCTX_INPROC_SERVER) }
+            .expect("the system's Video Processor MFT");
+    assert_eq!(keep_the_cameras_frames(&processor), Ok(()));
+    // SAFETY: a live transform; the key is static.
+    let set = unsafe {
+        processor
+            .GetAttributes()
+            .and_then(|store| store.GetUINT32(&MF_XVP_DISABLE_FRC))
+    };
+    assert_eq!(set.ok(), Some(1));
 }
 
 // --- the frame path under scaling ------------------------------------------------
@@ -2683,43 +2724,160 @@ fn first_sample_check_runs_again_after_a_reopen() {
     );
 }
 
-#[test]
-fn native_type_change_under_scaling_keeps_the_session() {
+/// The two flags by which the reader says a type changed.
+const TYPE_CHANGES: [MF_SOURCE_READER_FLAG; 2] = [
+    MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+];
+
+/// Frames the rig's publisher has handed over. Read before `next`: a
+/// failure displaces a waiting frame, so the error alone cannot tell a
+/// sample published and then lost from one never published.
+fn published(rig: &Rig) -> u64 {
+    rig.counts.now().0
+}
+
+/// After one sample read, a readable sample carrying `flag` ends a scaled
+/// session: nothing of it is published, nothing more is requested, and
+/// the kind is `FormatNotOffered`. The reader reports the configured
+/// layout again, so a change that is re-read and followed would pass
+/// the sample on.
+fn a_type_change_after_a_sample_ends_the_scaled_session(flag: MF_SOURCE_READER_FLAG) {
     let mf = MediaFoundationForTest::start();
     let mut rig = scaled_rig(mf.ready, nv12_34x6(), Some(nv12_34x6()));
     deliver(&rig, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT)));
     assert!(next(&mut rig).is_ok());
-    let changed = has(MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED);
-    deliver(&rig, S_OK, changed, Some(&two_d_sample(WIDTH, HEIGHT)));
-    assert!(next(&mut rig).is_ok());
-    // A second change in the same session is followed the same way.
-    deliver(&rig, S_OK, changed, Some(&two_d_sample(WIDTH, HEIGHT)));
-    assert!(next(&mut rig).is_ok());
-    assert_eq!(rig.requests.load(SeqCst), 3);
-    assert!(!rig.session.stopped());
-    assert_eq!(rig.shared.lost_kind(), None);
+    deliver(&rig, S_OK, has(flag), Some(&two_d_sample(WIDTH, HEIGHT)));
+    assert_eq!(published(&rig), 1, "{flag:?}");
+    assert_eq!(rig.requests.load(SeqCst), 1, "{flag:?}");
+    assert_eq!(rig.shared.skipped.load(SeqCst), 0, "{flag:?}");
+    assert!(rig.session.stopped(), "{flag:?}");
+    assert_eq!(
+        rig.shared.lost_kind(),
+        Some(CaptureErrorKind::FormatNotOffered),
+        "{flag:?}"
+    );
+    assert_eq!(next(&mut rig).err(), Some(not_offered()), "{flag:?}");
+    // A later callback of the stopped session publishes nothing.
+    deliver(&rig, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT)));
+    assert_eq!(published(&rig), 1, "{flag:?}");
 }
 
 #[test]
-fn type_change_under_scaling_keeps_the_configured_range_and_matrix() {
+fn a_native_type_change_under_scaling_ends_the_session_and_publishes_nothing_of_it() {
+    a_type_change_after_a_sample_ends_the_scaled_session(MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED);
+}
+
+#[test]
+fn a_current_type_change_under_scaling_ends_the_session_and_publishes_nothing_of_it() {
+    a_type_change_after_a_sample_ends_the_scaled_session(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
+}
+
+#[test]
+fn a_type_change_on_a_scaled_sessions_first_sample_ends_it_with_nothing_published() {
     let mf = MediaFoundationForTest::start();
-    let configured = SampleLayout {
-        matrix: Some(Matrix::Bt601),
-        ..nv12_34x6()
-    };
-    let relabelled = SampleLayout {
-        range: ColourRange::Full,
-        matrix: Some(Matrix::Bt709),
-        ..nv12_34x6()
-    };
-    for flag in [
-        MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-        MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
-    ] {
-        let rig = scaled_rig(mf.ready, configured, Some(relabelled));
+    for flag in TYPE_CHANGES {
+        let rig = scaled_rig(mf.ready, nv12_34x6(), Some(nv12_34x6()));
+        let requests_at_open = rig.requests.load(SeqCst);
         deliver(&rig, S_OK, has(flag), Some(&two_d_sample(WIDTH, HEIGHT)));
-        assert_eq!(rig.shared.last_layout(), Some(configured), "{flag:?}");
+        assert_eq!(published(&rig), 0, "{flag:?}");
+        assert_eq!(rig.requests.load(SeqCst), requests_at_open, "{flag:?}");
+        assert_eq!(rig.shared.skipped.load(SeqCst), 0, "{flag:?}");
+        assert!(rig.session.stopped(), "{flag:?}");
+        assert_eq!(
+            rig.shared.lost_kind(),
+            Some(CaptureErrorKind::FormatNotOffered),
+            "{flag:?}"
+        );
     }
+}
+
+/// A reader whose current type cannot be read is not asked: the kind is
+/// `FormatNotOffered`, not the `Other` of an unreadable type.
+#[test]
+fn a_type_change_under_scaling_is_lost_before_the_layout_is_read() {
+    let mf = MediaFoundationForTest::start();
+    for flag in TYPE_CHANGES {
+        let rig = scaled_rig(mf.ready, nv12_34x6(), None);
+        deliver(&rig, S_OK, has(flag), Some(&two_d_sample(WIDTH, HEIGHT)));
+        assert_eq!(published(&rig), 0, "{flag:?}");
+        assert!(rig.session.stopped(), "{flag:?}");
+        assert_eq!(
+            rig.shared.lost_kind(),
+            Some(CaptureErrorKind::FormatNotOffered),
+            "{flag:?}"
+        );
+    }
+}
+
+/// An error or end of stream that comes with a type change is lost as
+/// `Other` before the type change is looked at; nothing is published.
+#[test]
+fn an_error_with_a_type_change_under_scaling_is_other() {
+    let mf = MediaFoundationForTest::start();
+    for ending in [MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_ENDOFSTREAM] {
+        for flag in TYPE_CHANGES {
+            let rig = scaled_rig(mf.ready, nv12_34x6(), Some(nv12_34x6()));
+            let flags = has(ending) | has(flag);
+            deliver(&rig, S_OK, flags, Some(&two_d_sample(WIDTH, HEIGHT)));
+            assert_eq!(published(&rig), 0, "{ending:?} {flag:?}");
+            assert_eq!(
+                rig.shared.lost_kind(),
+                Some(CaptureErrorKind::Other),
+                "{ending:?} {flag:?}"
+            );
+        }
+    }
+}
+
+/// The scaled rule follows the configuration of the session being built:
+/// once an unscaled configuration is set, a type change is followed.
+#[test]
+fn a_type_change_after_reconfiguring_unscaled_is_followed() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = scaled_rig(mf.ready, nv12_34x6(), Some(nv12_34x6()));
+    rig.shared.set_configured(configured());
+    let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
+    deliver(&rig, S_OK, changed, Some(&nv12_sample()));
+    assert!(next(&mut rig).is_ok());
+    assert_eq!(rig.shared.lost_kind(), None);
+}
+
+/// The flag ends the session whether or not a sample comes with it.
+#[test]
+fn a_type_change_under_scaling_without_a_sample_ends_the_session() {
+    let mf = MediaFoundationForTest::start();
+    let tick = has(MF_SOURCE_READERF_STREAMTICK);
+    for flag in TYPE_CHANGES {
+        let ticked = two_d_sample(WIDTH, HEIGHT);
+        for (extra, sample) in [(0, None), (tick, Some(&ticked))] {
+            let rig = scaled_rig(mf.ready, nv12_34x6(), Some(nv12_34x6()));
+            deliver(&rig, S_OK, has(flag) | extra, sample);
+            assert_eq!(rig.requests.load(SeqCst), 0, "{flag:?} {extra}");
+            assert_eq!(published(&rig), 0, "{flag:?} {extra}");
+            assert_eq!(rig.shared.skipped.load(SeqCst), 0, "{flag:?} {extra}");
+            assert!(rig.session.stopped(), "{flag:?} {extra}");
+            assert_eq!(
+                rig.shared.lost_kind(),
+                Some(CaptureErrorKind::FormatNotOffered),
+                "{flag:?} {extra}"
+            );
+        }
+    }
+}
+
+/// A callback of a session whose reader was taken (a close or a reopen)
+/// leaves quietly: no capture error is put in front of an ordinary close.
+#[test]
+fn a_type_change_under_scaling_with_an_empty_slot_is_closing_not_an_error() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = bare_rig(mf.ready, Packing::Nv12);
+    rig.shared
+        .set_configured(scaled_configured_with(nv12_34x6()));
+    let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
+    deliver(&rig, S_OK, changed, Some(&two_d_sample(WIDTH, HEIGHT)));
+    assert_eq!(next(&mut rig).err(), Some(timeout()));
+    assert_eq!(rig.shared.lost_kind(), None);
 }
 
 #[test]
@@ -2738,42 +2896,6 @@ fn current_type_change_without_scaling_is_followed_as_today() {
     let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
     deliver(&rig, S_OK, changed, Some(&nv12_sample()));
     assert_eq!(rig.shared.last_layout(), Some(relabelled));
-}
-
-#[test]
-fn native_type_change_under_scaling_to_another_size_is_read_by_the_new_size() {
-    let mf = MediaFoundationForTest::start();
-    let taller = SampleLayout {
-        size: size(WIDTH, HEIGHT + 2),
-        ..nv12_34x6()
-    };
-    let changed = has(MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED);
-    // A new size that crops to the output: read by it from the change on.
-    let mut rig = scaled_rig(mf.ready, taller, Some(nv12_34x6()));
-    deliver(&rig, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT + 2)));
-    assert!(next(&mut rig).is_ok());
-    // Read by the old, taller layout, the shorter buffer is skipped.
-    deliver(&rig, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT)));
-    assert_eq!(next(&mut rig).err(), Some(timeout()));
-    deliver(&rig, S_OK, changed, Some(&two_d_sample(WIDTH, HEIGHT)));
-    assert!(next(&mut rig).is_ok());
-    assert_eq!(
-        rig.shared.last_layout().map(|l| l.size),
-        Some(size(WIDTH, HEIGHT))
-    );
-    // A new size that does not crop: the hand-off refuses it, the session
-    // goes on.
-    let shorter = SampleLayout {
-        size: size(WIDTH, HEIGHT - 2),
-        ..nv12_34x6()
-    };
-    let mut rig = scaled_rig(mf.ready, taller, Some(shorter));
-    deliver(&rig, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT + 2)));
-    assert!(next(&mut rig).is_ok());
-    deliver(&rig, S_OK, changed, Some(&two_d_sample(WIDTH, HEIGHT - 2)));
-    assert_eq!(next(&mut rig).err(), Some(not_offered()));
-    assert_eq!(rig.shared.lost_kind(), None);
-    assert_eq!(rig.requests.load(SeqCst), 2);
 }
 
 // --- close after a failed flush, an unplug, listing bounds, drop ----------------

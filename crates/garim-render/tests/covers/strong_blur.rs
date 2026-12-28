@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The strong blur of `FaceNotFound(StrongBlur)`. Its strength is stated as
-//! a standard deviation of about 3.5 % of the frame's long side
-//! (provisional: <https://github.com/ndotcom/garim/issues/49>); these
+//! a standard deviation of about 3.5 % of the frame's long side; these
 //! tests assert what that removes, not a second implementation of it.
 //!
 //! "No fine detail" is two properties (`docs/roadmap.md`, section 9, A3.1):

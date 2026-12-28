@@ -9,9 +9,10 @@ import CoreVideo
 struct FedFrame {
     let pixelBuffer: CVPixelBuffer
     let format: CMVideoFormatDescription
-    /// When the frame became showable on the staleness clock: the sink's
-    /// `StreamSource.staleClockNow()` at take, moved back by how long the
-    /// sample had been queued (`FedAge`), so the timeout runs from queueing.
+    /// When the frame became showable on the staleness clock: the staleness
+    /// clock read when the sink's request completed, moved back by how long
+    /// the sample had waited in the queue (`FedAge`), so the timeout runs
+    /// from queueing.
     let arrival: UInt64
 }
 

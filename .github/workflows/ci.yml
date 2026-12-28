@@ -70,6 +70,13 @@ jobs:
       # Compiled by a test with rustc, outside every crate's module tree, so `cargo fmt --all` does not see them.
       - name: rustfmt (fixture sources outside the crates)
         run: rustfmt --edition 2024 --check platform/windows/tests/import_search/*.rs
+      # A crate in the lock that ships a NOTICE file (#976). It runs here, in
+      # a job every run has and nothing skips (a convention test in
+      # garim-core's repo_conventions.rs keeps it so). `cargo metadata`
+      # fetches every package the lock resolves (no cache here; about 500
+      # crate files), so a crates.io outage fails this job too.
+      - name: notice files of the lock's packages
+        run: python3 -B scripts/check_notice_files.py
 
   clippy:
     name: clippy (${{ matrix.os }})
@@ -105,7 +112,7 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         # The same list as TEST_ONLY_FEATURES in crates/garim-core/tests/repo_conventions.rs.
         run: |
-          for spec in garim-core:test-support garim-vcam:fake garim-capture:fake garim-vision:test-hooks garim-render:test-hooks; do
+          for spec in garim-core:test-support garim-vcam:fake garim-capture:fake garim-capture:dev-hide-modes garim-vision:test-hooks garim-render:test-hooks; do
             crate="${spec%%:*}"
             feature="${spec#*:}"
             tree="$(cargo tree --locked --target all -e normal,build -i "$crate" -f '{p} {f}')"
@@ -874,6 +881,7 @@ jobs:
           platform/macos/scripts/check-bundle.sh platform/macos/build/HostBundle/Garim.app
           --manifest models/MANIFEST.toml --workspace-manifest Cargo.toml
           --extension-version platform/macos/CameraExtension/VERSION --i18n i18n
+          --not-running assets/not-running/not-running.png
       # Loads ONNX Runtime and the models from the bundle's own places and
       # builds the detector, the landmarker and the two background models
       # (the multiclass one on the CPU, as a shape check); no
@@ -995,6 +1003,10 @@ jobs:
         run: '"${{ steps.py39.outputs.python-path }}" scripts/test_fetch_onnxruntime.py'
       - name: ort_create_env.py tests on Python 3.9
         run: '"${{ steps.py39.outputs.python-path }}" scripts/test_ort_create_env.py'
+      - name: check_licence_page.py tests on Python 3.9
+        run: '"${{ steps.py39.outputs.python-path }}" -B scripts/test_check_licence_page.py'
+      - name: check_notice_files.py tests on Python 3.9
+        run: '"${{ steps.py39.outputs.python-path }}" -B scripts/test_check_notice_files.py'
 
   # Lane B2's spike, part 1: the DirectShow filter for x64, x86 and, where
   # the runner's toolchain can, ARM64 and the merged Arm64X image (ADR-0009),
@@ -1202,6 +1214,17 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
+    # cbindgen is built with the Rust the runner image ships, not with one
+    # updated in place: rustup's in-place update fails now and then on a
+    # rename (issue #165; rust-lang/rustup#2729). RUSTUP_TOOLCHAIN keeps
+    # rustup from reading rust-toolchain.toml, whose rust-analyzer component
+    # the image lacks and rustup would install in place; RUSTUP_AUTO_INSTALL
+    # makes a missing toolchain a plain failure instead of a silent install.
+    # The header depends on cbindgen's version, pinned below, not on the
+    # compiler that built it.
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RUSTUP_AUTO_INSTALL: "0"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -1210,9 +1233,13 @@ jobs:
       - run: python -m pip install clang-format==19.1.5
       # The transport header is generated from garim-vcam (ADR-0021) and
       # checked in; regenerating it must change nothing.
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup show active-toolchain && cargo --version
       - run: cargo install --locked cbindgen@0.29.4
       - run: platform/windows/scripts/generate_header.sh
+      # The "Garim is not running" picture's array is generated from the
+      # committed PNG and checked in; regenerating it must change nothing.
+      - run: python3 -B platform/windows/scripts/tests/generate_picture_test.py
+      - run: python3 -B platform/windows/scripts/generate_picture.py assets/not-running/not-running.png df81c2b394827da8306f7ff48aa1064518ffacc5764a25b7f152cd184f874b70 platform/windows/src/not_running_picture.inc
       - run: git diff --exit-code
       - run: git ls-files -z 'platform/windows/*.cpp' 'platform/windows/*.h' | xargs -0 clang-format --dry-run --Werror
 
@@ -1304,6 +1331,11 @@ jobs:
         working-directory: ${{ github.workspace }}
         timeout-minutes: 10
         run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html
+      # As release.yml checks the pages it ships (#517).
+      - name: the licence page's notices
+        if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'
+        working-directory: ${{ github.workspace }}
+        run: python -B scripts/check_licence_page.py THIRD_PARTY_LICENSES.html
       - name: installer tests
         if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'
         timeout-minutes: 30

@@ -42,10 +42,10 @@ use ::windows::Win32::Media::MediaFoundation::{
     MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
     MF_SOURCE_READER_ASYNC_CALLBACK, MF_SOURCE_READER_CURRENT_TYPE_INDEX,
     MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_VERSION, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
-    MFEnumDeviceSources, MFNominalRange_16_235, MFSTARTUP_LITE, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_PROCESSOR, MFVideoArea, MFVideoFormat_MJPG, MFVideoFormat_NV12,
-    MFVideoFormat_YUY2,
+    MF_VERSION, MF_XVP_DISABLE_FRC, MFCreateAttributes, MFCreateMediaType,
+    MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFNominalRange_16_235,
+    MFSTARTUP_LITE, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_PROCESSOR, MFVideoArea,
+    MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_YUY2,
 };
 use ::windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -173,20 +173,14 @@ pub(crate) fn start(_: Ready, trace: &Trace) -> Result<Started, StageError> {
     // with one `CoUninitialize` on this thread.
     let entered = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if entered.is_err() {
-        tracing::warn!(
-            hr = format_args!("{:#010x}", entered.0),
-            "CoInitializeEx failed"
-        );
+        tracing::warn!(hr = ?entered, "CoInitializeEx failed");
         return Err(other());
     }
     trace.note(Step::EnterApartment);
     // SAFETY: `Ready` proves the libraries are loaded; a success is paired
     // with one `MFShutdown` on this thread.
     if let Err(error) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) } {
-        tracing::warn!(
-            hr = format_args!("{:#010x}", error.code().0),
-            "MFStartup failed"
-        );
+        tracing::warn!(hr = ?error.code(), "MFStartup failed");
         // SAFETY: pairs the successful `CoInitializeEx` above.
         unsafe { CoUninitialize() };
         trace.note(Step::LeaveApartment);
@@ -499,10 +493,7 @@ fn native_types(_: Ready, reader: &IMFSourceReader) -> Vec<IMFMediaType> {
 
 /// `ActivateObject`'s error as a capture error.
 fn activation_error(error: &::windows::core::Error) -> StageError {
-    tracing::warn!(
-        hr = format_args!("{:#010x}", error.code().0),
-        "camera activation failed"
-    );
+    tracing::warn!(hr = ?error.code(), "camera activation failed");
     if error.code() == E_ACCESSDENIED {
         capture(CaptureErrorKind::Permission)
     } else {
@@ -841,11 +832,13 @@ fn aperture_is_whole(media_type: &IMFMediaType, key: &GUID, (width, height): (u3
 /// The type the video processor is asked for: a copy of `native` as NV12
 /// at `ask` with the nominal range 16..235, without the items that describe
 /// the native buffer (default stride, sample size, the three apertures).
-/// The native type is set first and this type follows it, as OpenCV's
-/// MSMF backend does (`modules/videoio/src/cap_msmf.cpp`); copying all
+/// It is set after the native type (`set_scaled_types`). Copying all
 /// items and changing subtype, size and range was accepted by the reader
-/// for NV12, YUY2 and Motion-JPEG native types (measured on Windows 11
-/// build 26300, ARM64, files as sources). The range is asked as Chromium
+/// for NV12, YUY2 and Motion-JPEG native types with the native type set
+/// as a current type (measured on Windows 11 build 26300, ARM64, files as
+/// sources); with the native type set through `SetNativeMediaType` only
+/// NV12 native types were measured (on a Logitech C922). The range is
+/// asked as Chromium
 /// asks it on its converted sink type
 /// (`media/capture/video/win/video_capture_device_mf_win.cc`).
 pub(crate) fn scaled_copy(
@@ -897,43 +890,75 @@ pub(crate) fn scaling_holds(
         && is_the_type_set(native, native_now)
 }
 
-/// Whether a reader's transform chain, given by its categories, holds the
-/// video processor.
-pub(crate) fn chain_has_processor(categories: &[GUID]) -> bool {
-    categories.contains(&MFT_CATEGORY_VIDEO_PROCESSOR)
-}
-
 /// The most transforms looked at: a camera chain measured had at most two
 /// (decoder, processor); the bound only keeps a reader that never refuses
 /// an index from looping.
 const MAX_TRANSFORMS: usize = 8;
 
-/// Whether `reader`'s chain for the first video stream holds the video
-/// processor (`IMFSourceReaderEx::GetTransformForStream`, read until it
-/// refuses an index). False when the reader is not `IMFSourceReaderEx`.
-fn has_processor(reader: &IMFSourceReader) -> bool {
-    let Ok(extended) = reader.cast::<IMFSourceReaderEx>() else {
-        return false;
-    };
-    let mut categories = [GUID::zeroed(); MAX_TRANSFORMS];
-    let mut found = 0;
-    for (index, category) in (0_u32..).zip(categories.iter_mut()) {
+/// The video processor in `reader`'s chain for the first video stream
+/// (`IMFSourceReaderEx::GetTransformForStream`, read until it refuses an
+/// index, at most `MAX_TRANSFORMS`), or `None`: the reader is not
+/// `IMFSourceReaderEx`, or no transform of that category is in the chain.
+/// Microsoft's page for the call advises: "To avoid losing any data, you
+/// should drain the source reader before calling this method." It is
+/// called while the session is built, before its first `ReadSample`, so
+/// there is nothing to drain. The transform is used only for its
+/// attributes: the same page forbids setting its types or processing
+/// data through it.
+fn processor_of(reader: &IMFSourceReader) -> Option<IMFTransform> {
+    let extended = reader.cast::<IMFSourceReaderEx>().ok()?;
+    for index in (0_u32..).take(MAX_TRANSFORMS) {
+        let mut category = GUID::zeroed();
         let mut transform: Option<IMFTransform> = None;
         // SAFETY: a live reader; both out-pointers are valid locals.
         let listed = unsafe {
             extended.GetTransformForStream(
                 first_video_stream(),
                 index,
-                Some(category),
+                Some(&raw mut category),
                 &mut transform,
             )
         };
         if listed.is_err() {
-            break;
+            return None;
         }
-        found += 1;
+        if category == MFT_CATEGORY_VIDEO_PROCESSOR {
+            return transform;
+        }
     }
-    chain_has_processor(categories.get(..found).unwrap_or_default())
+    None
+}
+
+/// Switches the processor's frame-rate conversion off
+/// (`MF_XVP_DISABLE_FRC`; Microsoft Learn: "By default, the video
+/// processor will convert the frame rate to match the output media type",
+/// set on the transform's attributes "before streaming begins"; Chromium
+/// sets it on its own processor,
+/// `media/gpu/windows/mf_video_processor_accelerator.cc`). With conversion
+/// on, the processor hands out pictures the camera did not take (measured
+/// on a Logitech C922, Windows 11 build 26300, ARM64: 30 a second from a
+/// camera delivering 4.9 under long exposure), and a frame's capture time
+/// is its arrival (ADR-0017): one capture would count as several.
+/// Here the attribute is set on the reader's own processor, after its
+/// types are set, which Microsoft's pages do not describe (Chromium sets
+/// it on its own processor before the types); it was measured to take
+/// effect on the C922 at one size (1000x562).
+/// `FormatNotOffered` when the processor has no attribute store or
+/// refuses the attribute. The value is not read back: that would read the
+/// store just written and prove nothing about the frames.
+/// Limit: a chain the reader rebuilds without reporting a type change
+/// cannot be seen from the callback and would convert the frame rate
+/// again (looked at on one camera). The cost would be capture times off by
+/// up to one camera frame interval and one capture counted as several,
+/// never a picture that was not checked.
+pub(crate) fn keep_the_cameras_frames(processor: &IMFTransform) -> Result<(), StageError> {
+    // SAFETY: a live transform; the key is static.
+    unsafe {
+        let attributes = processor.GetAttributes().map_err(|_| not_offered())?;
+        attributes
+            .SetUINT32(&MF_XVP_DISABLE_FRC, 1)
+            .map_err(|_| not_offered())
+    }
 }
 
 /// Sets `mode` on a reader made with the video processor (`native` is the
@@ -948,10 +973,21 @@ fn scale(
     scaled_configured(ready, reader, native, mode, &current, &native_now)
 }
 
-/// The native type first (it fixes the camera's mode, as OpenCV's MSMF
-/// backend sets it before the type it asks for), then the scaled copy;
-/// the current type and the native type in use, read back. A native type
-/// whose apertures are not its whole frame is refused.
+/// The native type first, through `IMFSourceReaderEx::SetNativeMediaType`,
+/// which sets the type the source produces and adds no transform
+/// (Microsoft Learn: it "enables the application to choose the device
+/// format before decoders and other transforms are added"); then the
+/// scaled copy. Set as a current type instead, the native type is
+/// abandoned once a scaled type follows: on a Logitech C922 (Windows 11
+/// build 26300, ARM64) the reader then ran the camera at Motion-JPEG
+/// 640x480 and delivered the asked size with that 4:3 picture
+/// pillarboxed. OrbbecSDK_v2 (`WmfUvcDevicePort.cpp`) and tatolab/streamlib
+/// (`media_foundation_camera_capture/mod.rs`) set the native type the same
+/// way before the output type.
+/// The current type and the native type in use, read back.
+/// `FormatNotOffered` when a native type's apertures are not its whole
+/// frame, the reader is not `IMFSourceReaderEx`, or a call or a
+/// read-back fails.
 fn set_scaled_types(
     ready: Ready,
     reader: &IMFSourceReader,
@@ -961,17 +997,37 @@ fn set_scaled_types(
     if !whole_frame_apertures(native) {
         return Err(not_offered());
     }
-    if !is_the_type_set(native, &set_and_read_back(reader, native)?) {
+    let extended = reader
+        .cast::<IMFSourceReaderEx>()
+        .map_err(|_| not_offered())?;
+    // SAFETY: a live reader and type.
+    let flags = unsafe { extended.SetNativeMediaType(first_video_stream(), native) }
+        .map_err(|_| not_offered())?;
+    let native_now = native_in_use(reader)?;
+    if !is_the_type_set(native, &native_now) {
         return Err(not_offered());
     }
+    // SAFETY: a live reader.
+    let current_is_native = unsafe { reader.GetCurrentMediaType(first_video_stream()) }
+        .is_ok_and(|current| is_the_type_set(native, &current));
+    // The flags gate nothing: 0x10 and 0x20 are the reader's native- and
+    // current-type-changed bits (`MF_SOURCE_READER_FLAG`); the C922
+    // returned 0x30. The current type is overwritten by the scaled copy
+    // below, so it is only recorded here.
+    tracing::debug!(
+        flags,
+        current_is_native,
+        "the native type of a scaled session is set"
+    );
     let asked = scaled_copy(ready, native, ask)?;
     let current = set_and_read_back(reader, &asked)?;
     Ok((current, native_in_use(reader)?))
 }
 
-/// The configuration of a scaled session, once the read-back holds and the
-/// processor is in the chain: a reader without the processor accepts and
-/// labels a nominal range it does not convert (measured on Windows 11
+/// The configuration of a scaled session, once the read-back holds, the
+/// processor is in the chain and its frame-rate conversion is switched
+/// off (`keep_the_cameras_frames`): a reader without the processor accepts
+/// and labels a nominal range it does not convert (measured on Windows 11
 /// build 26300, ARM64, files as sources), so the label alone proves
 /// nothing. The matrix is the camera mode's (`native_matrix`); the device's
 /// format is reported as the device runs it.
@@ -983,9 +1039,11 @@ fn scaled_configured(
     current: &IMFMediaType,
     native_now: &IMFMediaType,
 ) -> Result<Configured, StageError> {
-    if !scaling_holds(native, mode.ask, current, native_now) || !has_processor(reader) {
+    if !scaling_holds(native, mode.ask, current, native_now) {
         return Err(not_offered());
     }
+    let processor = processor_of(reader).ok_or_else(not_offered)?;
+    keep_the_cameras_frames(&processor)?;
     let mut layout = sample_layout(ready, current).ok_or_else(not_offered)?;
     if layout.size != mode.ask || layout.range != ColourRange::Limited {
         return Err(not_offered());

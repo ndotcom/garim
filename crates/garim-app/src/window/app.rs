@@ -102,14 +102,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::io;
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
+use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand, WindowLevel};
 use garim_capture::Access;
 use garim_core::CoverStyle;
 use garim_core::{Covering, FrameSize};
@@ -167,6 +167,7 @@ use crate::window::setup_view::{
     Ring, SetupOutput, StillMissingStep, Waiting, setup_view, still_missing_step, waiting_frame,
 };
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
+use camera_start::CameraIdle;
 
 /// How often a shown window asks for a pass while the camera's pace is
 /// needed (`view_model::camera_pace`: a loop exists, an app reads, a bare
@@ -472,6 +473,78 @@ pub struct Parts {
     /// [`SweepHandle::none`]): no download starts before it reads clean
     /// (ADR-0029).
     pub sweep: SweepHandle,
+    /// This run was started for a camera reader: the window starts hidden
+    /// and stays so until the user opens it (ADR-0012 item 2). `false` for
+    /// every other start.
+    pub camera_start: bool,
+    /// The sweep of the update directory, called when the user first opens
+    /// the window of a run started for a camera reader
+    /// ([`platform::clear_update_leftovers`]); never called otherwise.
+    pub clear_leftovers: fn() -> SweepHandle,
+    /// A picture of the window to hand on once ([`Shot`]). The product
+    /// passes `None`; the development example sets it to save the window's
+    /// picture.
+    pub shot: Option<Shot>,
+}
+
+/// One picture of the window's own drawing, for a development tool that
+/// makes pictures of the window. The product passes `None`
+/// ([`Parts::shot`]): the window's picture holds the preview, which there
+/// is the camera's picture, and nothing may persist that. The window hands
+/// the pixels to [`Shot::take`] and itself writes and encodes nothing.
+///
+/// The picture is asked of eframe at the [`Shot::after`]-th drawn frame of
+/// a shown window, and eframe pictures the frame after it: physical
+/// pixels, premultiplied alpha. `take` is called once, on the window's
+/// thread, and not at all when the window drew nothing or was reported
+/// unseen at the pictured frame (hidden to the tray, launching, minimised,
+/// wholly covered or on another Space): such a picture would be blank or
+/// stale, so it is dropped, though eframe itself would deliver it. Once
+/// the picture is delivered, handed on or dropped, the window quits as
+/// "Quit anyway" at a quit question does, whatever it shows.
+///
+/// Nothing guarantees that it fires: a window that is not on screen draws
+/// no frames to count, so the run then does not end by itself.
+pub struct Shot {
+    /// The drawn frame, counted from the first, at which the picture is
+    /// asked.
+    pub after: NonZeroU32,
+    /// Given the picture of the frame after [`Shot::after`].
+    pub take: Box<dyn FnOnce(Arc<egui::ColorImage>) + Send>,
+}
+
+/// Where the window is with its [`Shot`].
+enum ShotState {
+    /// No picture is wanted, or it was delivered and the quit begun.
+    None,
+    /// `left` drawn frames remain until the picture is asked, counting the
+    /// one that asks; `last_frame` is the last frame counted, so a frame
+    /// whose `ui` egui runs twice counts once.
+    Waiting {
+        left: NonZeroU32,
+        last_frame: Option<u64>,
+        take: Box<dyn FnOnce(Arc<egui::ColorImage>) + Send>,
+    },
+    /// The picture is asked: eframe sets `delivered` when it calls back,
+    /// and the window sets `spoiled` when a pass after the ask is hidden,
+    /// launching, the last window's, or reported unseen.
+    Asked {
+        delivered: Arc<AtomicBool>,
+        spoiled: Arc<AtomicBool>,
+    },
+}
+
+impl From<Option<Shot>> for ShotState {
+    fn from(shot: Option<Shot>) -> ShotState {
+        match shot {
+            Some(shot) => ShotState::Waiting {
+                left: shot.after,
+                last_frame: None,
+                take: shot.take,
+            },
+            None => ShotState::None,
+        }
+    }
 }
 
 /// The screen the window opens on. The product opens on the main screen;
@@ -531,6 +604,9 @@ pub struct CameraAccess {
     pub(crate) request: Box<dyn Fn()>,
     /// Gives the hook to call after the answer ([`AccessHandle::set_wake`]).
     pub(crate) set_wake: Box<dyn Fn(Wake)>,
+    /// Lets a loop start ask the system again
+    /// ([`AccessHandle::allow_asking_at_start`]).
+    pub(crate) allow_asking_at_start: Box<dyn Fn()>,
 }
 
 /// The hook [`CameraAccess::set_wake`] gives: called after the system's
@@ -545,16 +621,18 @@ impl CameraAccess {
             status: Box::new(|| Access::Granted),
             request: Box::new(|| {}),
             set_wake: Box::new(drop),
+            allow_asking_at_start: Box::new(|| {}),
         }
     }
 
     /// Over the source's handle (`Source::access_handle`). Never fails.
     pub fn of(handle: AccessHandle) -> CameraAccess {
-        let (asker, waker) = (handle.clone(), handle.clone());
+        let (asker, waker, allower) = (handle.clone(), handle.clone(), handle.clone());
         CameraAccess {
             status: Box::new(move || handle.status()),
             request: Box::new(move || asker.request()),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
+            allow_asking_at_start: Box::new(move || allower.allow_asking_at_start()),
         }
     }
 }
@@ -574,6 +652,10 @@ pub struct DriverSetupSeam {
     pub(crate) refresh: Box<dyn Fn() -> Option<RefreshTicket>>,
     /// Gives the hook to call after a change of the facts.
     pub(crate) set_wake: Box<dyn Fn(Wake)>,
+    /// Tells the driver set-up that the user asked to see the window
+    /// (`DriverSetupHandle::user_opened_window`); called at the user's own
+    /// acts only, never when the window shows unasked.
+    pub(crate) user_opened: Box<dyn Fn()>,
 }
 
 impl DriverSetupSeam {
@@ -585,12 +667,18 @@ impl DriverSetupSeam {
             request: Box::new(|| {}),
             refresh: Box::new(|| None),
             set_wake: Box::new(drop),
+            user_opened: Box::new(|| {}),
         }
     }
 
     /// Over the process's driver setup (`Gate::driver_setup`). Never fails.
     pub fn of(handle: DriverSetupHandle) -> DriverSetupSeam {
-        let (asker, refresher, waker) = (handle.clone(), handle.clone(), handle.clone());
+        let (asker, refresher, waker, opener) = (
+            handle.clone(),
+            handle.clone(),
+            handle.clone(),
+            handle.clone(),
+        );
         DriverSetupSeam {
             facts: Box::new(move || {
                 let snapshot = handle.snapshot();
@@ -609,6 +697,7 @@ impl DriverSetupSeam {
             request: Box::new(move || asker.request()),
             refresh: Box::new(move || Some(refresher.refresh())),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
+            user_opened: Box::new(move || opener.user_opened_window()),
         }
     }
 }
@@ -863,6 +952,7 @@ enum LookKind {
     UpToDate,
     Newer,
     Failed,
+    CannotRead,
 }
 
 impl LookKind {
@@ -873,6 +963,7 @@ impl LookKind {
             UpdateLook::UpToDate => LookKind::UpToDate,
             UpdateLook::Newer { .. } => LookKind::Newer,
             UpdateLook::Failed => LookKind::Failed,
+            UpdateLook::CannotRead => LookKind::CannotRead,
         }
     }
 }
@@ -1013,6 +1104,11 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // The driver's facts are read on every pass: its wake only
             // asks for one.
             (app.driver.set_wake)(Arc::from(waker(&cc.egui_ctx)));
+            // Before the check's schedule is made, which reads it, and
+            // before the hide decision.
+            app.unopened_camera_start = parts.camera_start;
+            app.clear_leftovers = parts.clear_leftovers;
+            app.shot = ShotState::from(parts.shot);
             // The check's state is read once in every logic pass: its wake
             // only asks for one.
             app.take_updates(parts.updates, Arc::from(waker(&cc.egui_ctx)));
@@ -1469,6 +1565,21 @@ enum Arming {
     Since(Instant),
 }
 
+/// Where the user is on the way through the system's camera settings that
+/// the permission panel's button opened. Only where a grant reaches a
+/// running Garim ([`platform::camera_grant_reaches_running`]) is it ever
+/// more than `Idle`: there the window tries the camera once on the return.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingsTrip {
+    /// No press is waiting for a return.
+    Idle,
+    /// The button was pressed and the address handed to the opener; the
+    /// window has not been seen without the focus since.
+    Armed,
+    /// Armed, and a later pass found the window without the focus.
+    Left,
+}
+
 /// What the window shows under its top bar.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum Screen {
@@ -1858,6 +1969,9 @@ struct App {
     /// What [`Keeper::allow_reader_starts`] was last told; `None` before
     /// the first pass.
     reader_starts_sent: Option<bool>,
+    /// What [`Keeper::set_tray_present`] was last told; `None` before the
+    /// first pass.
+    tray_present_sent: Option<bool>,
     /// [`Parts::backgrounds`]; `None` until [`run`] gives the parts'.
     backgrounds: Option<Backgrounds>,
     /// The id of the picture the covers can draw: the stored one at start
@@ -1927,6 +2041,10 @@ struct App {
     ui_ran: bool,
     /// The quit question, while it is open.
     quit_question: Option<QuitQuestion>,
+    /// The window's level was last asked to be above other windows: true
+    /// from the raise for a quit question until the fall. The level is
+    /// asked again only when what is wanted differs from this.
+    raised: bool,
     /// The confirmation before 그대로 보여주기, on Settings only; never open
     /// together with `quit_question`.
     confirm: Option<Confirm>,
@@ -2045,6 +2163,9 @@ struct App {
     /// The window's focus as this pass's `logic` read it (`None`: the
     /// system cannot tell).
     focused_now: Option<bool>,
+    /// Where the user is on the way through the system's camera settings
+    /// that the permission panel's button opened.
+    settings_trip: SettingsTrip,
     /// Some pass since the last drawn pass of checking or the Garim Camera
     /// step read the
     /// window without focus, or could not tell: a drawn pass of those that
@@ -2167,6 +2288,26 @@ struct App {
     no_file_logged: Option<crate::updater::Version>,
     /// This start's sweep of the update directory, read on every pass.
     sweep: SweepHandle,
+    /// This run was started for a camera reader and the user has not caused
+    /// its window to be shown. While it holds the window is never shown by
+    /// itself, no update is asked about or fetched, the update directory is
+    /// not swept, no restart is fired, and the run ends itself when it has
+    /// had nothing to do for [`camera_start::CAMERA_IDLE`]. Cleared for good
+    /// by the first show the user causes ([`App::open_camera_start`]).
+    unopened_camera_start: bool,
+    /// The idle clock of [`App::unopened_camera_start`].
+    camera_idle: CameraIdle,
+    /// The keeper's count of finished turns as read at the last pass that
+    /// reached the idle clock; 0 before any. Never taken from the keeper
+    /// at the start: a pass before the keeper's first turn must read as
+    /// stale.
+    camera_turns: u64,
+    /// The sweep of the update directory that the first show of a run
+    /// started for a camera reader takes ([`Parts::clear_leftovers`]).
+    clear_leftovers: fn() -> SweepHandle,
+    /// The picture of the window a development tool asked for
+    /// ([`Parts::shot`]); [`ShotState::None`] until [`run`] gives it.
+    shot: ShotState,
     /// The run's download of the found version's file.
     download: Download,
     /// A download was stopped in this run with no verdict taken: nothing is
@@ -2394,6 +2535,7 @@ impl App {
             thumbs: BackgroundThumbs::new(),
             tray,
             reader_starts_sent: None,
+            tray_present_sent: None,
             backgrounds: None,
             ready,
             picks: None,
@@ -2415,6 +2557,7 @@ impl App {
             exit_wait: EXIT_WAIT,
             ui_ran: false,
             quit_question: None,
+            raised: false,
             confirm: None,
             refocus_face_lost: false,
             screen: Screen::Main,
@@ -2445,6 +2588,7 @@ impl App {
             reread_since: None,
             driver_shown: false,
             focused_now: None,
+            settings_trip: SettingsTrip::Idle,
             focus_lost: false,
             open_after_request: None,
             layout: platform::settings_layout(),
@@ -2485,6 +2629,11 @@ impl App {
             place_spawn: spawn_place_thread,
             no_file_logged: None,
             sweep: SweepHandle::none(),
+            unopened_camera_start: false,
+            camera_idle: CameraIdle::default(),
+            camera_turns: 0,
+            clear_leftovers: SweepHandle::none,
+            shot: ShotState::None,
             download: Download::None,
             download_stopped: false,
             refused: Vec::new(),
@@ -2549,9 +2698,72 @@ impl App {
         self.verdict_seen = (updates.verdict)();
         self.unasked_seen = (updates.unasked_fixed)();
         self.finished_seen = self.seen.1;
-        let checks = self.seen.0 != UpdateState::Unavailable;
-        self.schedule = (platform::auto_update(self.system) && checks).then(CheckSchedule::new);
+        self.schedule = self.check_schedule_now();
         self.updates = updates;
+    }
+
+    /// The run's one schedule as made now: only where the system offers the
+    /// automatic check and the check's last read state is not
+    /// [`UpdateState::Unavailable`]; none while a run started for a camera
+    /// reader has not been opened, so no check goes out from a Garim
+    /// nobody opened ([`App::open_camera_start`] makes it then).
+    fn check_schedule_now(&self) -> Option<CheckSchedule> {
+        let checks = self.seen.0 != UpdateState::Unavailable;
+        (platform::auto_update(self.system) && checks && !self.unopened_camera_start)
+            .then(CheckSchedule::new)
+    }
+
+    /// The user caused the window to be shown: a run started for a camera
+    /// reader is an ordinary one from here on. Camera access may be asked
+    /// at a loop start again; the update directory is swept now, before
+    /// the update's first act; the first check is due as at a start.
+    fn open_camera_start(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.unopened_camera_start) {
+            return;
+        }
+        (self.access.allow_asking_at_start)();
+        self.camera_idle = CameraIdle::default();
+        self.take_sweep((self.clear_leftovers)(), Arc::from(waker(ctx)));
+        self.schedule = self.check_schedule_now();
+        tracing::info!(
+            "a start by a camera reader: its window was opened; an ordinary run from here"
+        );
+    }
+
+    /// Whether a run started for a camera reader has something to do: its
+    /// window is not hidden; a loop exists, starts or stops; a reader is
+    /// counted that the keeper may start a loop for; or a quit is in hand.
+    /// (No restart and no install can be in hand while the state holds.)
+    fn camera_busy(&self, view: &keeper::LoopView) -> bool {
+        !self.hidden
+            || view.phase != keeper::Phase::Idle
+            || (self.reader_starts_sent == Some(true) && keeper::reader_wants(view.readers))
+            || self.quitting
+    }
+
+    /// Ends a run started for a camera reader that has had nothing to do
+    /// for [`camera_start::CAMERA_IDLE`]; `gaps`: this pass's measured gaps.
+    fn quit_if_camera_idle(&mut self, ctx: &egui::Context, gaps: Gaps) {
+        if !self.unopened_camera_start {
+            return;
+        }
+        // Read before the view: a turn that finishes between the two reads
+        // then makes this pass look staler than it is, never fresher.
+        let turns = self.keeper.turns_finished();
+        // A keeper whose thread has ended finishes no more turns and what
+        // it wrote is final, so the pass counts as fresh. In the product
+        // that is a keeper that panicked with its phase at idle: one that
+        // ended with a loop phase reads busy and does not end by this rule.
+        let fresh = turns != self.camera_turns || self.keeper.thread_ended();
+        self.camera_turns = turns;
+        let busy = self.camera_busy(&self.keeper.view());
+        if self
+            .camera_idle
+            .pass(busy, gaps, schedule::woke(gaps), fresh)
+        {
+            tracing::info!("a start by a camera reader had nothing to do; it ends");
+            self.quit_now(ctx);
+        }
     }
 
     /// Installs this start's sweep and gives it `wake`: its end changes what
@@ -2652,6 +2864,9 @@ impl App {
             phase: self.windows_install.phase(),
             last: self.windows_install.last(),
             readers_now: self.setup_readers_now(),
+            stored: &self.tried,
+            refused: self.unattended_refused.as_ref(),
+            auto_on: self.auto_on(),
         })
     }
 
@@ -3203,13 +3418,60 @@ impl App {
         if main.try_again && !self.dialog_open() {
             self.keeper.retry(RetryCause::User);
         }
-        if main.open_camera_settings && !self.dialog_open() {
-            (self.open)(Address::CameraSettings);
-        }
+        self.follow_settings_trip(&shown, &main);
         if main.choose_camera && !self.dialog_open() {
             self.open_camera_group(ui.ctx());
         }
         shown
+    }
+
+    /// What a pass's `reported` visibility and `focused` focus do to the way
+    /// through the camera settings. A minimised window drops it: showing it
+    /// again is a demand of its own, which starts the camera once. A loss of
+    /// focus while armed is the leaving that a return needs; `None` (the
+    /// system cannot tell) is not, because here a wrong guess starts the
+    /// camera after a press with no visit to Settings.
+    fn leave_settings_trip(&mut self, reported: Option<bool>, focused: Option<bool>) {
+        if reported == Some(false) {
+            self.settings_trip = SettingsTrip::Idle;
+        }
+        if focused == Some(false) && self.settings_trip == SettingsTrip::Armed {
+            self.settings_trip = SettingsTrip::Left;
+        }
+    }
+
+    /// The way through the system's camera settings, after a drawn pass of
+    /// the main screen or the picker (both draw the same preview block, the
+    /// panel and its button included) that drew `shown` and gave `main`. The
+    /// return is looked at before the press, so a click that brings the
+    /// window back onto the button sends the retry and arms again. Over a
+    /// row that is neither the permission panel nor a start that runs, the
+    /// trip is dropped. It is kept while a start runs because a reader's
+    /// start can be refused while the user is still in Settings, and the
+    /// panel then comes back for the return.
+    fn follow_settings_trip(&mut self, shown: &PassOutput, main: &MainOutput) {
+        let panel = shown.view.action == Some(view_model::Action::OpenCameraSettings);
+        if panel
+            && self.settings_trip == SettingsTrip::Left
+            && self.focused_now == Some(true)
+            && !self.dialog_open()
+        {
+            self.keeper.retry(RetryCause::Permission);
+            self.settings_trip = SettingsTrip::Idle;
+        }
+        if main.open_camera_settings && !self.dialog_open() {
+            (self.open)(Address::CameraSettings);
+            if platform::camera_grant_reaches_running(self.system) {
+                self.settings_trip = SettingsTrip::Armed;
+            }
+        }
+        // The keeper's `Starting` reads as no loop, and a start clears the
+        // failure as it begins.
+        let in_flight =
+            shown.facts.liveness == view_model::Liveness::NotStarted && !shown.facts.start_failed;
+        if !panel && !in_flight {
+            self.settings_trip = SettingsTrip::Idle;
+        }
     }
 
     /// Hands the preview what the window decides before its pass.
@@ -3217,8 +3479,26 @@ impl App {
         self.preview.set_guide(self.guide.shown());
         self.preview
             .set_cannot_update(self.cannot_update_here() && !self.cannot_update_closed);
+        self.preview
+            .set_update_not_installed(self.update_not_installed());
         self.preview.set_own_note(self.own_note());
         self.preview.set_hold(self.hold());
+        self.preview
+            .set_tray_confirmed(self.presence() == TrayPresence::Present);
+    }
+
+    /// Whether the strip may say that an announced update was not installed:
+    /// the Setup machine holds an untold version, and no ready file of
+    /// another version stands (that version's notice is the next word, and
+    /// the sentence must not take its room).
+    fn update_not_installed(&self) -> bool {
+        let ready = match &self.download {
+            Download::Ready { file, .. } => Some(file.version),
+            _ => None,
+        };
+        self.windows_install
+            .untold()
+            .is_some_and(|untold| ready.is_none_or(|ready| ready == untold))
     }
 
     /// The version the notice row names in this drawn pass: the Setup
@@ -3343,14 +3623,19 @@ impl App {
     /// The strip's close button was pressed in this pass. The strip closed
     /// is the one drawn: the guide's, and the sentence that this copy cannot
     /// update itself, are put away for this run (not under a dialog, as the
-    /// strip's actions in [`App::draw`]), a notice's is dismissed for its
-    /// occurrence.
+    /// strip's actions in [`App::draw`]); the sentence that an announced
+    /// update was not installed has told the user (so a later failure is
+    /// said again); a notice's is dismissed for its occurrence.
     fn take_strip_close(&mut self) {
         if self.preview.last_strip_is_guide() {
             self.guide.close(self.dialog_open());
         } else if self.preview.last_strip_is_cannot_update() {
             if !self.dialog_open() {
                 self.cannot_update_closed = true;
+            }
+        } else if self.preview.last_strip_is_update_not_installed() {
+            if !self.dialog_open() {
+                self.windows_install.told();
             }
         } else {
             self.preview.close_strip();
@@ -3732,6 +4017,7 @@ impl App {
         self.focused_now = focused;
         self.reported_now = reported;
         self.focus_lost |= focused != Some(true);
+        self.leave_settings_trip(reported, focused);
         self.read_setup(now);
         // After the driver's read, so the install state uses this pass's
         // extension; the download's end first, so it is shown in the pass
@@ -3758,6 +4044,9 @@ impl App {
             self.tell_tray_unseen(now, reported);
         }
         self.ui_ran = false;
+        // Before the close: the shot's own quit is then the one a close
+        // request in this pass finds under way.
+        self.shot_end(ctx);
         if close_requested {
             self.on_close_request(ctx, now);
         }
@@ -3779,6 +4068,7 @@ impl App {
         self.drain_opened_again(ctx, close_requested);
         self.drain_picks(now);
         self.drain_own(now);
+        self.settle_window_level(ctx);
         self.saved.write_if_due(now);
         // `None` (the toolkit cannot tell) and `Some(true)` leave it to the
         // full pass that follows, or to the lease. A launch under way asks
@@ -4047,6 +4337,10 @@ impl App {
     /// focus stays where it is (System Settings may be in front exactly
     /// because the rule asks); a show the user asked for focuses.
     fn show_unasked(&mut self, ctx: &egui::Context) {
+        // A start by a camera reader is shown only by the user.
+        if self.unopened_camera_start {
+            return;
+        }
         self.set_hidden(false);
         self.ever_shown = true;
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -4112,9 +4406,12 @@ impl App {
 
     /// A start that shows its window only when it has something to tell:
     /// an unattended update start, or the successor of one that was never
-    /// shown.
+    /// shown; and a start by a camera reader whose window the user has not
+    /// opened, which shows it only when the user does.
     fn silent_start(&self) -> bool {
-        self.update_start == Some(UpdateStart::Unattended) || self.silent_successor
+        self.update_start == Some(UpdateStart::Unattended)
+            || self.silent_successor
+            || self.unopened_camera_start
     }
 
     /// The hide decision, made once by [`run`]'s creator before eframe's
@@ -4124,13 +4421,31 @@ impl App {
     /// first pass, after eframe has shown the window, and the clear keeps
     /// that moment from being seen (ADR-0029). Without such a tray, or on
     /// another system, the window opens as at any start, with one log
-    /// line. Not through [`App::hide`]: at start there is nothing to clear
+    /// line; a start by a camera reader is hidden with or without a tray
+    /// (it is set only on macOS, and the user's open of Garim reaches it).
+    /// Not through [`App::hide`]: at start there is nothing to clear
     /// or flush, and `hidden` alone ends the window's demand.
+    ///
+    /// A start that is not silent and not a restart's successor tells the
+    /// driver set-up that the user asked to see the window
+    /// ([`DriverSetupSeam`]'s `user_opened`); a silent start never does,
+    /// also when it opens its window for want of a tray.
     fn start_unseen(&mut self, ctx: &egui::Context) {
         if !self.silent_start() {
+            // A start that opens its window shown is the user's own act (a
+            // plain start, or the one a pressed install makes). A restart's
+            // successor is left out: it may follow the user's press of the
+            // restart button, or the restart that fires by itself when
+            // nothing is in the way, with nobody acting, and one start kind
+            // cannot tell the two apart.
+            if !self.restart_seam.successor {
+                (self.driver.user_opened)();
+            }
             return;
         }
-        if self.system != System::Macos || self.presence() != TrayPresence::Present {
+        if self.system != System::Macos
+            || (self.presence() != TrayPresence::Present && !self.unopened_camera_start)
+        {
             tracing::info!("a silent start opens its window: nothing else reaches Garim here");
             return;
         }
@@ -4309,8 +4624,9 @@ impl App {
     /// stands, nor while an install is sealed; after a failure (the lock held again) and outside the
     /// state, the ordinary rule. On a change the keeper is
     /// told at once ([`App::sync_reader_starts`]), before anything else the
-    /// pass does; otherwise only `after_facts` tells it, after the tray's
-    /// refresh, so a tray that leaves in a pass never gives a "yes" first.
+    /// pass does; otherwise `after_facts` tells it, and a drawn pass before
+    /// it draws, each after the tray's refresh, so a tray that leaves in a
+    /// pass never gives a "yes" first.
     fn block_reader_starts(&mut self) {
         let restart_block = match self.attempt {
             Attempt::None => view_model::restart_state(self.driver_now),
@@ -4328,10 +4644,18 @@ impl App {
 
     /// Tells the keeper the one rule for reader starts: only while a tray
     /// is present, the surface that then says what the loop sends, and
-    /// nothing blocks them for a restart.
+    /// nothing blocks them for a restart. First it tells the keeper whether
+    /// the tray is present ([`Keeper::set_tray_present`]), on a change
+    /// only, so no pass takes the keeper's lock for it otherwise; that word
+    /// does not depend on whether reader starts are blocked, since it also
+    /// decides the settings a loop the window keeps is handed.
     fn sync_reader_starts(&mut self) {
-        let allowed = self.presence() == TrayPresence::Present && !self.blocks_reader_starts;
-        self.allow_reader_starts(allowed);
+        let present = self.presence() == TrayPresence::Present;
+        if self.tray_present_sent != Some(present) {
+            self.keeper.set_tray_present(present);
+            self.tray_present_sent = Some(present);
+        }
+        self.allow_reader_starts(present && !self.blocks_reader_starts);
     }
 
     /// Reads the driver's facts at `now`, once per pass, at the start of
@@ -4433,6 +4757,7 @@ impl App {
     fn on_ui(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) {
         // No screen is drawn once no app is left at the path.
         if let Some(at_path) = self.installing.last_window {
+            self.shot_unseen();
             self.draw_last_window(ui, at_path);
             return;
         }
@@ -4440,6 +4765,7 @@ impl App {
         // While launching the window is out of sight and the lock is
         // released: no preview's pass may ask for the camera.
         if self.hidden || self.launching() {
+            self.shot_unseen();
             self.preview.idle(&self.keeper, Some(false));
             self.tell_tray_unseen(now.0, reported);
         } else {
@@ -4496,6 +4822,7 @@ impl App {
                     // the wish, so it never focuses the link when the step
                     // ends later.
                     self.return_wish = None;
+                    self.settings_trip = SettingsTrip::Idle;
                     self.draw_setup(ui, step, now.0);
                 }
                 (Screen::Main | Screen::Picker, None) => {
@@ -4513,6 +4840,7 @@ impl App {
                     | Screen::Help,
                     _,
                 ) => {
+                    self.settings_trip = SettingsTrip::Idle;
                     self.draw_sub(ui, now.0);
                 }
             }
@@ -4521,6 +4849,12 @@ impl App {
             chrome::edge(ui, window, self.system);
             self.ui_ran = true;
             self.focused_at_end = ui.ctx().memory(|memory| memory.focused());
+            // After the screen is drawn. Unseen first: a frame that asks
+            // is not the one pictured, so only a later unseen pass spoils.
+            if reported == Some(false) {
+                self.shot_unseen();
+            }
+            self.shot_pass(ui.ctx());
         }
     }
 
@@ -4660,6 +4994,15 @@ impl App {
         let needs = platform::needs_shown(self.system);
         let gated = needs.as_is || needs.covering_off;
         let count_shown = !(gated && self.visible(reported) == Some(false));
+        // The drawing tells the keeper the window is shown, which hands a
+        // loop its settings: the tray's word of this pass goes first,
+        // because it may be that no logic-only pass has told it since the
+        // window's demand ended. `after_facts` refreshes and tells again:
+        // the refresh is throttled and the keeper is told only of a change.
+        if let Some(tray) = self.tray.as_mut() {
+            tray.refresh(now.0);
+        }
+        self.sync_reader_starts();
         let shown = self.draw(ui, now, count_shown);
         self.after_facts(&shown.facts, wanted, now.0, self.setup());
         self.quit_question_dialog(ui.ctx(), now.0);
@@ -5067,6 +5410,11 @@ impl App {
             UpdateState::Checking => UpdateLook::Checking,
             UpdateState::UpToDate => UpdateLook::UpToDate,
             UpdateState::Newer { version, released } => UpdateLook::Newer { version, released },
+            // A file a compiled-in key verified and this version cannot
+            // read: the two kinds only the reader's verified half returns.
+            UpdateState::Failed(
+                crate::updater::FailureKind::Format | crate::updater::FailureKind::TooOldToRead,
+            ) => UpdateLook::CannotRead,
             UpdateState::Failed(_) => UpdateLook::Failed,
         };
         let key = ResultKey {
@@ -5083,7 +5431,7 @@ impl App {
             InstallShown::Nothing => key != entry,
             _ => checks_moved,
         };
-        Some(ResultShown {
+        let shown = ResultShown {
             look,
             presses: self.update_presses,
             finished,
@@ -5098,7 +5446,27 @@ impl App {
             outcome: self.take_outcome_seen(),
             // The rule, not the strip's close: the line stands always.
             cannot_update: self.cannot_update_here(),
-        })
+        };
+        self.tell_untold(&shown);
+        Some(shown)
+    }
+
+    /// 버전 drawn with the line for an announced install that did not
+    /// happen ([`info_view::tells`]) has told the user only in a pass in
+    /// which the viewport does not report the window invisible, the window
+    /// has the input focus and the session is not locked; the last two are
+    /// read from the same sources as `Rows::focused` and `Rows::not_locked`
+    /// in `setup_rows` (`window/app/install.rs`). A dialog open over the
+    /// screen does not prevent it: the line is drawn under the dialog's
+    /// dim. Then the strip's sentence for it ends.
+    fn tell_untold(&mut self, shown: &ResultShown) {
+        let seen = self.reported_now != Some(false)
+            && self.focused_now == Some(true)
+            && !self.keeper.locked();
+        let untold = self.windows_install.untold();
+        if seen && untold.is_some_and(|version| info_view::tells(shown, version)) {
+            self.windows_install.told();
+        }
     }
 
     /// The installer's outcome for this drawing of 버전, marked as seen: from
@@ -5422,6 +5790,12 @@ impl App {
             } else if self.cleared {
                 tracing::warn!("a window was shown but none was made opaque");
             }
+        } else {
+            // Here: every way of hiding passes this way (the hide to the
+            // tray, the restart, the hand-over, the install's), a hidden
+            // window is not reported by the toolkit, and a close and the
+            // tray's Open can land in one pass.
+            self.settings_trip = SettingsTrip::Idle;
         }
         (self.animate_window)(visible);
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
@@ -5484,16 +5858,23 @@ impl App {
         if !asked {
             return;
         }
+        let ignored = self.quitting || closing || self.launching() || self.installing.handed_over;
+        // A reopen that is acted on is the user's show: first of all.
+        if !ignored {
+            self.open_camera_start(ctx);
+        }
         // Every notice is a demand before the hand-over, also in a closing
         // pass and whatever is answered below.
         self.demand_now(ctx);
-        let answer = if self.quitting || closing || self.launching() || self.installing.handed_over
-        {
+        let answer = if ignored {
             "ignored"
         } else if self.hidden {
             self.show_on(ctx, Screen::Main);
             "main-screen"
         } else {
+            // `show_on` tells the driver for the hidden window; here the
+            // reopen is the user's show of a window already shown.
+            (self.driver.user_opened)();
             self.show_window(ctx);
             "in-place"
         };
@@ -5504,6 +5885,9 @@ impl App {
     /// screen does not change; when it does, the change drops it, so the
     /// quit question's "Keep using Garim", if it is open, takes it again.
     fn show_on(&mut self, ctx: &egui::Context, screen: Screen) {
+        // The user's show: first of all.
+        self.open_camera_start(ctx);
+        (self.driver.user_opened)();
         // An opening of the window is a demand even on the same screen.
         self.demand_now(ctx);
         self.show_window(ctx);
@@ -5534,12 +5918,20 @@ impl App {
     /// `mainwindow.cpp` also show the window, then a dialog). A second ask
     /// replaces the first, so its arming starts again. `app` is the reading
     /// app's name from the same facts the caller decided on.
+    ///
+    /// Every caller asks only while a reader is counted, so the window is
+    /// raised above other windows here, before the show orders it front;
+    /// [`App::settle_window_level`] lowers it again.
     fn ask_quit(
         &mut self,
         ctx: &egui::Context,
         app: Option<&crate::view_model::AppName>,
         asked: QuitAsked,
     ) {
+        // The user's show: first of all.
+        self.open_camera_start(ctx);
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        self.raised = true;
         self.show_window(ctx);
         // One dialog at a time: the confirmation closes as "keep the cover".
         self.confirm = None;
@@ -5551,6 +5943,41 @@ impl App {
         });
     }
 
+    /// Whether the window is to stand above other windows: a quit question
+    /// stands, Garim has not hidden the window, and a reader of Garim
+    /// Camera may still be cut by the quit. Another application's window
+    /// can cover the question's window, and the system does not bring a
+    /// window forward for an application that is not active.
+    fn question_wants_raise(&self) -> bool {
+        self.quit_question.is_some() && !self.hidden && self.reader_may_be_cut()
+    }
+
+    /// The keeper's reader count is not a known zero: an unknown count may
+    /// still hide a reader.
+    fn reader_may_be_cut(&self) -> bool {
+        self.keeper.view().readers != garim_vcam::ReaderCount::Known(0)
+    }
+
+    /// Asks for the window's level when what is wanted changed: above other
+    /// windows while a quit question needs it, normal otherwise. Called in
+    /// every logic pass after the tray's events, so every way a question
+    /// ends, Garim's hide of the window to the tray and a reader's leaving
+    /// bring the level back by the next pass. A restart's hide keeps the
+    /// level, since its question still stands.
+    fn settle_window_level(&mut self, ctx: &egui::Context) {
+        let want = self.question_wants_raise();
+        if want == self.raised {
+            return;
+        }
+        self.raised = want;
+        let level = if want {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+    }
+
     /// The quit goes ahead: the close is asked of the viewport, and the
     /// repaint makes a hidden window apply it now rather than at the next
     /// poll.
@@ -5558,6 +5985,65 @@ impl App {
         self.quitting = true;
         ctx.send_viewport_cmd(ViewportCommand::Close);
         ctx.request_repaint();
+    }
+
+    /// A drawn frame of a shown window counts toward the [`Shot`]: at its
+    /// last the picture is asked of eframe. A second run of `ui` in the
+    /// same frame does not count again. Each counted frame asks for the
+    /// next at once, so a still screen does not wait for the tray's poll.
+    fn shot_pass(&mut self, ctx: &egui::Context) {
+        let ShotState::Waiting {
+            left, last_frame, ..
+        } = &mut self.shot
+        else {
+            return;
+        };
+        let frame = ctx.cumulative_frame_nr();
+        if *last_frame == Some(frame) {
+            return;
+        }
+        *last_frame = Some(frame);
+        ctx.request_repaint();
+        if let Some(fewer) = NonZeroU32::new(left.get() - 1) {
+            *left = fewer;
+            return;
+        }
+        let ShotState::Waiting { take, .. } = std::mem::replace(&mut self.shot, ShotState::None)
+        else {
+            return;
+        };
+        let delivered = Arc::new(AtomicBool::new(false));
+        let spoiled = Arc::new(AtomicBool::new(false));
+        let (done, unseen, wake) = (Arc::clone(&delivered), Arc::clone(&spoiled), ctx.clone());
+        // eframe calls it after painting the next frame, on this thread.
+        let callback = egui::ScreenshotCallback::new(move |image| {
+            if !unseen.load(Ordering::Acquire) {
+                take(image);
+            }
+            done.store(true, Ordering::Release);
+            wake.request_repaint();
+        });
+        ctx.send_viewport_cmd(ViewportCommand::Screenshot(callback));
+        self.shot = ShotState::Asked { delivered, spoiled };
+    }
+
+    /// A pass after the ask that shows nothing current: the picture of
+    /// it is not handed on.
+    fn shot_unseen(&self) {
+        if let ShotState::Asked { spoiled, .. } = &self.shot {
+            spoiled.store(true, Ordering::Release);
+        }
+    }
+
+    /// Once eframe has delivered the picture the window quits, from
+    /// `logic`, which eframe runs whether the window is shown or not.
+    fn shot_end(&mut self, ctx: &egui::Context) {
+        if let ShotState::Asked { delivered, .. } = &self.shot
+            && delivered.load(Ordering::Acquire)
+        {
+            self.shot = ShotState::None;
+            self.quit_now(ctx);
+        }
     }
 
     /// "Quit anyway" at `now`: the question is taken and the quit goes on
@@ -5757,7 +6243,7 @@ impl App {
         let id = Id::unique("garim-confirm-as-is");
         let texts = DialogTexts {
             title: strings.label(settings_view::CONFIRM_TITLE_ID),
-            sentence: strings.label(settings_view::CONFIRM_BODY_ID),
+            sentence: strings.label(confirm_body_id(self.system)),
             keep: strings.label(settings_view::CONFIRM_KEEP_ID),
             risky: strings.label(settings_view::CONFIRM_SHOW_ID),
         };
@@ -5870,6 +6356,17 @@ fn armed(arming: &mut Arming, ui: &Ui, now: Instant) -> bool {
     true
 }
 
+/// The message of the confirmation's one sentence on `system`: where "show
+/// as is" is replaced while the window is not shown, the body and the
+/// cases in which the setting is not used; elsewhere the body alone.
+fn confirm_body_id(system: System) -> &'static str {
+    if platform::needs_shown(system).as_is {
+        settings_view::CONFIRM_BODY_NOT_SHOWN_ID
+    } else {
+        settings_view::CONFIRM_BODY_ID
+    }
+}
+
 /// A two-button dialog's content at `now` (the show-as-is confirmation's
 /// and the quit question's): the title (`t5-bold`), the sentence, then the
 /// safe button and the risky one, the first taking the focus once while
@@ -5936,10 +6433,13 @@ fn paint(
     chrome::resize_zones(ui, system);
     let (main, output) = block(ui, system, |ui| {
         let main = main_view(ui, shown, system, strings);
+        // What the loop holds, from this pass's facts: the slot under 비활성
+        // says the choice is not in effect while covering is replaced.
+        let (user, covering) = choices;
         let output = controls(
             ui,
             strings,
-            choices,
+            (user, shown.facts.replaced.covering_off, covering),
             emoji_row,
             has_segmenter,
             can_pick,
@@ -6260,6 +6760,7 @@ impl eframe::App for App {
         self.gaps_now = gaps;
         self.on_logic(ctx, now.0);
         self.pass_schedule(gaps);
+        self.quit_if_camera_idle(ctx, gaps);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -6322,6 +6823,7 @@ impl eframe::App for App {
     }
 }
 
+mod camera_start;
 mod install;
 mod own;
 

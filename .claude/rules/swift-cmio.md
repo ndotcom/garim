@@ -28,9 +28,18 @@ paths:
   amendment of 2026-12-03: a late host may send its last frame again
   within its own bound.) The placeholder is the neutral frame while a start of
   the host is under way and its start-up allowance has not ended, and the
-  "Garim is not running" picture otherwise (the neutral frame until
-  issue #163's picture exists; roadmap) (ADR-0012; the clause entered on
-  the maintainer's word of 2026-12-08, "응").
+  "Garim is not running" picture otherwise (the bundled
+  `not-running.png`, decoded once at start; a picture that cannot be
+  loaded is the neutral frame; the allowance is 10 s; from the
+  extension's version 1.0.3) (ADR-0012; the clause entered on
+  the maintainer's word of 2026-12-08, "응"). On macOS "a start is under
+  way" is counted: the placeholder is the neutral frame while within the
+  start-up allowance counted from the latest of a host frame, a reader's
+  stream start (the reader count leaving zero) and a wake seen by the
+  source stream's own ticks, and the picture otherwise; the picture has
+  no words and is one for every language (ADR-0012 rule 1's amendment of
+  2026-12-27; maintainer, 2026-12-27: "전부 권고대로 진행"; entered by the
+  coordinator; wording to be reviewed by them).
 - The agent may run `codesign`, `rcodesign`, `systemextensionsctl` and the
   notarisation tools (`xcrun notarytool`, `xcrun stapler`) on the
   maintainer's Mac, for development builds and for the signing tasks in
@@ -40,3 +49,8 @@ paths:
   and never change System Integrity Protection.
 - Swift style: `swift-format` defaults, 4-space indent, no force-unwraps in
   extension code. Build with `xcodebuild` only on macOS.
+
+- The extension's one outgoing signal is the Darwin notification
+  `me.netwalk.garim.camera-reader-started`, posted with `notify_post` only
+  where its reader count leaves zero; it carries nothing but its name
+  (ADR-0012 item 2 and its amendment of 2026-12-27; (entered by the coordinator on 2026-12-27 on the maintainer's word of that day, "최대한 다 구현하고 공개"; wording to be reviewed by them)).

@@ -451,6 +451,23 @@ rule that no key holds a device id; the privacy invariants are about
 frames, crops, masks and landmarks and are not amended. The value is
 never logged.
 
+The listed name may be the empty string (Windows when the friendly name
+cannot be read; Linux when the card field is not UTF-8): since #1027
+(2026-12-28) such a camera can be chosen and is stored as its id and an
+empty name; only the id must be non-empty. The rule above holds for it
+unchanged, on the maintainer's word of 2026-12-28 (asked whether a choice
+stored with an empty name should be found again by its id alone, with the
+cost that on Linux, where device paths are reused, another camera at that
+path would be opened; recommendation no: "그래 아니오로 하자"): when the
+device lists a name at a later start, the stored choice reads "not
+connected", the neutral frame is sent, and the user chooses again. Nobody
+has seen such a camera. Precedent read for the question: Firefox,
+Chromium's web path and OBS on macOS and Linux match every choice by id
+alone; OBS on Windows by name and path, which Garim follows; "skip the
+name only when the stored one is empty" stands in one place,
+libdshowcapture's `dshow-base.cpp`, on a path OBS does not reach
+(`~/.garim-notes/keep/empty-stored-name-match-plan.md`).
+
 What it costs, as told to the maintainer: the id is in clear in the
 file (on Windows it can hold a USB serial number; on Linux it is the
 device's path, so the key is the exception to the module's "no path"

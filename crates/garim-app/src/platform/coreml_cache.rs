@@ -24,7 +24,9 @@ use std::path::{Path, PathBuf};
 pub(crate) const ONNXRUNTIME_VERSION: &str = "1.31.0";
 
 /// The `ort` crate's version, pinned in the root `Cargo.toml` (a test ties
-/// the two).
+/// the two). Raising it means reading `ort::ErrorCode` again: the `?code`
+/// entry of the log-line scan's allow-list (`DEBUG_ALLOWED` in `main.rs`)
+/// holds only while that enum's variants carry no field.
 pub(crate) const ORT_CRATE_VERSION: &str = "2.0.0-rc.15";
 
 /// `<the user's cache directory>/<bundle identifier>/coreml` (on macOS

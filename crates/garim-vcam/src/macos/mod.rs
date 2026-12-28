@@ -18,10 +18,13 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub(crate) mod console;
 mod device;
 mod reader_watch;
 pub(crate) mod setup;
 mod sink;
+mod start_agent;
+pub(crate) mod start_request;
 #[cfg(test)]
 mod tests;
 mod usage;

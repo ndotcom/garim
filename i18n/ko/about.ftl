@@ -43,7 +43,9 @@ about-update-newer = 새 버전이 나왔어요: { $version } ({ $date })
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-failed = 확인하지 못했어요
 # draft (ADR-0026): not yet confirmed by the maintainer
-about-update-releases = 릴리스 페이지 열기
+about-update-cannot-read = 이 가림은 업데이트 정보를 읽기에는 너무 오래됐어요. 릴리스 페이지를 확인해 주세요.
+# draft (ADR-0026): not yet confirmed by the maintainer
+about-update-releases = 릴리스 페이지
 
 # The install of a newer version (ADR-0029). The version stands after a
 # colon, never before a particle.
@@ -65,6 +67,8 @@ about-install-downloading = 새 버전을 받고 있어요: { $version }
 about-install-ready-automatic = 새 버전을 받았어요: { $version }. 가림 창을 닫아 두고 카메라를 쓰는 앱이 없으면 가림이 설치를 시도해요.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready = 새 버전을 받았어요: { $version }. 지금 설치를 누르면 설치해요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready-at-opening = 새 버전을 받았어요: { $version }. 지금 설치를 누르면 설치해요. 누르지 않아도 다음에 가림 창을 열 때 가림 카메라를 쓰는 프로그램이 없으면 가림이 알린 뒤 설치를 시도해요.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready-held = 새 버전을 받았어요: { $version }. 카메라를 쓰는 앱이 있어서 지금은 설치할 수 없어요.
 # draft (ADR-0029): not yet confirmed by the maintainer

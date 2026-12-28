@@ -115,6 +115,7 @@ impl Rig {
             face_lost: FaceLostSetting::StrongBlur,
             margin: CoverMargin::Generous,
             covering: garim_core::Covering::On,
+            unreported_low: false,
         };
         let config = PolicyConfig::default();
         let token = self.policy.observe(&policy_input, &config, &mut self.plan);

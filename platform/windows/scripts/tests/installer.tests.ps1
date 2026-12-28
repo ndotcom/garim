@@ -26,7 +26,11 @@
 #   installs nothing and fetches nothing.
 # -Only Compile compiles installer\garim.iss against a stage of stand-in
 #   files, then requires the compile to fail for each missing or spoiled
-#   define.
+#   define. It also compiles the other architecture's Setup and runs it
+#   twice, silently, in English and in Korean: each run must be refused
+#   with Garim's sentence and install nothing. That needs an elevated shell
+#   and a machine with no Garim (it refuses otherwise and never removes one).
+#   On a machine of the other architecture this one check is skipped.
 # -Only RuntimeAddress prints one line, "garim-runtime-address: <address>":
 #   the address installer\garim.iss fetches Microsoft's C++ runtime package
 #   from on -Arch. It changes nothing on the machine but its work directory
@@ -61,7 +65,8 @@
 # the machine's trusted roots and removes it again.
 #
 # Every Setup and uninstaller is started with one command line,
-# /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="<file>", and waited for
+# /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="<file>" (and /LANG= where
+# a test reads the sentence of a refused Setup), and waited for
 # with a limit; after an uninstaller the script also waits for the copy of
 # it that does the work (_unins.tmp) to end. Each test prints ::group::
 # lines for CI, ok or FAIL; a summary follows, and the exit code is 1 if any
@@ -93,6 +98,9 @@ $Iss = Join-Path $WindowsDir 'installer\garim.iss'
 # package.ps1's functions, in a module of their own so that its parameters
 # do not replace this script's.
 Import-Module (New-Module -Name GarimPackage -ScriptBlock { param($Path) . $Path; Export-ModuleMember -Function * } -ArgumentList $Package) -Force
+# installer_messages.ps1's reader of the fluent files, the same way.
+Import-Module (New-Module -Name GarimInstallerMessages -ScriptBlock { param($Path) . $Path; Export-ModuleMember -Function * } `
+        -ArgumentList (Join-Path $Scripts 'installer_messages.ps1')) -Force
 if (-not $Arch) {
     throw ('usage: installer.tests.ps1 -Arch x64|arm64 (-Only RuntimeOnRunner|Compile|RuntimeAddress | ' +
         '-Only RuntimeRule -RuntimePackage <file> | -SourceUrl <https://...>)')
@@ -977,7 +985,8 @@ function Get-IconProblem([string]$File, [string]$Ico, [switch]$MainIconSizesOnly
 
 $script:Results = New-Object Collections.Generic.List[object]
 # Runs one test; the machine is reset first unless -NoReset (the compile
-# tests touch nothing on the machine).
+# tests change nothing on the machine; the one that runs refused Setups
+# checks that it holds no Garim before and after, and never resets it).
 function Invoke-Test([string]$Name, [scriptblock]$Body, [switch]$NoReset) {
     Say "::group::$Name"
     $outcome = 'ok'
@@ -1026,12 +1035,13 @@ function Invoke-Compile([string[]]$Defines, [string]$Out, [string]$Name) {
 
 # A stage ISCC can compile garim.iss against without a build: under $Root
 # (removed first), stage\Garim with an empty file wherever package.ps1 would
-# copy a real one, and messages.iss.inc generated from the fluent files.
+# copy a real one for $ForArch (by default -Arch), and messages.iss.inc
+# generated from the fluent files.
 # Returns one object, (Stage, Messages); nothing else reaches the pipeline.
-function New-StandInStage([string]$Root) {
+function New-StandInStage([string]$Root, [string]$ForArch = $Arch) {
     if (Test-Path -LiteralPath $Root) { Remove-Item -LiteralPath $Root -Recurse -Force }
     $stage = Join-Path $Root 'stage\Garim'
-    $native = Get-NativeFilterName $Arch
+    $native = Get-NativeFilterName $ForArch
     foreach ($name in 'garim-app.exe', 'onnxruntime.dll', 'filters\garim-camera-x86.dll', "filters\$native",
         'licenses\LICENSE', 'licenses\SOURCE.txt') {
         $path = Join-Path $stage $name
@@ -1041,6 +1051,101 @@ function New-StandInStage([string]$Root) {
     $messages = Join-Path $Root 'messages.iss.inc'
     & (Join-Path $Scripts 'installer_messages.ps1') -I18nDir (Join-Path $Repository 'i18n') -Out $messages | Out-Null
     return [pscustomobject]@{ Stage = $stage; Messages = $messages }
+}
+
+# The text of the one message box a silent run with /SUPPRESSMSGBOXES
+# answered, read from its log: Inno Setup logs a line ending "Defaulting to
+# OK for suppressed message box (OK):" and the box's text on the next line,
+# indented (Setup.MainFunc.pas L2653-2654, Setup.LoggingFunc.pas L146-162
+# at tag is-6_7_1). The log is UTF-8 with a byte order mark
+# (Setup.LoggingFunc.pas L136), read here with that encoding named rather
+# than left to Get-Content's guess; ReadAllLines drops the mark.
+function Get-SuppressedBoxText([string]$Log) {
+    if (-not (Test-Path -LiteralPath $Log)) { throw "Setup wrote no log at $Log" }
+    $lines = [IO.File]::ReadAllLines($Log, [Text.UTF8Encoding]::new($false))
+    $at = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match 'Defaulting to OK for suppressed message box') { $i } })
+    if ($at.Count -ne 1) { throw "$($at.Count) suppressed message boxes in $Log, not one" }
+    if ($at[0] + 1 -ge $lines.Count) { throw "no line after the suppressed message box in $Log" }
+    return $lines[$at[0] + 1].Trim()
+}
+
+# Throws unless the box that $Run, which wrote $Log, answered is the
+# sentence of $Language's fluent file for a Setup of $ForArch, as the
+# generator reads it. Every message starts with the run's exit code, so a
+# run that was not refused says how it ended.
+function Assert-RefusalSentence($Run, [string]$Log, [string]$ForArch, [string]$Language) {
+    $fluent = Join-Path $Repository "i18n\$Language\installer.ftl"
+    $expected = (Read-InstallerMessages (Read-SourceLines $fluent) $fluent)["installer-needs-$ForArch"]
+    try { $shown = Get-SuppressedBoxText $Log } catch { throw "exit $($Run.ExitCode): $($_.Exception.Message)" }
+    if ($shown -cne $expected) {
+        throw "exit $($Run.ExitCode): the $Language box of the $ForArch Setup: expected '$expected', got '$shown'"
+    }
+}
+
+# This machine's architecture, x64 or arm64. No script here has a helper
+# for it. PROCESSOR_ARCHITECTURE names the shell's own process instead.
+# Windows PowerShell 5.1 has OSArchitecture from .NET Framework 4.7.1. The
+# CI legs run a shell of the machine's own architecture; what it reports
+# under an emulated shell has not been checked.
+function Get-MachineArch {
+    $os = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    if ($os -eq [Runtime.InteropServices.Architecture]::Arm64) { return 'arm64' }
+    if ($os -eq [Runtime.InteropServices.Architecture]::X64) { return 'x64' }
+    throw "this machine's architecture is $os, neither x64 nor arm64"
+}
+
+# Compiles the release Setup of $ForArch, the architecture this machine is
+# not, from stand-in files (a refused Setup unpacks nothing), and runs it
+# silently in English and in Korean. Inno Setup refuses it before any
+# [Code] runs, with exit code 1 and the message garim.iss puts in place of
+# WindowsVersionNotSupported (Setup.MainFunc.pas L3662-3673 at tag
+# is-6_7_1); that text must be the fluent file's sentence, as the generator
+# reads it. Setup asks for administrator rights before it checks the
+# machine (L3486-3498), so a shell without them is refused here rather than
+# left at a prompt. -Arch names the build, not the machine, so a machine
+# of $ForArch is refused here as well as by the caller, which skips the
+# test there: that Setup would install, not refuse. It
+# never resets the machine: one with Garim installed is refused before
+# anything runs, and the machine is checked again after the runs, whatever
+# they did.
+function Test-OtherArchitectureRefused([string]$ForArch) {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'this needs an elevated shell: Setup asks for administrator rights before it refuses the machine'
+    }
+    $machine = Get-MachineArch
+    if ($machine -eq $ForArch) { throw "this machine is ${machine}: its Setup would install, not refuse" }
+    try { Assert-State Absent } catch {
+        throw "the machine is not in the state this check needs (no Garim installed; it never resets a machine): $($_.Exception.Message)"
+    }
+    $root = Join-Path $OutDir "refused-$ForArch"
+    $standIn = New-StandInStage $root -ForArch $ForArch
+    $defines = Get-IsccDefines '0.0.0' $ForArch $standIn.Stage 14 44 $standIn.Messages $false
+    $out = Join-Path $root 'out'
+    $exit = (Invoke-Compile $defines $out 'refused').ExitCode
+    if ($exit -ne 0) { throw "ISCC exit $exit compiling the $ForArch Setup" }
+    $setup = Join-Path $out 'refused.exe'
+    # A throw inside finally would replace the runs' own error, so it is
+    # kept and joined to a failed check of the machine.
+    $failure = $null
+    try {
+        foreach ($language in 'en', 'ko') {
+            $log = New-LogPath "refused-$ForArch-$language"
+            # This script's own log path, left by an earlier run into the same
+            # -OutDir: the sentence must come from this run.
+            if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
+            $run = Invoke-Setup $setup -NoLog -Extra @("/LOG=`"$log`"", "/LANG=$language")
+            # The box first: its failure carries the exit code and what the
+            # log holds in the box's place.
+            Assert-RefusalSentence $run $log $ForArch $language
+            Assert-ExitCode 1 $run
+        }
+    } catch { $failure = $_.Exception.Message }
+    try { Assert-State Absent } catch {
+        if ($null -ne $failure) { throw "$failure; and after the runs: $($_.Exception.Message)" }
+        throw
+    }
+    if ($null -ne $failure) { throw $failure }
 }
 
 function Invoke-CompileTests {
@@ -1094,6 +1199,16 @@ function Invoke-CompileTests {
             }
         }
     }
+    $other = if ($Arch -eq 'x64') { 'arm64' } else { 'x64' }
+    $machine = Get-MachineArch
+    if ($machine -eq $other) {
+        Skip-Test 'the_other_architectures_setup_is_refused_with_garims_sentence' `
+            "this machine is ${machine}: the $other Setup would install here, not refuse"
+    } else {
+        Invoke-Test 'the_other_architectures_setup_is_refused_with_garims_sentence' -NoReset {
+            Test-OtherArchitectureRefused $other
+        }
+    }
 }
 
 # --- Setup's rule for Microsoft's runtime package ---
@@ -1133,9 +1248,10 @@ function Invoke-VerifyOnly([string]$File, [hashtable]$Values = @{},
     }
     $before = Get-RunDirNames
     $run = Invoke-Setup $Setup
-    if (-not (Test-Path -LiteralPath $run.Log)) {
-        throw "Setup wrote no log, exit $($run.ExitCode): did it refuse this machine's architecture (ArchitecturesAllowed)?"
-    }
+    # A Setup that refuses this machine (its architecture or its Windows)
+    # still writes its log: exit 1 and the refusal's sentence after
+    # "Defaulting to OK for suppressed message box".
+    if (-not (Test-Path -LiteralPath $run.Log)) { throw "Setup wrote no log, exit $($run.ExitCode)" }
     $after = Get-RunDirNames
     $left = @($after | Where-Object { $before -notcontains $_ })
     if ($left.Count -gt 0) { throw "a run directory was left: $($left -join ', ')" }
@@ -1991,7 +2107,12 @@ function Invoke-FullRun {
 
     if ($cross) {
         Invoke-Test 'the_other_architectures_installer_is_refused' {
-            Assert-ExitCode 1 (Invoke-Setup $cross.Setup)
+            # Exit 1 alone is also a second Setup refused by the mutex: the
+            # sentence tells the machine's refusal apart. /LANG: Setup shows
+            # no language dialog and would otherwise follow the runner's.
+            $run = Invoke-Setup $cross.Setup -Extra @('/LANG=en')
+            Assert-RefusalSentence $run $run.Log $other 'en'
+            Assert-ExitCode 1 $run
             Assert-State Absent
         }
     } else {

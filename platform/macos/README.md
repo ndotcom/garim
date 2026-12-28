@@ -133,8 +133,11 @@ person-segmentation models in
 `Contents/Resources/models/selfie_segmenter_landscape` and
 `Contents/Resources/models/selfie_multiclass`, the licence files,
 each model's `MODEL_CARD.md` and its `NOTICE` where the model has one, in
-`Contents/Resources/licenses`, and this camera extension in
-`Contents/Library/SystemExtensions`. The bundle's icon is
+`Contents/Resources/licenses`, this camera extension in
+`Contents/Library/SystemExtensions`, and the launch agent that starts Garim
+when a reader opens Garim Camera (ADR-0012 item 2),
+`Contents/Library/LaunchAgents/me.netwalk.garim.camera-start.plist` (from
+`HostApp/`; nothing registers it yet). The bundle's icon is
 `Contents/Resources/Garim.icns`, the app icon (`assets/icon/`, see its
 `SOURCES.md`), named by `CFBundleIconFile`. It is assembled unsigned. The
 host bundle is what a release installs at `/Applications/Garim.app` (see
@@ -160,13 +163,16 @@ cmake -S . -B build -DGARIM_HOST_EXECUTABLE=<path to garim-app> \
     -DGARIM_ONNXRUNTIME_DIR=<directory with libonnxruntime.dylib, LICENSE, ThirdPartyNotices.txt>
 xcodebuild -project build/GarimCamera.xcodeproj -target GarimHostBundle -configuration Release \
     CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
-scripts/check-bundle.sh build/HostBundle/Garim.app --manifest ../../models/MANIFEST.toml --i18n ../../i18n
+scripts/check-bundle.sh build/HostBundle/Garim.app --manifest ../../models/MANIFEST.toml \
+    --workspace-manifest ../../Cargo.toml --extension-version CameraExtension/VERSION --i18n ../../i18n \
+    --not-running ../../assets/not-running/not-running.png
 scripts/tests/check-bundle-test.sh       # the check's own tests, on synthetic bundles
 ```
 
 The bundle lands in `build/HostBundle/Garim.app`. `bundle-host.sh` copies,
 and writes only the camera usage description and the extension's (below); it prints each
-input's path and SHA-256. `check-bundle.sh` prints one
+input's path and SHA-256. Its required `--agent <plist>` names that property
+list, which CMake passes and `check-bundle.sh`'s rule `agent` checks. `check-bundle.sh` prints one
 line per violation and exits 1. Its rule `attributes` fails any file,
 directory or link of the bundle that carries `com.apple.quarantine` or
 `com.apple.metadata:kMDItemWhereFroms`, the marks of a downloaded file

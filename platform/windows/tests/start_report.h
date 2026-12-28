@@ -31,7 +31,7 @@ struct StartReport {
   uint32_t parent_pid;        // the process that created the child
   uint64_t std_handles[3];    // GetStdHandle: input, output, error
   uint32_t std_valid;         // bit i: std_handles[i] is a handle here
-  uint32_t reserved;
+  uint32_t report_handle;     // the child's own report event, by value
   wchar_t command_line[1024];
   wchar_t directory[1024];
 };

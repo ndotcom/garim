@@ -77,6 +77,11 @@ xcrun clang -arch arm64 -mmacosx-version-min=13.0 "$bin/main.c" -o "$bin/main"
 xcrun clang -arch arm64 -mmacosx-version-min=13.0 -dynamiclib -install_name @rpath/libonnxruntime.1.dylib \
     "$bin/lib.c" -o "$bin/runtime"
 extension_name=me.netwalk.garim.camera-extension
+# The "not running" picture's stand-in: the 26 bytes check-bundle.sh reads
+# (the PNG signature and a header of 1280x720, 8 bits, colour type 2), for
+# printf. The fixture app's extension and the fixture repositories carry the
+# same bytes, since release.sh has them compared (--not-running).
+picture_bytes='\211PNG\r\n\032\n\000\000\000\rIHDR\000\000\005\000\000\000\002\320\010\002'
 fixture_app=$tmp/fixture/Garim.app
 contents=$fixture_app/Contents
 ext=$contents/Library/SystemExtensions/$extension_name.systemextension
@@ -107,9 +112,17 @@ write_plist "$ext/Contents/Info.plist" "$extension_name" "$extension_name"
 plutil -replace CFBundleShortVersionString -string 1.0.0 "$ext/Contents/Info.plist"
 plutil -replace CFBundleVersion -string 1.0.0 "$ext/Contents/Info.plist"
 plutil -insert NSSystemExtensionUsageDescription -string 'Fixture extension text.' "$ext/Contents/Info.plist"
+# The picture the check's rule `not-running` requires, the fixture
+# repositories' bytes.
+mkdir -p "$ext/Contents/Resources"
+# shellcheck disable=SC2059 # the picture's bytes are printf's format
+printf "$picture_bytes" >"$ext/Contents/Resources/not-running.png"
 cp "$bin/main" "$contents/MacOS/Garim"
 cp "$bin/main" "$ext/Contents/MacOS/$extension_name"
 cp "$bin/runtime" "$contents/Frameworks/libonnxruntime.dylib"
+# The launch agent the check's rule `agent` requires: the repository's own file.
+mkdir "$contents/Library/LaunchAgents"
+cp "$scripts/../HostApp/me.netwalk.garim.camera-start.plist" "$contents/Library/LaunchAgents/"
 mkdir "$contents/Resources/en.lproj" "$contents/Resources/ko.lproj"
 echo '"NSCameraUsageDescription" = "Fixture camera text.";' >"$contents/Resources/en.lproj/InfoPlist.strings"
 echo '"NSCameraUsageDescription" = "Fixture camera text, Korean.";' >"$contents/Resources/ko.lproj/InfoPlist.strings"
@@ -301,6 +314,9 @@ extension_tree() {
         '# extension-inputs: begin' 'plutil -replace X' '# extension-inputs: end' >"$m/scripts/bundle-host.sh"
     printf '%s\n' "cmake \\" '    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3' >"$m/scripts/build.sh"
     [[ -e $m/scripts/usage-string.sh ]] || echo '# fixture' >"$m/scripts/usage-string.sh"
+    mkdir -p "$1/assets/not-running"
+    # shellcheck disable=SC2059 # the picture's bytes are printf's format
+    printf "$picture_bytes" >"$1/assets/not-running/not-running.png"
 }
 
 # make_repo <dir> <version> <tag: at | annotated | before | other | none> <check: stub | real>
@@ -388,11 +404,11 @@ printf '#!/bin/bash\nfor a; do [[ $a != status ]] || { echo "git: fixture failur
     "$real_git" >"$tmp/failing-git/git"
 chmod +x "$tmp/failing-git/git"
 # A shasum that fails on what release.sh hashes itself (a file on its
-# standard input). extension-inputs.sh, which pipes its stream into it at
-# step 1, is handed to the real one, so that the run reaches the step it
-# names.
+# standard input). extension-inputs.sh, which pipes its stream into it and
+# hashes the not-running picture by its path at step 1, is handed to the
+# real one, so that the run reaches the step it names.
 mkdir "$tmp/failing-shasum"
-printf '#!/bin/bash\n[[ ! -p /dev/stdin ]] || exec "%s" "$@"\necho "shasum: fixture failure" >&2\nexit 1\n' \
+printf '#!/bin/bash\n[[ ! -p /dev/stdin && ${!#} != */assets/not-running/not-running.png ]] || exec "%s" "$@"\necho "shasum: fixture failure" >&2\nexit 1\n' \
     "$(command -v shasum)" >"$tmp/failing-shasum/shasum"
 chmod +x "$tmp/failing-shasum/shasum"
 # A mkdir that records its arguments, one call a line, in $STUB_STATE/mkdir-log.

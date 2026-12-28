@@ -38,7 +38,7 @@ use garim_vcam::{ReaderCount, SessionState};
 use garim_vision::Detection;
 use std::cell::RefCell;
 use std::fs;
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -504,8 +504,9 @@ fn a_host_with_no_tray_starts_no_loop_for_a_reader() {
     assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
 }
 
-/// Windows' tray cannot tell whether its icon is on screen: a reader
-/// starts nothing there either.
+/// A tray that answers "unknown" (Windows' does until its show has taken
+/// and whenever its newest check of the icon was refused): a reader starts
+/// nothing there either.
 #[test]
 fn a_tray_whose_presence_is_unknown_lets_no_reader_start_a_loop() {
     let ctx = themed();
@@ -527,6 +528,189 @@ fn a_tray_that_turns_unknown_disallows_reader_starts() {
     record.borrow_mut().unknown = true;
     // The helper's first pass is the one that sees the change.
     assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
+}
+
+/// A Windows app with a recording tray that is there, on the real source
+/// over the fake camera system (access granted) with a fake reader watch
+/// at `Known(0)`, given reader demand as `main` gives it:
+/// `platform::reader_demand(demand_of)`. The watch's handle and the count
+/// of starts. Every start fails at the detector (none is given), but is
+/// counted first.
+fn real_source_with_demand_of(
+    demand_of: System,
+) -> (App, garim_vcam::fake::FakeReaders, Arc<AtomicU64>) {
+    let capture = garim_capture::fake::FakeCapture::new();
+    capture.access().set(Access::Granted);
+    let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
+        |size| garim_vcam::fake::FakeCamera::new(size).map_err(|_| FATAL);
+    let (watch, readers) = garim_vcam::fake::reader_watch();
+    readers.set(ReaderCount::Known(0));
+    let watch: &'static garim_vcam::ReaderWatch = Box::leak(Box::new(watch));
+    let source = crate::source::Source::from_parts(capture, Err(FATAL), Err(FATAL), make)
+        .with_reader_watch(watch)
+        .with_reader_demand(platform::reader_demand(demand_of));
+    let starts = Arc::new(AtomicU64::new(0));
+    let counted = CountedStarts {
+        inner: source,
+        starts: Arc::clone(&starts),
+    };
+    let keeper = spawn(Box::new(counted), settings());
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Windows),
+        english_start(),
+        recording(System::Windows).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    tray_on(&mut app);
+    (app, readers, starts)
+}
+
+/// On Windows, as on macOS, an app that reads Garim Camera starts a loop
+/// while the window is minimised and the tray's icon is there (so the
+/// window allows reader starts): the source is given reader demand there
+/// (`platform::reader_demand`). The same rig given Linux's answer, no
+/// demand, starts none, which shows the rig can see "no start". The start
+/// fails (the rig gives no detector) and is not tried again on the same
+/// count: nothing here grows the demand's epoch or a retry cause.
+#[test]
+fn a_reader_starts_a_loop_on_windows_while_the_tray_is_present() {
+    let ctx = themed();
+    for (demand_of, started) in [
+        (System::Windows, true),
+        (System::Macos, true),
+        (System::Linux, false),
+    ] {
+        let (mut app, readers, starts) = real_source_with_demand_of(demand_of);
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let allowed = app.reader_starts_sent;
+        assert_eq!(
+            allowed,
+            Some(true),
+            "{demand_of:?}: premise, the tray is there"
+        );
+        readers.set(ReaderCount::Known(1));
+        for _ in 0..3 {
+            logic(&ctx, &mut app, Some(false), false);
+            assert!(app.keeper.wait_for_turn(GUARD));
+        }
+        let expected = u64::from(started);
+        assert_eq!(starts.load(Ordering::SeqCst), expected, "{demand_of:?}");
+    }
+}
+
+/// One logic pass of a minimised window and the keeper's next turn.
+fn minimised_pass(ctx: &egui::Context, app: &mut App) {
+    logic(ctx, app, Some(false), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+}
+
+/// On Windows a reader counted while the tray cannot tell whether its
+/// icon is on screen starts nothing, and the loop follows once the icon is
+/// known present, with no new arrival: the count stays `Known(1)`
+/// throughout. The real Windows tray answers unknown until its first show
+/// has taken (`unknown_until_shown`); the plain `unknown` flag is enough to
+/// show the order here.
+#[test]
+fn a_reader_counted_while_the_tray_is_unknown_starts_a_loop_when_it_turns_present() {
+    let ctx = themed();
+    let (mut app, readers, starts) = real_source_with_demand_of(System::Windows);
+    let record = tray_on(&mut app);
+    record.borrow_mut().unknown = true;
+    for _ in 0..3 {
+        minimised_pass(&ctx, &mut app);
+        if app.reader_starts_sent == Some(false) {
+            break;
+        }
+    }
+    assert_eq!(app.reader_starts_sent, Some(false), "premise: not allowed");
+    readers.set(ReaderCount::Known(1));
+    for _ in 0..3 {
+        minimised_pass(&ctx, &mut app);
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "started while unknown");
+    record.borrow_mut().unknown = false;
+    for _ in 0..3 {
+        minimised_pass(&ctx, &mut app);
+        if starts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    assert!(starts.load(Ordering::SeqCst) > 0, "no start once present");
+}
+
+/// The counts the update reads after the watch answers `count`: a pass,
+/// the keeper's turn that copies the count, and a pass that dates it.
+fn update_counts_at(
+    ctx: &egui::Context,
+    app: &mut App,
+    readers: &garim_vcam::fake::FakeReaders,
+    count: ReaderCount,
+) -> (ReaderCount, ReaderCount) {
+    readers.set(count);
+    minimised_pass(ctx, app);
+    logic(ctx, app, Some(false), false);
+    (app.setup_readers_now(), app.setup_readers_last())
+}
+
+/// On Windows the update's conditions read the source's reader count
+/// with no loop running: the keeper's copy reaches both the press's count
+/// (`setup_readers_now`) and Setup's signal (`setup_readers_last`), so a
+/// known reader keeps Garim open on the signal. The same rig given Linux's
+/// answer, no demand, reads unknown both times, as where no demand is.
+/// The rig's pass clock and the keeper's stamp do not share a base, so
+/// the copy's age is not what this measures (the freshness bound is the
+/// install's own tests'); the bound is the seam's, since off macOS and
+/// Windows the system publishes none.
+#[test]
+fn on_windows_the_update_reads_the_sources_reader_count() {
+    let ctx = themed();
+    for (demand_of, demanded) in [(System::Windows, true), (System::Linux, false)] {
+        let (mut app, readers, starts) = real_source_with_demand_of(demand_of);
+        app.install_seam.stale_after = || Some(Duration::from_secs(3));
+        let (now, _) = update_counts_at(&ctx, &mut app, &readers, ReaderCount::Known(0));
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            0,
+            "{demand_of:?}: started on zero"
+        );
+        let expected = if demanded {
+            ReaderCount::Known(0)
+        } else {
+            ReaderCount::Unknown
+        };
+        assert_eq!(now, expected, "{demand_of:?}: no reader");
+        let (now, last) = update_counts_at(&ctx, &mut app, &readers, ReaderCount::Known(1));
+        let expected = if demanded {
+            ReaderCount::Known(1)
+        } else {
+            ReaderCount::Unknown
+        };
+        assert_eq!(now, expected, "{demand_of:?}: one reader");
+        assert_eq!(
+            crate::updater::setup::stays_on_signal(last),
+            demanded,
+            "{demand_of:?}: {last:?}"
+        );
+    }
+}
+
+/// On Windows a watch that cannot count starts no loop for a reader and
+/// reads unknown to the update.
+#[test]
+fn an_unknown_count_on_windows_starts_nothing_and_reads_unknown_to_the_update() {
+    let ctx = themed();
+    let (mut app, readers, starts) = real_source_with_demand_of(System::Windows);
+    app.install_seam.stale_after = || Some(Duration::from_secs(3));
+    readers.set(ReaderCount::Unknown);
+    for _ in 0..3 {
+        minimised_pass(&ctx, &mut app);
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(app.setup_readers_now(), ReaderCount::Unknown);
 }
 
 fn loop_size() -> FrameSize {
@@ -1057,6 +1241,9 @@ fn the_window_installs_the_theme_its_parts_carry() {
             update_start: None,
             outcome: None,
             sweep: SweepHandle::ended(SweepState::Clean),
+            camera_start: false,
+            clear_leftovers: counted_sweep,
+            shot: None,
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
@@ -1572,10 +1759,14 @@ fn covered_facts() -> Facts {
         camera_outdated: false,
         mask_note: None,
         background_note: None,
+        background_note_leads: false,
         guide: false,
         cannot_update: false,
+        update_not_installed: false,
         own_note: None,
         update_notice: None,
+        replaced: crate::keeper::Replaced::default(),
+        tray_unconfirmed: false,
     }
 }
 
@@ -1712,8 +1903,9 @@ fn close_without_a_tray_quits() {
     }
 }
 
-/// A tray that cannot tell whether its icon is on screen (Windows) could
-/// leave a hidden window unreachable, so closing quits as with none.
+/// A tray that answers "unknown" (Windows' does until its show has taken
+/// and whenever its newest check of the icon was refused) could leave a
+/// hidden window unreachable, so closing quits as with none.
 #[test]
 fn closing_quits_when_the_tray_presence_is_unknown() {
     let ctx = themed();
@@ -1736,6 +1928,35 @@ fn a_close_request_in_a_logic_only_pass_hides() {
     assert!(sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
     assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
     assert!(app.hidden);
+}
+
+/// A regression pin: on Windows, with the tray's icon there, a close hides
+/// the window instead of quitting, tells the keeper the window is not
+/// shown (the running loop is then handed covering on in place of the
+/// user's 비활성), and asks nothing though an app reads Garim Camera.
+#[test]
+fn a_close_hides_on_windows_while_the_tray_is_present() {
+    let mut run = reading_off_on(System::Windows, BOTH_SWITCHES);
+    let facts = run.app.unseen(rig_now());
+    assert!(
+        quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting),
+        "premise: a quit here would cut a reader"
+    );
+    let replaced = run.app.keeper.view().replaced;
+    assert_eq!(replaced, crate::keeper::Replaced::default(), "premise");
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(run.app.hidden && !run.app.quitting);
+    assert!(run.app.quit_question.is_none(), "it asked");
+    let told = run
+        .app
+        .keeper
+        .wait_for_view(|view| view.replaced.covering_off, 100);
+    assert!(
+        told.is_some(),
+        "the keeper was not told the window is hidden"
+    );
 }
 
 /// A [`Scripted`] app with a tray whose first loop runs (its output held
@@ -1788,7 +2009,8 @@ fn a_close_that_hides_begins_no_stop() {
 }
 
 /// A close that would quit while an app reads asks first, with no tray and
-/// with a tray that cannot tell whether its icon shows (Windows): the close
+/// with a tray that answers "unknown" (Windows' does until its show has
+/// taken and whenever its newest check of the icon was refused): the close
 /// is cancelled, nothing stops and the question says the close raised it.
 #[test]
 fn a_close_that_quits_with_a_known_reader_asks() {
@@ -2124,16 +2346,20 @@ fn the_app_gives_the_keeper_the_systems_stall_bound() {
 
 /// The keeper is given this system's switches of the settings that need
 /// the window shown (`platform::needs_shown`) in the `Timing` [`run`]
-/// spawns it with; the one other call outside tests is `draw_main`'s, for
-/// the app's own system. Source text, read by lines with its line ends
-/// normalised and tried with both.
+/// spawns it with; the other calls outside tests are `draw_main`'s, for
+/// the app's own system, and the two that choose text by the switches:
+/// `confirm_body_id` in the app and `shown_on` in the help view. Source
+/// text, read by lines with its line ends normalised and tried with both.
 #[test]
 fn the_app_gives_the_keeper_the_systems_needs_shown() {
     for ending in ["\n", "\r\n"] {
         let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
         let call = concat!("platform::needs", "_shown(");
-        assert_eq!(calls_outside_tests(call, &with), 2, "{call} outside tests");
+        assert_eq!(calls_outside_tests(call, &with), 4, "{call} outside tests");
+        let help = compact_outside_tests(&with(include_str!("../help_view.rs")));
+        assert_eq!(help.matches(call).count(), 1, "shown_on's call");
         let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        assert_eq!(file.matches(call).count(), 3, "{call} in the app");
         let own = concat!("letneeds=platform::needs", "_shown(self.system);");
         assert_eq!(file.matches(own).count(), 1, "draw_main's call");
         the_timing_reaches_the_spawn(&file);
@@ -2170,6 +2396,448 @@ fn without_a_switch_a_drawn_pass_reported_not_visible_counts_as_shown() {
     let (mut app, starts) = counted(System::Macos);
     full(&ctx, &mut app, Some(false), false);
     assert_eq!(settle(&app, &starts, 1), 1);
+}
+
+// The tray's word to the keeper (`Keeper::set_tray_present`): on a system
+// with the switches on, a loop the window starts is given the user's
+// settings only while the tray's icon is there. Every assertion is on what
+// a start was given; a running loop's hand-over is the keeper's tests'.
+
+/// What a [`Remembers`] source keeps.
+type Remembered = Arc<Mutex<Vec<pipeline::Settings>>>;
+
+/// An app on `system` whose keeper runs under `needs` on a [`Remembers`]
+/// source, with the rigs' lease and `user` as the user's settings (stored
+/// and given to the keeper); no tray until a test gives one. What the
+/// source remembers.
+fn tray_gated(
+    system: System,
+    needs: crate::keeper::NeedsShown,
+    user: UserSettings,
+) -> (App, Remembered) {
+    let seen = Remembered::default();
+    let timing = Timing {
+        needs_shown: needs,
+        pass_lease: RIG_LEASE,
+        ..Timing::default()
+    };
+    let source = Box::new(Remembers(Arc::clone(&seen)));
+    let camera = crate::keeper::CameraChoice::Automatic;
+    let keeper = Keeper::spawn_with(source, user.pipeline(false), camera.clone(), timing)
+        .expect("the keeper starts");
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, system),
+        english_start(),
+        recording(system).0,
+        None,
+        Saved::new(user, camera, None),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    app.pass_lease = RIG_LEASE;
+    (app, seen)
+}
+
+/// Windows' switches.
+const BOTH_SWITCHES: crate::keeper::NeedsShown = crate::keeper::NeedsShown {
+    as_is: true,
+    covering_off: true,
+};
+
+/// [`tray_gated`] on Windows under "show as is" with covering off (sent as the
+/// window sends a choice of 비활성).
+fn gated_windows() -> (App, Remembered) {
+    let (mut app, seen) = tray_gated(System::Windows, BOTH_SWITCHES, face_lost(FaceLost::AsIs));
+    app.covering = garim_core::Covering::Off;
+    app.send_settings();
+    (app, seen)
+}
+
+/// With the tray's icon there, the start the drawn window asks for is
+/// given the user's settings, "show as is" and covering off alike. The
+/// order inside a pass is pinned by
+/// `a_drawn_pass_tells_the_keeper_of_the_tray_before_it_draws`.
+#[test]
+fn on_windows_a_drawn_window_with_a_present_tray_starts_the_loop_as_the_user_set_it() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    tray_on(&mut app);
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::ShowAsIs);
+    assert_eq!(given.covering, garim_core::Covering::Off);
+}
+
+#[test]
+fn on_windows_a_drawn_window_with_no_tray_starts_the_loop_with_the_default() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    assert!(app.tray.is_none(), "premise");
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::StrongBlur);
+    assert_eq!(given.covering, garim_core::Covering::On);
+}
+
+#[test]
+fn on_windows_a_drawn_window_with_an_unknown_tray_starts_the_loop_with_the_default() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    tray_on(&mut app).borrow_mut().unknown = true;
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::StrongBlur);
+    assert_eq!(given.covering, garim_core::Covering::On);
+}
+
+/// The window's demand ends (a close hides it while the tray is there),
+/// the tray turns unknown, and the window is shown again: the next start
+/// is given the default.
+#[test]
+fn a_tray_that_turns_unknown_gives_the_next_start_the_default() {
+    let ctx = themed();
+    let (mut app, seen) = tray_gated(System::Windows, BOTH_SWITCHES, face_lost(FaceLost::AsIs));
+    let record = tray_on(&mut app);
+    full(&ctx, &mut app, Some(true), false);
+    let first = start_number(&app, &seen, 1);
+    assert_eq!(first.face_lost, FaceLostSetting::ShowAsIs, "premise");
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden, "premise: the close hid the window");
+    assert!(app.keeper.wait_for_turn(GUARD));
+    record.borrow_mut().unknown = true;
+    app.show_window(&ctx);
+    full(&ctx, &mut app, Some(true), false);
+    let second = start_number(&app, &seen, 2);
+    assert_eq!(second.face_lost, FaceLostSetting::StrongBlur);
+}
+
+/// The hold of readers after an update blocks reader starts but not the
+/// window's own start (`App::wanted` does not read it), so while it holds
+/// the tray's change leaves the reader switch at "no" and must still reach
+/// the keeper.
+#[test]
+fn a_tray_that_turns_unknown_while_reader_starts_are_blocked_still_gives_the_default() {
+    let (app, seen) = tray_gated(System::Windows, BOTH_SWITCHES, face_lost(FaceLost::AsIs));
+    let mut rig = restarting_on(themed(), app, DriverSetup::Approved, false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    let record = tray_on(&mut rig.app);
+    rig.app.update_start = Some(UpdateStart::Unattended);
+    rig.app.reader_hold_bound = Some(TEST_HOLD);
+    rig.drawn(0);
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    assert!(rig.app.blocks_reader_starts, "premise: starts blocked");
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "premise");
+    let first = start_number(&rig.app, &seen, 1);
+    assert_eq!(first.face_lost, FaceLostSetting::ShowAsIs, "premise");
+    logic(&rig.ctx, &mut rig.app, Some(true), true);
+    assert!(rig.app.hidden, "premise: the close hid the window");
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    record.borrow_mut().unknown = true;
+    rig.app.show_window(&rig.ctx);
+    rig.drawn(1_000);
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "premise");
+    let second = start_number(&rig.app, &seen, 2);
+    assert_eq!(second.face_lost, FaceLostSetting::StrongBlur);
+}
+
+/// macOS has no switch: with no tray the loop still starts as the user set
+/// it.
+#[test]
+fn on_macos_a_tray_that_is_not_present_changes_nothing() {
+    let ctx = themed();
+    let needs = platform::needs_shown(System::Macos);
+    assert_eq!(needs, crate::keeper::NeedsShown::default(), "premise");
+    let (mut app, seen) = tray_gated(System::Macos, needs, face_lost(FaceLost::AsIs));
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::ShowAsIs);
+}
+
+/// The window tells the keeper of the tray only on a change, before it
+/// tells it of reader starts, and whatever it tells of those: the whole
+/// of `sync_reader_starts`, compacted. Source text, read by lines with its
+/// line ends normalised and tried with both.
+#[test]
+fn an_unchanged_tray_tells_the_keeper_once() {
+    let whole = concat!(
+        "fnsync_reader_starts(&mutself){",
+        "letpresent=self.presence()==TrayPresence::Present;",
+        "ifself.tray_present_sent!=Some(present){",
+        "self.keeper.set_tray",
+        "_present(present);",
+        "self.tray_present_sent=Some(present);",
+        "}",
+        "self.allow_reader_starts(present&&!self.blocks_reader_starts);",
+        "}",
+    );
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        assert_eq!(file.matches(whole).count(), 1, "sync_reader_starts");
+    }
+}
+
+/// The drawing tells the keeper that the window is shown (`keeper.shown`
+/// in the preview's pass), which hands a loop its settings; the tray's
+/// word of the same pass must be with the keeper before that, or a pass
+/// that comes after the window's demand ended, with no logic-only pass
+/// between to tell the tray, would hand over the user's settings on the
+/// pass before's tray. So in `draw_main` the tray is refreshed and the
+/// keeper told before the one call that draws. Source text, read by
+/// lines with its line ends normalised and tried with both.
+#[test]
+fn a_drawn_pass_tells_the_keeper_of_the_tray_before_it_draws() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("fndraw_main(").expect("draw_main");
+        let body = &file[start..];
+        let body = &body[..body.find("fnbare_may_be_sent(").expect("its end")];
+        let draw = "self.draw(";
+        assert_eq!(body.matches(draw).count(), 1, "{body}");
+        // One run of text: neither line can sit inside a branch.
+        let order = concat!(
+            "ifletSome(tray)=self.tray.as_mut(){tray.refresh(now.0);}",
+            "self.sync_reader_starts();",
+            "letshown=self.draw(",
+        );
+        assert_eq!(body.matches(order).count(), 1, "{body}");
+    }
+}
+
+/// The one call outside tests is `sync_reader_starts`'s; none is inside
+/// `allow_reader_starts`, whose "sent" check would hide a tray's change
+/// while reader starts stay blocked.
+#[test]
+fn the_window_tells_the_keeper_of_the_tray_in_one_place() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let call = concat!("keeper.set_tray", "_present(");
+        assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file
+            .find("fnallow_reader_starts(")
+            .expect("allow_reader_starts");
+        let body = &file[start..];
+        let body = &body[..body.find("}}}").expect("its end")];
+        assert!(!body.contains(call), "{body}");
+    }
+}
+
+/// The preview learns whether the tray's icon is there in one place, where
+/// the window hands it its other facts before each pass, from the tray's
+/// own word. Read by lines, so it holds for a checkout with either line
+/// ending; both are checked.
+#[test]
+fn the_window_tells_the_preview_of_the_tray_in_one_place() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let call = concat!(".set_tray", "_confirmed(");
+        assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("fnfeed_preview(").expect("feed_preview");
+        let body = &file[start..];
+        let body = &body[..body.find("}fn").expect("its end")];
+        let wanted = concat!(
+            "self.preview.set_tray",
+            "_confirmed(self.presence()==TrayPresence::Present);"
+        );
+        assert!(body.contains(wanted), "{body}");
+    }
+}
+
+/// A shown [`Reading`] app on `system` whose keeper runs under `needs`
+/// with the rigs' lease, one known reader and one face found, covering by
+/// mosaic (a style that asks for no landmarks) with 비활성 chosen before
+/// its loop starts, and a recording tray that is there until the test says
+/// otherwise; once its loop runs and reports the reader.
+fn reading_off_on(system: System, needs: crate::keeper::NeedsShown) -> Reading {
+    let user = styled(CoverStyle::Mosaic);
+    let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
+    let camera = CameraSlot::default();
+    let driver = DriverSlot::default();
+    let clock = Arc::new(AtomicU64::new(0));
+    let source = Box::new(ReadingSource {
+        found: Found::OneFace {
+            landmarker_asked: Arc::default(),
+        },
+        count: Arc::clone(&count),
+        camera: Arc::clone(&camera),
+        driver: Arc::clone(&driver),
+        clock: Arc::clone(&clock),
+        keep_unknown: false,
+        reopens: None,
+        built: Arc::default(),
+    });
+    let timing = Timing {
+        pass_lease: RIG_LEASE,
+        needs_shown: needs,
+        ..Timing::default()
+    };
+    let choice = CameraChoice::Automatic;
+    let keeper = Keeper::spawn_with(source, user.pipeline(false), choice.clone(), timing)
+        .expect("the keeper starts");
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, system),
+        english_start(),
+        recording(system).0,
+        None,
+        Saved::new(user, choice, None),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    app.pass_lease = RIG_LEASE;
+    app.covering = Covering::Off;
+    app.send_settings();
+    let record = tray_on(&mut app);
+    let ctx = themed();
+    full(&ctx, &mut app, Some(true), false);
+    let read = app
+        .keeper
+        .wait_for_view(|view| view.readers == ReaderCount::Known(1), 100);
+    assert!(read.is_some(), "the loop never reported its reader");
+    Reading {
+        app,
+        count,
+        camera,
+        driver,
+        clock,
+        record,
+        ctx,
+    }
+}
+
+/// The texts the window test reads: the slot's two sentences, the
+/// not-covering row's strip and the face-covered row's new strip.
+struct OffTexts {
+    note: String,
+    not_in_effect: String,
+    not_covering: String,
+    strip: String,
+}
+
+impl OffTexts {
+    fn of(strings: &Strings) -> OffTexts {
+        OffTexts {
+            note: strings.label("controls-off-note"),
+            not_in_effect: strings.label("controls-off-note-not-in-effect"),
+            not_covering: strings.label("state-strip-not-covering-sent"),
+            strip: strings.label(crate::view_model::OFF_NOT_IN_EFFECT_STRIP_ID),
+        }
+    }
+}
+
+/// Passes stepped `step` apart from `at` until more than a second has
+/// passed, each after a frame delivered from `millis` 300 ms apart and
+/// composed, so the picture stays live; the tree of the last pass, the
+/// instant of the last pass and the next capture time.
+fn a_second_of_passes(run: &mut Reading, mut at: Instant, mut millis: u64) -> (Tree, Instant, u64) {
+    let step = Duration::from_millis(250);
+    let end = at + Duration::from_millis(1_100);
+    let mut tree = tree_at(run, at);
+    while at < end {
+        at += step;
+        composed_at(run, millis);
+        millis += 300;
+        tree = tree_at(run, at);
+    }
+    (tree, at, millis)
+}
+
+/// 비활성 is in force with the tray there; then the tray can no longer be
+/// confirmed: the slot says the choice is not in effect from the second
+/// pass after (the first hands the keeper the tray's word), while the row
+/// still says the last frame sent went out uncovered (a stated limit: both
+/// are true until a covered frame is published); with a covered frame the
+/// face-covered row, and after a second without confirmation the strip
+/// says why. The tray confirmed again takes the strip away in the pass
+/// after; once the user's settings are handed back and a frame is
+/// published uncovered, the old note and the not-covering row return.
+/// Covered frames in flight between the hand-over and that frame are the
+/// lag every system has after 비활성 and are not asserted on.
+#[test]
+fn on_windows_the_window_says_off_is_not_in_effect_while_the_tray_is_not_confirmed() {
+    let mut run = reading_off_on(System::Windows, BOTH_SWITCHES);
+    startup_settled(&run);
+    let texts = OffTexts::of(&run.app.strings);
+    let has = |tree: &Tree, text: &String| tree.texts().contains(text);
+    let shown = [texts.not_covering.clone(), texts.note.clone()];
+    let next = deliver_and_pass_until(&mut run, 0, &shown);
+    run.record.borrow_mut().unknown = true;
+    pass_run(&mut run);
+    let tree = pass_run(&mut run);
+    assert!(has(&tree, &texts.not_in_effect), "the slot");
+    assert!(!has(&tree, &texts.note), "the old note");
+    assert!(has(&tree, &texts.not_covering), "the stated limit");
+    let next = deliver_until(&run, next, |p| p == Some(PolicyOutput::Covered));
+    let tree = pass_run(&mut run);
+    assert!(
+        has(&tree, &texts.not_in_effect),
+        "the slot on the covered row"
+    );
+    assert!(!has(&tree, &texts.not_covering), "the covered row");
+    assert!(!has(&tree, &texts.strip), "under a second");
+    let (tree, at, next) = a_second_of_passes(&mut run, rig_now(), next);
+    assert!(has(&tree, &texts.strip), "after a second");
+    assert!(has(&tree, &texts.not_in_effect));
+    run.record.borrow_mut().unknown = false;
+    tree_at(&mut run, at + Duration::from_millis(1));
+    let tree = tree_at(&mut run, at + Duration::from_millis(2));
+    assert!(!has(&tree, &texts.strip), "the tray confirmed again");
+    let not_covering = Some(PolicyOutput::NotCovering);
+    deliver_until(&run, next, |p| p == not_covering);
+    let tree = tree_at(&mut run, at + Duration::from_millis(3));
+    assert!(has(&tree, &texts.note), "the old note");
+    assert!(!has(&tree, &texts.not_in_effect));
+    assert!(has(&tree, &texts.not_covering), "the not-covering row");
+}
+
+/// With no switch (macOS), a tray that cannot be confirmed changes nothing
+/// the window says: the loop holds the user's settings.
+#[test]
+fn on_macos_nothing_is_said_whatever_the_tray_answers() {
+    let mut run = reading_off_on(System::Macos, crate::keeper::NeedsShown::default());
+    startup_settled(&run);
+    let texts = OffTexts::of(&run.app.strings);
+    let has = |tree: &Tree, text: &String| tree.texts().contains(text);
+    let shown = [texts.not_covering.clone(), texts.note.clone()];
+    let next = deliver_and_pass_until(&mut run, 0, &shown);
+    run.record.borrow_mut().unknown = true;
+    pass_run(&mut run);
+    let (tree, at, _) = a_second_of_passes(&mut run, rig_now(), next);
+    // The premises: the tray is not confirmed, and the pass carries the
+    // reason, so it is the bit that keeps the strip away.
+    assert_ne!(run.app.presence(), TrayPresence::Present, "premise");
+    let then = at + Duration::from_millis(1);
+    let mut drawn = None;
+    frame(&run.ctx, Vec::new(), |ui| {
+        drawn = Some(run.app.draw(ui, (then, wall_of(then)), true));
+    });
+    let drawn = drawn.expect("a drawn pass");
+    assert!(drawn.facts.tray_unconfirmed, "premise: the reason");
+    assert!(has(&tree, &texts.note), "the note");
+    assert!(has(&tree, &texts.not_covering), "the not-covering row");
+    assert!(!has(&tree, &texts.not_in_effect));
+    assert!(!has(&tree, &texts.strip));
+    let replaced = run.app.keeper.view().replaced;
+    assert_eq!(replaced, crate::keeper::Replaced::default());
+}
+
+/// Windows' tray answers "unknown" until its first show has taken; a
+/// pass shows the tray before it tells the keeper of it, so the first
+/// start is still given the user's settings.
+#[test]
+fn on_windows_a_tray_unknown_until_its_first_show_still_starts_the_loop_as_the_user_set_it() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    tray_on(&mut app).borrow_mut().unknown_until_shown = true;
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::ShowAsIs);
+    assert_eq!(given.covering, garim_core::Covering::Off);
 }
 
 /// The lock watch is started in [`run`]'s creator, once outside tests,
@@ -2974,6 +3642,303 @@ fn hide_window_clears_the_question_shown_or_hidden() {
     }
 }
 
+// The quit question's window stands above other windows while a reader may
+// still be cut.
+
+const RAISE: ViewportCommand = ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop);
+const FALL: ViewportCommand = ViewportCommand::WindowLevel(egui::WindowLevel::Normal);
+
+/// The level commands among `sent`, in order.
+fn levels(sent: &[ViewportCommand]) -> Vec<ViewportCommand> {
+    sent.iter()
+        .filter(|command| matches!(command, ViewportCommand::WindowLevel(_)))
+        .cloned()
+        .collect()
+}
+
+/// Closes the open quit question by Escape in drawn passes (one that lays
+/// the dialog out, one with the key), as "Keep using Garim" does.
+fn keep_by_escape_key(run: &mut Reading) {
+    assert!(run.app.quit_question.is_some(), "no question");
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    frame(&run.ctx, key(Key::Escape), |ui| run.app.both(ui));
+    assert!(run.app.quit_question.is_none(), "Escape left it open");
+}
+
+#[test]
+fn a_tray_quit_with_a_reader_raises_the_window_before_it_shows_it() {
+    let mut run = reading();
+    let sent = run.quit(Some(true));
+    assert!(run.app.quit_question.is_some(), "no question");
+    let mut expected = vec![RAISE];
+    expected.extend(show_commands());
+    assert_eq!(sent, expected);
+    let next = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(levels(&next), [], "a second level");
+}
+
+/// An unknown count may still hide a reader: the window stays raised.
+#[test]
+fn an_unknown_count_keeps_the_raise() {
+    let mut run = reading();
+    assert_eq!(levels(&run.quit(Some(true))), [RAISE]);
+    run.readers(ReaderCount::Unknown);
+    let sent = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(levels(&sent), [], "{sent:?}");
+    assert!(run.app.quit_question.is_some());
+}
+
+#[test]
+fn a_question_asked_by_the_windows_close_with_a_reader_raises_too() {
+    let mut run = reading();
+    run.app.tray = None;
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+    assert_eq!(asked, Some(QuitAsked::Close));
+    assert_eq!(levels(&sent), [RAISE]);
+    let raise = sent.iter().position(|c| *c == RAISE);
+    let show = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Visible(true));
+    assert!(raise < show, "{sent:?}");
+}
+
+/// A minimised window is raised before it is restored.
+#[test]
+fn a_question_asked_while_minimised_raises_before_it_restores() {
+    let mut run = reading();
+    let sent = run.quit(Some(false));
+    assert!(run.app.quit_question.is_some(), "no question");
+    let raise = sent.iter().position(|c| *c == RAISE);
+    let restore = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Minimized(false));
+    assert!(raise.is_some() && raise < restore, "{sent:?}");
+}
+
+/// Each question raises once and falls once; a second ask while raised may
+/// raise again, and one fall follows.
+#[test]
+fn two_questions_in_a_row_send_one_raise_and_one_fall_each() {
+    let mut run = reading();
+    for _ in 0..2 {
+        assert_eq!(levels(&run.quit(Some(true))), [RAISE]);
+        keep_by_escape_key(&mut run);
+        let sent = logic(&run.ctx, &mut run.app, Some(true), false);
+        assert_eq!(levels(&sent), [FALL]);
+    }
+    run.quit(Some(true));
+    run.quit(Some(true));
+    keep_by_escape_key(&mut run);
+    let sent = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(levels(&sent), [FALL]);
+}
+
+/// A known zero lowers the window by the next logic pass; the question
+/// stays for the user to answer, and is still drawn.
+#[test]
+fn a_known_zero_lowers_it_and_the_question_stays() {
+    let mut run = reading();
+    assert_eq!(levels(&run.quit(Some(true))), [RAISE]);
+    run.readers(ReaderCount::Known(0));
+    let sent = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(levels(&sent), [FALL]);
+    assert!(run.app.quit_question.is_some(), "it went with the reader");
+    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+    let title = run.app.strings.label("tray-quit-ask-title");
+    assert!(tree.texts().contains(&title), "no question drawn");
+}
+
+/// Ends the open quit question of `run` the way `way` names; the commands
+/// of the passes that could be read (the drawn passes' are not).
+fn end_question(run: &mut Reading, way: &str) -> Vec<ViewportCommand> {
+    let mut sent = Vec::new();
+    match way {
+        "button" | "beside" => {
+            let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+            let keep = run.app.strings.label("tray-quit-ask-keep");
+            let at = if way == "button" {
+                bounds(tree.named(&keep).expect("no button")).center()
+            } else {
+                Pos2::new(8.0, tokens::WINDOW_HEIGHT - 8.0)
+            };
+            click(&run.ctx, at, |ui| run.app.both(ui));
+        }
+        "escape" => keep_by_escape_key(run),
+        "hide" => {
+            // The hide runs inside the logic pass, before the pass settles
+            // the level: the fall is in that same pass.
+            sent = logic(&run.ctx, &mut run.app, Some(true), true);
+            assert_eq!(levels(&sent), [FALL], "the hiding pass: {sent:?}");
+        }
+        "hand-over" => sent = with_parts(&run.ctx, &mut run.app, |parts| parts.hide_window()),
+        "hand-over, no context" => {
+            let mut parts = AppParts {
+                app: &mut run.app,
+                ctx: None,
+            };
+            parts.hide_window();
+        }
+        _ => unreachable!("{way}"),
+    }
+    assert!(run.app.quit_question.is_none(), "{way}: still open");
+    sent
+}
+
+/// Every way a question ends lowers the window once, by the next logic
+/// pass, and a later show does not raise it. "Quit anyway" asks the close
+/// (the process ends; its level is not read).
+#[test]
+fn the_level_is_normal_again_after_every_way_the_question_ends() {
+    let ways = [
+        "button",
+        "escape",
+        "beside",
+        "hide",
+        "hand-over",
+        "hand-over, no context",
+    ];
+    for way in ways {
+        let mut run = reading();
+        assert_eq!(levels(&run.quit(Some(true))), [RAISE], "{way}");
+        let mut sent = end_question(&mut run, way);
+        sent.extend(logic(&run.ctx, &mut run.app, Some(true), false));
+        assert_eq!(levels(&sent), [FALL], "{way}: {sent:?}");
+        let app = &mut run.app;
+        let output = run
+            .ctx
+            .run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+                app.on_logic(ctx, rig_pass());
+                app.show_window(ctx);
+            });
+        let shown = output.viewport_commands.get(&ViewportId::ROOT);
+        let shown = shown.cloned().unwrap_or_default();
+        assert!(brought_forward(&shown), "{way}: {shown:?}");
+        let mut later = levels(&shown);
+        later.extend(levels(&logic(&run.ctx, &mut run.app, Some(true), false)));
+        assert_eq!(later, [], "{way}");
+    }
+    let mut run = reading();
+    run.quit(Some(true));
+    let sent = quit_anyway(&run.ctx, &mut run.app, rig_now());
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+}
+
+/// Only the quit question raises: the tray's Open and Settings, a reopen,
+/// a show nobody asked for and a tray Quit with no reader (it quits) send
+/// no level.
+#[test]
+fn no_other_show_raises_the_window() {
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    let mut sent = Vec::new();
+    for event in [TrayEvent::Open, TrayEvent::Settings] {
+        logic(&run.ctx, &mut run.app, Some(true), true);
+        assert!(run.app.hidden, "{event:?}: the premise");
+        run.record.borrow_mut().queued.push(event);
+        let shown = logic(&run.ctx, &mut run.app, Some(false), false);
+        assert!(brought_forward(&shown), "{event:?}: {shown:?}");
+        sent.extend(shown);
+    }
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    let opened = opened_again_on(&mut run.app);
+    opened.send(()).expect("the receiver");
+    sent.extend(logic(&run.ctx, &mut run.app, Some(false), false));
+    let app = &mut run.app;
+    let output = run
+        .ctx
+        .run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+            app.on_logic(ctx, rig_pass());
+            app.show_unasked(ctx);
+        });
+    sent.extend(
+        output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default(),
+    );
+    let quit = run.quit(Some(true));
+    assert!(quit.contains(&ViewportCommand::Close), "{quit:?}");
+    sent.extend(quit);
+    sent.extend(logic(&run.ctx, &mut run.app, Some(true), false));
+    assert_eq!(levels(&sent), [], "{sent:?}");
+}
+
+/// With a reader counted, a show with no quit question raises nothing: the
+/// tray's Open and Settings, a reopen and a show nobody asked for, each from
+/// a window hidden to the tray, and the logic pass after each.
+#[test]
+fn shows_with_a_reader_and_no_question_send_no_level() {
+    let mut run = reading();
+    for way in ["open", "settings", "reopen", "unasked"] {
+        logic(&run.ctx, &mut run.app, Some(true), true);
+        assert!(run.app.hidden && run.app.quit_question.is_none(), "{way}");
+        let shown = match way {
+            "open" | "settings" => {
+                let event = if way == "open" {
+                    TrayEvent::Open
+                } else {
+                    TrayEvent::Settings
+                };
+                run.record.borrow_mut().queued.push(event);
+                logic(&run.ctx, &mut run.app, Some(false), false)
+            }
+            "reopen" => {
+                let opened = opened_again_on(&mut run.app);
+                opened.send(()).expect("the receiver");
+                logic(&run.ctx, &mut run.app, Some(false), false)
+            }
+            _ => {
+                let app = &mut run.app;
+                let input = input(Some(false), false, Vec::new());
+                let output = run.ctx.run_logic(&input, |ctx| {
+                    app.on_logic(ctx, rig_pass());
+                    app.show_unasked(ctx);
+                });
+                let sent = output.viewport_commands.get(&ViewportId::ROOT);
+                sent.cloned().unwrap_or_default()
+            }
+        };
+        assert!(
+            shown.contains(&ViewportCommand::Visible(true)),
+            "{way}: {shown:?}"
+        );
+        assert!(!run.app.hidden, "{way}: not shown");
+        assert_eq!(levels(&shown), [], "{way}: {shown:?}");
+        let after = logic(&run.ctx, &mut run.app, Some(true), false);
+        assert_eq!(levels(&after), [], "{way}: after: {after:?}");
+    }
+    assert_eq!(run.app.keeper.view().readers, ReaderCount::Known(1));
+}
+
+/// A reopen while the question stands brings the window forward and keeps
+/// its level: no level is asked in that pass or the next.
+#[test]
+fn a_reopen_with_the_question_up_sends_no_level() {
+    let mut run = reading();
+    assert_eq!(levels(&run.quit(Some(true))), [RAISE]);
+    let opened = opened_again_on(&mut run.app);
+    opened.send(()).expect("the receiver");
+    let sent = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert!(brought_forward(&sent), "{sent:?}");
+    assert_eq!(levels(&sent), [], "{sent:?}");
+    let next = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(levels(&next), [], "{next:?}");
+    assert!(run.app.raised && run.app.quit_question.is_some());
+}
+
+/// A minimised window is not hidden by Garim: the question keeps it raised.
+#[test]
+fn minimising_with_the_question_up_keeps_the_level() {
+    let mut run = reading();
+    assert_eq!(levels(&run.quit(Some(true))), [RAISE]);
+    let mut sent = logic(&run.ctx, &mut run.app, Some(false), false);
+    sent.extend(full(&run.ctx, &mut run.app, Some(false), false));
+    sent.extend(logic(&run.ctx, &mut run.app, Some(false), false));
+    assert_eq!(levels(&sent), [], "{sent:?}");
+    assert!(run.app.raised && run.app.quit_question.is_some());
+}
+
 /// The dialog is drawn over the main view and moves nothing: a bare-face
 /// strip that cannot be closed stays in the tree beside it.
 #[test]
@@ -3044,6 +4009,65 @@ fn the_confirmation_dialog_is_named_by_its_title_and_described_by_its_sentence()
     let body = app.strings.label(settings_view::CONFIRM_BODY_ID);
     assert_eq!(dialog.label(), Some(title.as_str()));
     assert_eq!(dialog.description(), Some(body.as_str()));
+}
+
+/// Where "show as is" is replaced while the window is not shown (Windows),
+/// the confirmation's one sentence, drawn and describing the dialog, is the
+/// message that says so; elsewhere it is the body alone. On Windows, in
+/// both languages, the longer sentence lies inside the dialog, and the
+/// dialog inside the window.
+#[test]
+fn the_confirmation_s_sentence_is_the_windows_one_where_show_as_is_needs_the_window_shown() {
+    assert_eq!(
+        confirm_body_id(System::Windows),
+        settings_view::CONFIRM_BODY_NOT_SHOWN_ID
+    );
+    for system in [System::Macos, System::Linux] {
+        assert_eq!(confirm_body_id(system), settings_view::CONFIRM_BODY_ID);
+    }
+    let window = egui::Rect::from_min_size(
+        Pos2::ZERO,
+        vec2(tokens::size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT),
+    );
+    for (system, id) in [
+        (System::Windows, settings_view::CONFIRM_BODY_NOT_SHOWN_ID),
+        (System::Macos, settings_view::CONFIRM_BODY_ID),
+    ] {
+        for locale in [Locale::En, Locale::Ko] {
+            let (ctx, mut app) = on_settings_settled(system);
+            app.strings = Strings::for_system(locale, system);
+            let tree = open_confirmation(&ctx, &mut app);
+            let sentence = app.strings.label(id);
+            let dialog = tree.of_role(Role::Dialog).expect("no dialog node");
+            assert_eq!(
+                dialog.description(),
+                Some(sentence.as_str()),
+                "{system:?} {locale:?}"
+            );
+            let drawn = tree
+                .nodes
+                .iter()
+                .find(|node| node.role() != Role::Dialog && shows(node, &sentence))
+                .expect("the sentence is not drawn");
+            // The Dialog node carries no bounds: the dialog's area is its
+            // fill, the first rect of that colour painted over the scrim.
+            let fill = ctx.style_of(egui::Theme::Light).visuals.window_fill();
+            let scrim = scrim_at(&tree).expect("no scrim");
+            let dialog =
+                every_shape(&tree)
+                    .into_iter()
+                    .skip(scrim + 1)
+                    .find_map(|shape| match shape {
+                        egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+                        _ => None,
+                    });
+            let dialog = dialog.expect("no dialog fill");
+            let drawn = bounds(drawn);
+            let at = format!("{system:?} {locale:?}: {drawn:?} in {dialog:?}");
+            assert!(dialog.contains_rect(drawn), "{at}");
+            assert!(window.contains_rect(dialog), "{at}");
+        }
+    }
 }
 
 /// The colour each section of a painted text is drawn in, as epaint
@@ -5337,6 +6361,53 @@ fn a_sub_screen_repaints_fast_only_while_an_application_reads() {
     pass_of(&ctx, &mut app);
     assert!(!asked(&seen, REPAINT), "a fast repaint with no reader");
     assert!(asked(&seen, TRAY_POLL), "no repaint asked for");
+}
+
+/// `Preview::pass_with` with `count_shown` false takes no picture, though
+/// one is ready: the next pass counted shown takes it. That last step is
+/// what makes the "no picture" mean something (with none ready it would
+/// hold anyway), and a pass not counted shown that cleared the picture
+/// would fail there.
+#[test]
+fn a_pass_not_counted_shown_takes_no_picture_and_the_next_shown_pass_takes_it() {
+    let mut run = reading();
+    // Forgets whatever the rig's own first pass left with the reader; with
+    // `None` the keeper is not told the window is not shown.
+    run.app.preview.idle(&run.app.keeper, None);
+    pass_of(&run.ctx, &mut run.app);
+    assert_eq!(
+        run.app.preview.picture_policy(),
+        None,
+        "premise: no picture before a frame is delivered"
+    );
+    let composed = |view: &crate::keeper::LoopView| view.status.map_or(0, |s| s.composed_frames);
+    let before = composed(&run.app.keeper.view());
+    run.deliver(300);
+    // The preview is offered a frame before the status counts it, so a
+    // picture is ready once the count has grown.
+    let done = run
+        .app
+        .keeper
+        .wait_for_view(|view| composed(view) > before, 50);
+    assert!(done.is_some(), "premise: a frame was composed");
+    // The rig's clock, as `pass_of` dates its passes: the real time the wait
+    // took would count as a gap over `STALE_AFTER`, which clears the picture.
+    run.app
+        .preview
+        .pass_with(&run.ctx, &run.app.keeper, now(), false, |_| false);
+    assert_eq!(
+        run.app.preview.picture_policy(),
+        None,
+        "a pass not counted shown took the picture"
+    );
+    run.app
+        .preview
+        .pass_with(&run.ctx, &run.app.keeper, now(), true, |_| false);
+    assert!(
+        run.app.preview.picture_policy().is_some(),
+        "premise: a picture was ready for the pass not counted shown \
+         (or that pass's settling told the reader to stop)"
+    );
 }
 
 #[test]
@@ -8515,7 +9586,7 @@ fn the_maker_screen_shows_the_name_the_nickname_the_line_and_three_addresses() {
 
 /// A frozen list of `about.ftl` messages, each of which must be drawn
 /// somewhere.
-const DRAWN_ABOUT: [&str; 18] = [
+const DRAWN_ABOUT: [&str; 19] = [
     "about-author",
     "about-author-name",
     "about-author-line",
@@ -8530,6 +9601,7 @@ const DRAWN_ABOUT: [&str; 18] = [
     "about-update-latest",
     "about-update-newer",
     "about-update-failed",
+    "about-update-cannot-read",
     "about-update-releases",
     "about-licences",
     "about-licences-note",
@@ -8602,6 +9674,9 @@ fn every_info_tree(system: System, locale: Locale) -> Vec<Tree> {
             trees.push(pass_of(&ctx, &mut app));
         }
     }
+    let unreadable = UpdateState::Failed(FailureKind::TooOldToRead);
+    let (ctx, mut app, _) = version_updating(system, locale, unreadable);
+    trees.push(pass_of(&ctx, &mut app));
     trees
 }
 
@@ -9563,11 +10638,19 @@ struct Scripted {
     starts: Arc<AtomicU64>,
     /// The answer of the last [`Step::Asked`].
     access: Option<Access>,
+    /// Whether the keeper is answered the reader count, as a source with
+    /// reader demand answers it: a new reader then starts a loop.
+    counted: bool,
 }
 
 impl LoopSource for Scripted {
     fn access(&self) -> Option<Access> {
         self.access
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        self.counted
+            .then(|| *self.loops.count.lock().expect("the count"))
     }
 
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
@@ -9609,6 +10692,17 @@ fn scripted_with(
     settings: pipeline::Settings,
     reopens: Option<Reopens>,
 ) -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
+    scripted_on(system, settings, reopens, false)
+}
+
+/// As [`scripted_with`]; `counted`: the source answers the keeper its
+/// reader count ([`Scripted::counted`]).
+fn scripted_on(
+    system: System,
+    settings: pipeline::Settings,
+    reopens: Option<Reopens>,
+    counted: bool,
+) -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
     let (steps, script) = std::sync::mpsc::channel();
     let starts = Arc::new(AtomicU64::new(0));
     let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
@@ -9630,6 +10724,7 @@ fn scripted_with(
         loops,
         starts: Arc::clone(&starts),
         access: None,
+        counted,
     });
     let keeper = spawn(source, settings);
     let strings = Strings::for_system(Locale::En, system);
@@ -10410,6 +11505,103 @@ fn unseen_facts_carry_a_camera_whose_pictures_have_no_crop() {
     assert_eq!(shown.sentence.id(), "state-badge-check-camera");
 }
 
+// A camera that answers only timeouts, with no error standing.
+
+/// A shown [`Scripted`] app whose loop can reopen its camera and has sent
+/// frames; then its camera answers `timeouts` capture timeouts in a row,
+/// published one at a time and each awaited (the rig's own capture timeout
+/// is 30 s, so none comes but these), and, when there is one, until the
+/// last composed frame is the neutral one.
+fn silent_camera(timeouts: u64) -> Reopenable {
+    let (sender, causes) = std::sync::mpsc::channel();
+    let reopening = Arc::new(AtomicBool::new(false));
+    let reopens = Reopens {
+        causes: sender,
+        reopening: Arc::clone(&reopening),
+    };
+    let (mut run, steps, starts) = scripted_with(System::Macos, settings(), Some(reopens));
+    steps.send(Step::Start).expect("sent");
+    show(&mut run);
+    await_running(&run);
+    let millis = deliver_until(&run, 300, |published| {
+        published.is_some_and(|policy| policy != PolicyOutput::Neutral)
+    });
+    for next in 1..=timeouts {
+        run.fail_capture(CaptureErrorKind::Timeout);
+        await_view(&run, |view| {
+            view.status
+                .is_some_and(|status| status.capture_silent_run == next)
+        });
+    }
+    if timeouts > 0 {
+        await_view(&run, |view| {
+            view.status
+                .is_some_and(|status| matches!(status.composed, None | Some(PolicyOutput::Neutral)))
+        });
+    }
+    Reopenable {
+        run,
+        _steps: steps,
+        starts,
+        causes,
+        reopening,
+        millis,
+    }
+}
+
+#[test]
+fn a_silent_camera_offers_try_again_and_a_press_asks_one_reopen() {
+    let mut rig = silent_camera(crate::pipeline::SILENT_RUN);
+    let tree = pass_run(&mut rig.run);
+    let strip = rig.run.app.strings.label("state-strip-camera-silent");
+    assert!(badge_is(&rig.run, &tree, "state-badge-check-camera"));
+    assert!(tree.texts().contains(&strip), "not the silent sentence");
+    click_try_again(&mut rig.run);
+    rig.await_user_reopen();
+    assert!(rig.run.app.keeper.wait_for_turn(GUARD));
+    assert!(rig.causes.try_recv().is_err(), "one click, a second reopen");
+    let view = rig.run.app.keeper.view();
+    assert_eq!(view.phase, crate::keeper::Phase::Running);
+    assert_eq!(rig.starts.load(Ordering::SeqCst), 1);
+    // Frames come: the run ends and the row leaves.
+    rig.deliver_until_answered();
+    let tree = rig.pictured();
+    assert!(try_again_at(&tree, &rig.run.app.strings).is_none());
+    assert!(!badge_is(&rig.run, &tree, "state-badge-check-camera"));
+}
+
+/// The hidden-window path, with the scripted source's one known reader.
+#[test]
+fn a_silent_camera_under_a_reader_gives_the_tray_its_dot_while_hidden() {
+    let mut rig = silent_camera(crate::pipeline::SILENT_RUN);
+    assert_eq!(rig.run.app.keeper.view().readers, ReaderCount::Known(1));
+    let facts = rig
+        .run
+        .app
+        .preview
+        .unseen_facts(&rig.run.app.keeper, rig_now());
+    assert!(facts.camera_unavailable && facts.camera_silent, "{facts:?}");
+    let shown = crate::view_model::tray::tray_view(&facts, false, None);
+    assert_eq!(shown.glyph, Glyph::MaskWithDot);
+    assert_eq!(shown.sentence.id(), "state-badge-check-camera");
+}
+
+/// Today's rule beside the new one: a loop whose camera sends frames draws
+/// no button, and a press that reaches it all the same is used up.
+#[test]
+fn a_press_on_a_loop_with_frames_coming_asks_no_reopen() {
+    let mut rig = silent_camera(0);
+    let tree = pass_run(&mut rig.run);
+    assert!(try_again_at(&tree, &rig.run.app.strings).is_none());
+    rig.run.app.keeper.retry(RetryCause::User);
+    assert!(rig.run.app.keeper.wait_for_turn(GUARD));
+    assert!(rig.run.app.keeper.wait_for_turn(GUARD));
+    assert!(
+        rig.causes.try_recv().is_err(),
+        "a healthy loop was reopened"
+    );
+}
+
 // 준비 중 while the system's camera-access prompt is up.
 
 /// A shown [`Scripted`] app on macOS whose first start was left pending by
@@ -10624,6 +11816,571 @@ fn under_the_quit_question_the_settings_button_opens_nothing() {
     assert!(asked.borrow().is_empty(), "opened under the dialog");
 }
 
+// 카메라 설정 열기 on the permission panel (Windows), and the return from
+// the settings page.
+
+/// A shown app on Windows whose first start was refused camera access (no
+/// access question there: the start fails with a permission error), so the
+/// permission panel stands; the sender of its steps, its start count (one)
+/// and what a fresh recording opener records. The source answers its reader
+/// count, as Windows' does, so a test can bring a reader's start; the count
+/// is a known zero before the window is shown: the rig's default is a known
+/// reader, for whom a hide would start a loop and put one start more into
+/// every count.
+fn refused_on_windows() -> (
+    Reading,
+    std::sync::mpsc::Sender<Step>,
+    Arc<AtomicU64>,
+    Asked,
+) {
+    refused_on_windows_with(None)
+}
+
+/// As [`refused_on_windows`], with loops whose `reopen` and `reopening` are
+/// wired to `reopens` when given.
+fn refused_on_windows_with(
+    reopens: Option<Reopens>,
+) -> (
+    Reading,
+    std::sync::mpsc::Sender<Step>,
+    Arc<AtomicU64>,
+    Asked,
+) {
+    let (mut run, steps, starts) = scripted_on(System::Windows, settings(), reopens, true);
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Permission))
+        .expect("sent");
+    show(&mut run);
+    await_failure(&run);
+    let asked = opener_on(&mut run.app);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_some(), "no panel");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    (run, steps, starts, asked)
+}
+
+#[test]
+fn on_windows_pressing_the_settings_button_opens_the_camera_page_once() {
+    let (mut run, _steps, _starts, asked) = refused_on_windows();
+    let tree = pass_run(&mut run);
+    let at = settings_button_at(&tree, &run.app).expect("no button");
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert_eq!(*asked.borrow(), [Address::CameraSettings], "click");
+    for pressed in [Key::Enter, Key::Space] {
+        let (mut run, _steps, _starts, asked) = refused_on_windows();
+        let name = settings_button_name(&run.app);
+        tab_to(&run.ctx, &mut run.app, &name);
+        assert!(asked.borrow().is_empty(), "{pressed:?}: asked by Tab");
+        frame(&run.ctx, key(pressed), |ui| run.app.both(ui));
+        assert_eq!(*asked.borrow(), [Address::CameraSettings], "{pressed:?}");
+    }
+}
+
+#[test]
+fn on_windows_under_the_quit_question_the_settings_button_opens_nothing() {
+    let (mut run, _steps, _starts, asked) = refused_on_windows();
+    let tree = pass_run(&mut run);
+    let at = settings_button_at(&tree, &run.app).expect("no button");
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.app.quit_question = Some(question(String::new(), true));
+    frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
+    assert!(asked.borrow().is_empty(), "opened under the dialog");
+}
+
+/// Presses 카메라 설정 열기, which must be drawn, with a click.
+fn press_settings(run: &mut Reading) {
+    let tree = pass_run(run);
+    let at = settings_button_at(&tree, &run.app).expect("no button");
+    click(&run.ctx, at, |ui| run.app.both(ui));
+}
+
+/// A drawn pass of `run`'s shown window, which the system reports focused
+/// or not as `focused`.
+fn pass_with_focus(run: &mut Reading, focused: Option<bool>) {
+    pass_with_focus_and(run, focused, Vec::new());
+}
+
+/// [`pass_with_focus`] with `events`.
+fn pass_with_focus_and(run: &mut Reading, focused: Option<bool>, events: Vec<Event>) {
+    let input = input_focused(Some(true), false, focused, events);
+    let mut output = run.ctx.run_ui(input, |ui| run.app.both(ui));
+    output.textures_delta.clear();
+}
+
+/// The `n`th start, which must have begun, is refused camera access: waits
+/// until the keeper has the failure and took a turn.
+fn refuse_start(run: &Reading, steps: &std::sync::mpsc::Sender<Step>, starts: &AtomicU64, n: u64) {
+    await_start(run, starts, n);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Permission))
+        .expect("sent");
+    await_failure(run);
+}
+
+/// The keeper took one more turn and the count is still `n`. The count is
+/// asserted first: a start that began waits for its step, so the turn does
+/// not end and the count is the clearer failure.
+fn no_more_starts(run: &Reading, starts: &AtomicU64, n: u64) {
+    let turned = run.app.keeper.wait_for_turn(GUARD);
+    assert_eq!(starts.load(Ordering::SeqCst), n);
+    assert!(turned);
+}
+
+#[test]
+fn on_windows_the_return_from_the_settings_page_starts_the_camera_once() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    press_settings(&mut run);
+    assert_eq!(*asked.borrow(), [Address::CameraSettings]);
+    pass_with_focus(&mut run, Some(false));
+    no_more_starts(&run, &starts, 1);
+    pass_with_focus(&mut run, Some(true));
+    await_start(&run, &starts, 2);
+    steps.send(Step::Start).expect("sent");
+    await_running(&run);
+    let tree = pass_run(&mut run);
+    assert!(
+        settings_button_at(&tree, &run.app).is_none(),
+        "the panel stayed"
+    );
+    for _ in 0..3 {
+        pass_with_focus(&mut run, Some(true));
+    }
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn a_loss_of_focus_seen_only_by_logic_passes_still_counts_as_leaving() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    focused_logic(&run.ctx, &mut run.app, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn a_second_press_before_leaving_still_gives_one_retry() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    press_settings(&mut run);
+    press_settings(&mut run);
+    assert_eq!(asked.borrow().len(), 2);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn a_key_press_after_the_return_opens_the_page_and_arms() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    let name = settings_button_name(&run.app);
+    tab_to(&run.ctx, &mut run.app, &name);
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert_eq!(asked.borrow().len(), 2);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 3);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 3);
+}
+
+/// While the user is away, a reader's start runs and is refused: the pass
+/// drawn while it runs shows no panel, and the trip waits for its end.
+#[test]
+fn a_start_in_flight_while_away_keeps_the_trip() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.readers(ReaderCount::Known(1));
+    await_start(&run, &starts, 2);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_none(), "a panel");
+    steps
+        .send(Step::Fail(CaptureErrorKind::Permission))
+        .expect("sent");
+    await_failure(&run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 3);
+    no_more_starts(&run, &starts, 3);
+}
+
+/// A press, the user away, and the pointer over the button: the opener has
+/// one address, the button's centre is returned.
+fn away_over_the_button(run: &mut Reading) -> Pos2 {
+    let tree = pass_run(run);
+    let at = settings_button_at(&tree, &run.app).expect("no button");
+    press_settings(run);
+    pass_with_focus(run, Some(false));
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    at
+}
+
+/// The click that brings the window back lands on the button and is
+/// released before the start the return asked for has begun: the button
+/// is still drawn, so it opens the page again and arms.
+#[test]
+fn a_returning_click_released_before_the_start_begins_opens_the_page_again() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    let at = away_over_the_button(&mut run);
+    // The keeper's every turn asks the count first: held, no start begins.
+    let count = Arc::clone(&run.count);
+    let held = count.lock().expect("the count");
+    pass_with_focus_and(&mut run, Some(true), vec![primary(at, true)]);
+    pass_with_focus_and(&mut run, Some(true), vec![primary(at, false)]);
+    drop(held);
+    assert_eq!(asked.borrow().len(), 2);
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 3);
+    no_more_starts(&run, &starts, 3);
+}
+
+/// The same click released after the start has begun: no button is drawn,
+/// so it presses nothing.
+#[test]
+fn a_returning_click_released_while_the_start_runs_presses_nothing() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    let at = away_over_the_button(&mut run);
+    pass_with_focus_and(&mut run, Some(true), vec![primary(at, true)]);
+    await_start(&run, &starts, 2);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_none(), "a button");
+    pass_with_focus_and(&mut run, Some(true), vec![primary(at, false)]);
+    assert_eq!(asked.borrow().len(), 1);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Permission))
+        .expect("sent");
+    await_failure(&run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn a_press_without_a_loss_of_focus_starts_nothing() {
+    let (mut run, _steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    for _ in 0..3 {
+        pass_with_focus(&mut run, Some(true));
+    }
+    no_more_starts(&run, &starts, 1);
+    pass_with_focus(&mut run, None);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 1);
+}
+
+#[test]
+fn a_loss_and_return_of_focus_without_a_press_starts_nothing() {
+    let (mut run, _steps, starts, _asked) = refused_on_windows();
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 1);
+}
+
+/// A hide and a show after a press: the show's own demand starts once, and
+/// the return after it sends nothing more.
+#[test]
+fn a_press_then_hide_and_show_starts_once() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden, "the close did not hide");
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    logic(&run.ctx, &mut run.app, Some(true), false);
+    assert!(!run.app.hidden);
+    pass_run(&mut run);
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn a_press_then_minimise_and_restore_starts_once() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    logic(&run.ctx, &mut run.app, Some(false), false);
+    pass_run(&mut run);
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+/// The close request and the tray's Open handled in one logic pass: only
+/// the reset inside the hide sees it.
+#[test]
+fn a_close_and_an_open_in_one_pass_drop_the_trip() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(!run.app.hidden);
+    pass_run(&mut run);
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+/// Away, another row is drawn (a reader's start found no camera), then the
+/// panel comes back (a new reader's start refused): the return sends
+/// nothing. Away, the Settings screen is drawn and left: the same.
+#[test]
+fn a_return_over_another_row_or_screen_sends_nothing() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.readers(ReaderCount::Known(1));
+    await_start(&run, &starts, 2);
+    steps
+        .send(Step::Fail(CaptureErrorKind::NoCamera))
+        .expect("sent");
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_none(), "the panel");
+    run.readers(ReaderCount::Known(0));
+    run.readers(ReaderCount::Known(1));
+    refuse_start(&run, &steps, &starts, 3);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 3);
+
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_run(&mut run);
+    run.app.set_screen(&run.ctx, Screen::Main);
+    pass_run(&mut run);
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn opening_the_picker_while_away_keeps_the_trip() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    pass_run(&mut run);
+    assert_eq!(run.app.screen, Screen::Picker);
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+/// The picker draws the same preview block, the panel and its button
+/// included: a press there arms the trip as on the main screen, and the
+/// return over the picker's panel sends the one retry.
+#[test]
+fn on_windows_a_press_on_the_picker_retries_on_the_return() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    press_settings(&mut run);
+    assert_eq!(run.app.screen, Screen::Picker);
+    assert_eq!(*asked.borrow(), [Address::CameraSettings]);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+/// Away, a reader's start runs and the Settings screen is drawn during it:
+/// the trip is dropped there, so the return after that start's refusal and
+/// the window's own start sends nothing.
+#[test]
+fn a_start_in_flight_on_another_screen_drops_the_trip() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.readers(ReaderCount::Known(1));
+    await_start(&run, &starts, 2);
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_run(&mut run);
+    // The reader leaves while the start runs (the keeper's turn is inside
+    // it, so the count is set without waiting for the view): nothing starts
+    // while Settings shows, and the main screen's return starts once.
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Permission))
+        .expect("sent");
+    await_failure(&run);
+    run.app.set_screen(&run.ctx, Screen::Main);
+    pass_run(&mut run);
+    refuse_start(&run, &steps, &starts, 3);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 3);
+}
+
+/// Loops whose reopen records its causes; the causes.
+fn recorded_reopens() -> (Reopens, std::sync::mpsc::Receiver<RetryCause>) {
+    let (sender, causes) = std::sync::mpsc::channel();
+    let reopens = Reopens {
+        causes: sender,
+        reopening: Arc::new(AtomicBool::new(false)),
+    };
+    (reopens, causes)
+}
+
+/// How many reopens for a permission answer `causes` holds now, taken.
+fn permission_reopens(causes: &std::sync::mpsc::Receiver<RetryCause>) -> usize {
+    causes
+        .try_iter()
+        .filter(|cause| *cause == RetryCause::Permission)
+        .count()
+}
+
+/// A reader's start, the second, is answered with a loop, which then
+/// sends frames that are not the neutral one.
+fn reader_loop_with_frames(
+    run: &Reading,
+    steps: &std::sync::mpsc::Sender<Step>,
+    starts: &AtomicU64,
+) {
+    run.readers(ReaderCount::Known(1));
+    await_start(run, starts, 2);
+    steps.send(Step::Start).expect("sent");
+    await_running(run);
+    deliver_until(run, 300, |published| {
+        published.is_some_and(|policy| policy != PolicyOutput::Neutral)
+    });
+}
+
+/// The running loop's capture is refused camera access, as a refused reopen
+/// is; waits until that error stands with nothing or the neutral frame
+/// composed, which the permission panel over a running loop needs.
+fn refuse_capture(run: &Reading) {
+    let kind = CaptureErrorKind::Permission;
+    run.fail_capture(kind);
+    await_view(run, |view| {
+        view.status.is_some_and(|status| {
+            status.capture_standing == Some(kind)
+                && matches!(status.composed, None | Some(PolicyOutput::Neutral))
+        })
+    });
+}
+
+/// Away, a reader's start ends with a loop whose picture is drawn: the trip
+/// is dropped, so when that loop later stands on a refused reopen and the
+/// panel is drawn, the return sends nothing.
+#[test]
+fn a_start_in_flight_that_ends_with_a_loop_drops_the_trip() {
+    let (reopens, causes) = recorded_reopens();
+    let (mut run, steps, starts, _asked) = refused_on_windows_with(Some(reopens));
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    reader_loop_with_frames(&run, &steps, &starts);
+    pass_with_focus(&mut run, Some(false));
+    refuse_capture(&run);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_some(), "no panel");
+    pass_with_focus(&mut run, Some(true));
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(permission_reopens(&causes), 0);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+}
+
+/// Nothing is sent while the quit question is open; its answer closes it
+/// and the next focused pass over the panel sends the one retry.
+#[test]
+fn a_return_under_the_quit_question_waits_for_its_answer() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.app.quit_question = Some(question(String::new(), true));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 1);
+    run.app.quit_question = None;
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn still_refused_after_the_return_shows_the_panel_and_sends_no_more() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_some(), "no panel");
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 3);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 3);
+}
+
+/// Scripted only: on Windows a running loop stands on a permission error
+/// only after a reopen of its camera was refused. The return asks that
+/// loop to reopen once, and starts nothing.
+#[test]
+fn a_running_loop_on_a_permission_error_reopens_once_on_the_return() {
+    let (reopens, causes) = recorded_reopens();
+    let (mut run, steps, starts, _asked) = refused_on_windows_with(Some(reopens));
+    reader_loop_with_frames(&run, &steps, &starts);
+    refuse_capture(&run);
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(permission_reopens(&causes), 1);
+    for _ in 0..3 {
+        pass_with_focus(&mut run, Some(true));
+    }
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(permission_reopens(&causes), 0);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+}
+
+/// On macOS a grant needs a quit, so the press arms nothing and the return
+/// starts nothing.
+#[test]
+fn on_macos_the_return_from_the_settings_pane_starts_nothing() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    steps.send(Step::Asked(Access::Refused)).expect("sent");
+    show(&mut run);
+    await_view(&run, |view| {
+        view.access == Some(Access::Refused) && view.start_error.is_some()
+    });
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    let asked = opener_on(&mut run.app);
+    press_settings(&mut run);
+    assert_eq!(*asked.borrow(), [Address::CameraSettings]);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 1);
+}
+
 // The camera picker.
 
 /// A source that lists `entries` (the first as the default when there are
@@ -10786,6 +12543,56 @@ fn choosing_a_camera_tells_the_keeper_and_saves() {
     assert!(failed.is_some(), "no start");
     let choices = seen.choices.lock().expect("the choices").clone();
     assert_eq!(choices, [chosen_camera("b", "Cam")]);
+}
+
+/// A camera whose name is empty is offered under the window's word,
+/// chosen like any other, handed to the start with its own empty name,
+/// and read back from the file.
+#[test]
+fn a_camera_with_no_name_is_chosen_handed_to_the_start_and_read_back() {
+    let scratch = Scratch::new("camera-unnamed");
+    let cams = vec![("cam-0", "Desk"), ("cam-1", "")];
+    let (mut app, seen) = cams_app(cams, CameraChoice::Automatic, Some(scratch.file()));
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    let word = app.strings.label("settings-camera-unnamed");
+    assert_eq!(word, "Unnamed camera");
+    let at = camera_option_at(&ctx, &mut app, &word);
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.saved.camera, chosen_camera("cam-1", ""));
+    let tree = pass_of(&ctx, &mut app);
+    let combo = camera_combo(&tree, &app).expect("no camera select");
+    assert_eq!(combo.value(), Some(word.as_str()));
+    logic_at(&ctx, &mut app, Some(true), rig_now() + SAVE_AFTER);
+    assert_eq!(
+        crate::settings::load_camera(&scratch.file()),
+        chosen_camera("cam-1", "")
+    );
+    app.set_screen(&ctx, Screen::Main);
+    pass_of(&ctx, &mut app);
+    let failed = app
+        .keeper
+        .wait_for_view(|view| view.start_error.is_some(), 100);
+    assert!(failed.is_some(), "no start");
+    let choices = seen.choices.lock().expect("the choices").clone();
+    assert_eq!(choices, [chosen_camera("cam-1", "")]);
+}
+
+/// A camera chosen while it had no name, listed later with one, is not
+/// that choice: its row reads the word and "not connected".
+#[test]
+fn an_unnamed_choice_whose_camera_later_lists_a_name_reads_as_not_connected() {
+    let stored = chosen_camera("cam-1", "");
+    let cams = vec![("cam-0", "Desk"), ("cam-1", "Logi")];
+    let (mut app, _) = cams_app(cams, stored.clone(), None);
+    let ctx = themed();
+    let tree = settings_listed(&ctx, &mut app);
+    let combo = camera_combo(&tree, &app).expect("no camera select");
+    let absent = app
+        .strings
+        .with_camera_name("settings-camera-absent", "Unnamed camera");
+    assert_eq!(combo.value(), Some(absent.as_str()));
+    assert_eq!(app.saved.camera, stored);
 }
 
 #[test]
@@ -13016,6 +14823,10 @@ struct ScriptedAccess {
     requests: Rc<Cell<u32>>,
     answer_at_once: Rc<Cell<Option<Access>>>,
     wake: Rc<RefCell<Option<Wake>>>,
+    /// How often asking at a loop start was allowed.
+    allows: Rc<Cell<u32>>,
+    /// Run inside each allow, before it returns.
+    on_allow: Rc<RefCell<Option<Probe>>>,
 }
 
 impl ScriptedAccess {
@@ -13026,6 +14837,8 @@ impl ScriptedAccess {
             requests: Rc::default(),
             answer_at_once: Rc::default(),
             wake: Rc::default(),
+            allows: Rc::default(),
+            on_allow: Rc::default(),
         }
     }
 
@@ -13033,6 +14846,7 @@ impl ScriptedAccess {
     fn access(&self) -> CameraAccess {
         let (status, reads) = (Rc::clone(&self.status), Rc::clone(&self.reads));
         let asked = self.clone();
+        let allowed = self.clone();
         let kept = Rc::clone(&self.wake);
         CameraAccess {
             status: Box::new(move || {
@@ -13046,6 +14860,12 @@ impl ScriptedAccess {
                 }
             }),
             set_wake: Box::new(move |wake| *kept.borrow_mut() = Some(wake)),
+            allow_asking_at_start: Box::new(move || {
+                allowed.allows.set(allowed.allows.get() + 1);
+                if let Some(probe) = allowed.on_allow.borrow().as_ref() {
+                    probe();
+                }
+            }),
         }
     }
 
@@ -15279,7 +17099,7 @@ const FAILURE_KINDS: [FailureKind; 12] = [
 ];
 
 /// The messages of the row, the newer-version sentence aside.
-const UPDATE_IDS: [&str; 8] = [
+const UPDATE_IDS: [&str; 9] = [
     "about-update-check",
     "about-update-sentence",
     "about-update-sentence-automatic",
@@ -15287,6 +17107,7 @@ const UPDATE_IDS: [&str; 8] = [
     "about-update-checking",
     "about-update-latest",
     "about-update-failed",
+    "about-update-cannot-read",
     "about-update-releases",
 ];
 
@@ -15315,6 +17136,9 @@ fn result_text(app: &App, look: &UpdateState) -> Option<String> {
     let id = match look {
         UpdateState::Checking => "about-update-checking",
         UpdateState::UpToDate => "about-update-latest",
+        UpdateState::Failed(FailureKind::Format | FailureKind::TooOldToRead) => {
+            "about-update-cannot-read"
+        }
         UpdateState::Failed(_) => "about-update-failed",
         UpdateState::Newer { version, released } => {
             return Some(app.strings.update_newer(version, released));
@@ -15331,6 +17155,7 @@ fn every_result_text(app: &App) -> Vec<String> {
         UpdateState::UpToDate,
         newer(),
         UpdateState::Failed(FailureKind::Connect),
+        UpdateState::Failed(FailureKind::TooOldToRead),
     ];
     looks
         .iter()
@@ -15519,10 +17344,11 @@ fn the_update_strings_are_the_specifications() {
             "Could not check",
         ),
         (
-            "about-update-releases",
-            "릴리스 페이지 열기",
-            "Open the releases page",
+            "about-update-cannot-read",
+            "이 가림은 업데이트 정보를 읽기에는 너무 오래됐어요. 릴리스 페이지를 확인해 주세요.",
+            "This Garim is too old to read the update details. See the releases page.",
         ),
+        ("about-update-releases", "릴리스 페이지", "Releases page"),
     ];
     for (id, ko, en) in pairs {
         assert_eq!(korean.label(id), ko, "{id}");
@@ -15817,6 +17643,140 @@ fn each_result_shows_its_line() {
             let newer_text = result_text(&app, &newer()).expect("a line");
             assert!(newer_text.contains("0.2.0") && newer_text.contains("2026-12-31"));
         }
+    }
+}
+
+/// Whether a check that failed for `kind` read a file a key verified and
+/// this version cannot read.
+fn unreadable(kind: FailureKind) -> bool {
+    matches!(kind, FailureKind::Format | FailureKind::TooOldToRead)
+}
+
+/// The two failures only the reader's verified half returns have their own
+/// sentence; every other failure says "could not check".
+#[test]
+fn only_a_verified_unreadable_file_gets_the_cannot_read_look() {
+    for locale in [Locale::En, Locale::Ko] {
+        for system in SYSTEMS {
+            for kind in FAILURE_KINDS {
+                let state = UpdateState::Failed(kind);
+                let (ctx, mut app, _) = version_updating(system, locale, state);
+                let tree = pass_of(&ctx, &mut app);
+                let cannot = app.strings.label("about-update-cannot-read");
+                let failed = app.strings.label("about-update-failed");
+                let (shown, absent) = if unreadable(kind) {
+                    (cannot, failed)
+                } else {
+                    (failed, cannot)
+                };
+                let case = format!("{locale:?} {system:?} {kind:?}");
+                assert_eq!(lines_showing(&tree, &shown).len(), 1, "{case}");
+                assert!(!tree.texts().contains(&absent), "{case}");
+            }
+        }
+    }
+}
+
+/// Whether `tree` paints the releases row as `system` draws it: a link
+/// described by the address on macOS and Windows, the plain address on
+/// Linux.
+fn releases_row_painted(tree: &Tree, app: &App, system: System) -> bool {
+    let name = app.strings.label("about-update-releases");
+    if system == System::Linux {
+        showing(tree, info_view::RELEASES_SHOWN).is_some()
+    } else {
+        node_of(tree, Role::Link, &name)
+            .is_some_and(|(_, link)| link.description() == Some(info_view::RELEASES_SHOWN))
+    }
+}
+
+/// The file cannot be read here, so the page is the way to a newer
+/// version; after any other failure nothing says one exists.
+#[test]
+fn the_releases_row_stands_under_the_cannot_read_line_and_under_no_other_failure() {
+    for system in SYSTEMS {
+        for kind in FAILURE_KINDS {
+            let state = UpdateState::Failed(kind);
+            let (ctx, mut app, _) = version_updating(system, Locale::En, state);
+            let tree = pass_of(&ctx, &mut app);
+            let case = format!("{system:?} {kind:?}");
+            assert_eq!(
+                releases_row_painted(&tree, &app, system),
+                unreadable(kind),
+                "{case}"
+            );
+            assert!(install_button(&tree, &app).is_none(), "{case}");
+        }
+    }
+}
+
+/// A version found earlier in the run stays offered through a check that
+/// could not read the file: the offered line, 지금 설치 and the releases
+/// row as for `Offered`, and not the cannot-read sentence.
+#[test]
+fn an_install_state_keeps_its_own_line_over_the_cannot_read_look() {
+    for locale in [Locale::En, Locale::Ko] {
+        let offered = InstallShown::Offered(newer_version());
+        let unreadable = UpdateState::Failed(FailureKind::TooOldToRead);
+        let (ctx, mut app, _) = version_under(locale, unreadable, offered, UpdateNote::Pressed);
+        let tree = pass_of(&ctx, &mut app);
+        let line = install_text(&app, offered, UpdateNote::Pressed);
+        assert_eq!(lines_showing(&tree, &line).len(), 1, "{locale:?}");
+        assert!(install_button(&tree, &app).is_some(), "{locale:?}");
+        let cannot = app.strings.label("about-update-cannot-read");
+        assert!(!tree.texts().contains(&cannot), "{locale:?}");
+        assert!(
+            releases_row_painted(&tree, &app, System::Macos),
+            "{locale:?}"
+        );
+    }
+}
+
+/// The line is this run's last check's: a later end replaces it, and the
+/// releases row follows the new look.
+#[test]
+fn a_later_check_replaces_the_cannot_read_line() {
+    for system in SYSTEMS {
+        let unreadable = UpdateState::Failed(FailureKind::TooOldToRead);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, unreadable);
+        let cannot = app.strings.label("about-update-cannot-read");
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(lines_showing(&tree, &cannot).len(), 1, "{system:?}");
+        assert!(releases_row_painted(&tree, &app, system), "{system:?}");
+        click_check(&ctx, &mut app);
+        script.set(UpdateState::UpToDate);
+        let tree = pass_of(&ctx, &mut app);
+        let latest = app.strings.label("about-update-latest");
+        assert_eq!(lines_showing(&tree, &latest).len(), 1, "{system:?}");
+        assert!(!tree.texts().contains(&cannot), "{system:?}");
+        assert!(!releases_row_painted(&tree, &app, system), "{system:?}");
+        script.set(newer());
+        let tree = pass_of(&ctx, &mut app);
+        let newer_text = result_text(&app, &newer()).expect("a line");
+        assert_eq!(lines_showing(&tree, &newer_text).len(), 1, "{system:?}");
+        assert!(releases_row_painted(&tree, &app, system), "{system:?}");
+    }
+}
+
+/// The look is a failed end: it owes no download and leaves one owed
+/// before as it was.
+#[test]
+fn the_cannot_read_look_owes_no_download() {
+    let mut rig = download_rig("cannot-read-owes-nothing");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    for kind in [FailureKind::Format, FailureKind::TooOldToRead] {
+        rig.script.find(signed_find("0.2.0"));
+        rig.app.read_updates();
+        assert!(rig.app.download_owed, "{kind:?}: the find owes");
+        rig.script.finish(UpdateState::Failed(kind));
+        rig.app.read_updates();
+        assert!(rig.app.download_owed, "{kind:?}: the owed one stays");
+        rig.script.up_to_date();
+        rig.app.read_updates();
+        assert!(!rig.app.download_owed, "{kind:?}: cleared");
+        rig.script.finish(UpdateState::Failed(kind));
+        rig.app.read_updates();
+        assert!(!rig.app.download_owed, "{kind:?}: nothing new is owed");
     }
 }
 
@@ -18279,6 +20239,89 @@ fn the_missing_section_shows_its_mac_paragraphs_only_on_macos() {
     }
 }
 
+/// The paragraph that says when "show as is" and 비활성 are not used is
+/// drawn, between the one on 비활성 and the next, only where both switches of
+/// `platform::needs_shown` are on (Windows); `needs_shown_table` pins
+/// which system that is.
+#[test]
+fn the_not_shown_paragraph_is_listed_only_where_both_switches_are_on() {
+    let bare = help_view::SECTIONS
+        .iter()
+        .position(|section| section.heading == "help-bare-title")
+        .expect("no bare section");
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_help(system, Locale::En);
+        let tree = open_row(&ctx, &mut app, bare);
+        assert!(is_open(&tree, &app, bare), "{system:?}");
+        // The paragraph's one node (a text run is not one), by its bounds.
+        let at = |id: &str| {
+            let text = app.strings.label(id);
+            let mut nodes = tree.nodes.iter().filter(|node| shows(node, &text));
+            let node = nodes.next().map(bounds);
+            assert!(nodes.next().is_none(), "{system:?}: {id} twice");
+            node
+        };
+        let off = at("help-bare-off").expect("no paragraph on Off");
+        let later = at("help-bare-later").expect("no next paragraph");
+        let needs = platform::needs_shown(system);
+        if needs.as_is && needs.covering_off {
+            let windows = at("help-bare-windows").expect("not drawn");
+            let order = format!("{off:?} {windows:?} {later:?}");
+            assert!(off.bottom() <= windows.top(), "{order}");
+            assert!(windows.bottom() <= later.top(), "{order}");
+        } else {
+            assert_eq!(at("help-bare-windows"), None, "{system:?}");
+        }
+    }
+}
+
+/// The screens the Windows sentences name (Settings, Help and every screen
+/// opened from Settings) are not main-like, so the window asks for no loop
+/// while one is shown; the picker is. What a screen that asks for no loop
+/// does to a running loop's settings is pinned by the app's and the
+/// keeper's tests of a window not shown:
+/// `the_first_settings_pass_ends_the_demand_once` (a Settings pass tells
+/// the keeper the window is not shown),
+/// `not_shown_stores_the_default_into_the_loop_before_it_returns` (the
+/// keeper) and
+/// `under_both_switches_covering_off_and_show_as_is_become_covering_on_and_strong_blur_while_not_shown`
+/// (the keeper's integration tests).
+#[test]
+fn the_screens_the_windows_sentences_name_ask_for_no_loop() {
+    const ALL: [Screen; 9] = [
+        Screen::Main,
+        Screen::Settings,
+        Screen::Story,
+        Screen::Maker,
+        Screen::Version,
+        Screen::Licences,
+        Screen::LicenceText,
+        Screen::Help,
+        Screen::Picker,
+    ];
+    let from_settings = |screen: Screen| {
+        let mut back = screen.back();
+        while let Some(next) = back {
+            if next == Screen::Settings {
+                return true;
+            }
+            back = next.back();
+        }
+        false
+    };
+    let named: Vec<Screen> = ALL
+        .into_iter()
+        .filter(|screen| {
+            matches!(screen, Screen::Settings | Screen::Help) || from_settings(*screen)
+        })
+        .collect();
+    assert_eq!(named.len(), 7, "{named:?}");
+    for screen in named {
+        assert!(!screen.main_like(), "{screen:?}");
+    }
+    assert!(Screen::Picker.main_like());
+}
+
 /// Help opens no address and offers nothing to press below the bar: no
 /// link, no button, no `OpenUrl`, nothing asked of the opener, whatever is
 /// clicked or pressed on it.
@@ -18502,7 +20545,8 @@ fn no_arrow_moves_the_focus_between_rows() {
 }
 
 /// Each row's node and each open paragraph's node lie inside the region's
-/// node, so a screen reader reads the page as the region's content.
+/// node, so a screen reader reads the page as the region's content; the
+/// paragraphs read are those shown on the app's system.
 #[test]
 fn the_help_region_contains_its_rows_and_open_paragraphs() {
     let (ctx, mut app) = on_help(System::Macos, Locale::En);
@@ -18516,7 +20560,8 @@ fn the_help_region_contains_its_rows_and_open_paragraphs() {
             "row {index} is not inside the region"
         );
     }
-    for id in help_view::SECTIONS.iter().flat_map(|s| s.paragraphs) {
+    let paragraphs = help_view::SECTIONS.iter().flat_map(|s| s.paragraphs);
+    for id in paragraphs.filter(|id| help_view::shown_on(id, System::Macos)) {
         let text = app.strings.label(id);
         let at = id_showing(&tree, &text).unwrap_or_else(|| panic!("no {id}"));
         assert!(inside.contains(&at), "{id} is not inside the region");
@@ -21250,6 +23295,7 @@ fn the_cycle_that_ends_with_the_camera_listed_clears_the_mark() {
         status: Box::new(|| Access::Pending),
         request: Box::new(|| {}),
         set_wake: Box::new(drop),
+        allow_asking_at_start: Box::new(|| {}),
     };
     rig.reach_step_two(0);
     rig.driver.set(DriverSetup::Approved, LISTED);
@@ -21372,6 +23418,56 @@ fn the_restart_press_with_a_reader_asks_the_quit_question() {
     assert_eq!(rig.app.attempt, Attempt::None);
     assert_eq!(rig.script.releases(), 0);
     assert_eq!(rig.script.launches(), 0);
+}
+
+/// The question asked by a set-up button in a drawn pass raises in that
+/// pass; the logic pass after it asks for no level.
+#[test]
+fn a_question_asked_from_a_drawn_pass_with_a_reader_raises_at_once() {
+    let mut rig = restarting_read(false);
+    rig.drawn(0);
+    let sent = rig.press_sent(RESTART_BUTTON, 100);
+    assert!(rig.app.quit_question.is_some(), "no question");
+    assert_eq!(levels(&sent), [RAISE]);
+    let next = rig.logic(200, Some(true));
+    assert_eq!(levels(&next), [], "{next:?}");
+}
+
+/// The restart hides the window without counting it as Garim's hiding and
+/// leaves the question; a launch that fails with the lock retaken shows it
+/// again. The question still stands and a reader may still be cut (the
+/// count is unknown once the loop has stopped), so the window stays raised
+/// throughout: no level is asked across the hide and the show.
+#[test]
+fn a_failed_restart_under_the_question_comes_back_raised() {
+    let run = reading();
+    let count = Arc::clone(&run.count);
+    let mut rig = restarting_on(run.ctx, run.app, DriverSetup::ApprovedNotVisible, false);
+    rig.drawn(0);
+    assert_eq!(levels(&rig.press_sent(RESTART_BUTTON, 100)), [RAISE]);
+    *count.lock().expect("the count") = ReaderCount::Unknown;
+    wait_for_phase(&rig.app, crate::keeper::Phase::Idle);
+    let mut sent = Vec::new();
+    let mut ms = 200;
+    while rig.script.launches() == 0 && ms <= 2_000 {
+        sent.extend(rig.drawn(ms));
+        ms += 100;
+    }
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(!rig.app.hidden && rig.app.quit_question.is_some());
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    sent.extend(rig.logic(ms, Some(false)));
+    assert!(sent.contains(&ViewportCommand::Visible(true)), "{sent:?}");
+    sent.extend(rig.drawn(ms + 100));
+    assert_eq!(levels(&sent), [], "{sent:?}");
+    assert!(rig.app.raised && rig.app.quit_question.is_some());
+    let at = rig.at(ms + 200);
+    let app = &mut rig.app;
+    let tree = shown_twice(&rig.ctx, |ui| app.both_at(ui, at));
+    let title = app.strings.label("tray-quit-ask-title");
+    assert!(tree.texts().contains(&title), "no question drawn");
 }
 
 /// "Quit anyway" after the restart press quits Garim and launches no new
@@ -21804,7 +23900,7 @@ fn every_visible_command_goes_through_the_one_helper() {
             "ifrestored>0{self.cleared=false;}",
             "elseifself.cleared{",
             "tracing::warn!(\"awindowwasshownbutnonewasmadeopaque\");",
-            "}}",
+            "}}else{self.settings_trip=SettingsTrip::Idle;}",
             "(self.animate_window)(visible);",
             "ctx.send_viewport_cmd(ViewportCommand::Visible",
             "(visible));}"
@@ -22515,6 +24611,7 @@ fn other_frames() -> Vec<(Restarting, Option<SetupStep>)> {
         status: Box::new(|| Access::Pending),
         request: Box::new(|| {}),
         set_wake: Box::new(drop),
+        allow_asking_at_start: Box::new(|| {}),
     };
     rigs.push((rig, Some(SetupStep::CameraAccess)));
     rigs
@@ -26463,6 +28560,206 @@ fn at_the_minimum_window_size_the_block_of_a_copy_that_cannot_update_is_in_view(
             assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
         }
     }
+}
+
+/// At the window's minimum size, under the warning strip, after Tab to 지금
+/// 확인, in English and Korean: on Windows the line of a ready file Garim
+/// would announce and start by itself, the longest of the install's lines,
+/// is painted wholly inside the scroll area's visible rect with the rest of
+/// the block (the automatic note's sentence, the longest, and 지금 설치).
+#[test]
+fn at_the_minimum_window_size_the_ready_at_opening_line_is_in_view() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::for_system(locale, System::Windows);
+        let shown = ResultShown {
+            look: UpdateLook::Newer {
+                version: newer_version(),
+                released: "2026-12-31".to_owned(),
+            },
+            presses: 1,
+            finished: 1,
+            live: false,
+            note: UpdateNote::Automatic,
+            install: InstallShown::Ready(newer_version()),
+            install_presses: 0,
+            install_changes: 1,
+            install_live: false,
+            leaving_note: false,
+            setup_line: Some(crate::updater::setup::SetupLine::ReadyAtOpening),
+            outcome: None,
+            cannot_update: false,
+        };
+        let (tree, strip) = shown_at_the_minimum(System::Windows, &strings, &shown);
+        let lines = [
+            strings.label(info_view::VERSION_ID),
+            strings.label("about-update-check"),
+            env!("CARGO_PKG_VERSION").to_owned(),
+            strings.label("about-update-sentence-automatic"),
+            strings.install_line("about-install-ready-at-opening", &newer_version()),
+            strings.label("about-install-now"),
+        ];
+        for text in &lines {
+            let (rect, clip) =
+                painted_at(&tree, text).unwrap_or_else(|| panic!("{locale:?}: {text} not painted"));
+            let case = format!(
+                "{locale:?} {text}: line {rect:?} (height {}) in clip {clip:?} (height {}), strip {strip}",
+                rect.height(),
+                clip.height()
+            );
+            assert!(clip.top() >= strip - 0.5, "{case}");
+            assert!(rect.top() >= clip.top() - 0.5, "{case}");
+            assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
+        }
+    }
+}
+
+/// The Version screen's `ResultShown` with a newer version, the install
+/// slot `install` and the Windows set-up line `setup_line`, on the pattern
+/// of [`at_the_minimum_window_size_the_ready_at_opening_line_is_in_view`].
+fn newer_shown(install: InstallShown, setup_line: Option<SetupLine>) -> ResultShown {
+    ResultShown {
+        look: UpdateLook::Newer {
+            version: newer_version(),
+            released: "2026-12-31".to_owned(),
+        },
+        presses: 1,
+        finished: 1,
+        live: false,
+        note: UpdateNote::Automatic,
+        install,
+        install_presses: 0,
+        install_changes: 1,
+        install_live: false,
+        leaving_note: false,
+        setup_line,
+        outcome: None,
+        cannot_update: false,
+    }
+}
+
+/// The releases row's name and address in every state that draws the row
+/// (a newer version on macOS and on Windows, Windows' "not installed"
+/// line, the by-hand failure, the last window with a known and an unknown
+/// path), in English and Korean: each is painted once, on one row, uncut.
+/// The widths and the room the row leaves the name are printed, so that a
+/// later wording can be held against the room.
+#[test]
+fn the_releases_row_shows_its_name_and_address_whole_in_english_and_korean() {
+    let mut failures: Vec<String> = Vec::new();
+    for locale in [Locale::En, Locale::Ko] {
+        let mut states: Vec<(&str, Tree, Option<String>)> = Vec::new();
+        let screens = [
+            ("S1", System::Macos, InstallShown::Nothing, None, None),
+            ("S2", System::Windows, InstallShown::Nothing, None, None),
+            // The set-up line is drawn in an install's slot, so it needs an
+            // install state: a Setup that ended without installing, as
+            // `info_view`'s `a_checking_pass_tells_nothing` draws it.
+            (
+                "S3",
+                System::Windows,
+                InstallShown::Failed(InstallRetry::Again, newer_version()),
+                Some(SetupLine::NotInstalled),
+                Some("about-setup-not-installed"),
+            ),
+            (
+                "S4",
+                System::Macos,
+                InstallShown::Failed(InstallRetry::ByHand, newer_version()),
+                None,
+                Some("about-install-failed-by-hand"),
+            ),
+        ];
+        for (state, system, install, setup_line, own) in screens {
+            let strings = Strings::for_system(locale, system);
+            let shown = newer_shown(install, setup_line);
+            let (tree, _) = shown_at_the_minimum(system, &strings, &shown);
+            let own = own.map(|id| match install {
+                InstallShown::Nothing => strings.label(id),
+                _ => strings.install_line(id, &newer_version()),
+            });
+            states.push((state, tree, own));
+        }
+        // A file this version cannot read: its sentence, the longest result
+        // line, is the one that could push the row out of the smallest window.
+        for (state, system) in [("S6 macOS", System::Macos), ("S6 Windows", System::Windows)] {
+            let strings = Strings::for_system(locale, system);
+            let shown = ResultShown {
+                look: UpdateLook::CannotRead,
+                ..newer_shown(InstallShown::Nothing, None)
+            };
+            let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
+            let cannot = strings.label("about-update-cannot-read");
+            let block = [
+                strings.label(info_view::VERSION_ID),
+                strings.label("about-update-check"),
+                env!("CARGO_PKG_VERSION").to_owned(),
+                strings.label("about-update-sentence-automatic"),
+                cannot.clone(),
+                strings.label("about-update-releases"),
+                info_view::RELEASES_SHOWN.to_owned(),
+            ];
+            for text in &block {
+                let case = format!("{locale:?} {state} {text}");
+                match painted_at(&tree, text) {
+                    None => failures.push(format!("{case}: not painted")),
+                    Some((rect, clip)) => {
+                        let inside = clip.top() >= strip - 0.5
+                            && rect.top() >= clip.top() - 0.5
+                            && rect.bottom() <= clip.bottom() + 0.5;
+                        if !inside {
+                            let at = format!("{rect:?} in {clip:?}, strip {strip}");
+                            failures.push(format!("{case}: out of view: {at}"));
+                        }
+                    }
+                }
+            }
+            states.push((state, tree, Some(cannot)));
+        }
+        let strings = Strings::for_system(locale, System::Macos);
+        for (state, unknown) in [("S5 known", false), ("S5 unknown", true)] {
+            let ctx = themed();
+            let mut paint = |ui: &mut Ui| {
+                info_view::last_window(ui, &strings, System::Macos, unknown);
+            };
+            frame(&ctx, Vec::new(), &mut paint);
+            states.push((state, frame(&ctx, Vec::new(), &mut paint), None));
+        }
+        let name = strings.label("about-update-releases");
+        for (state, tree, own) in &states {
+            let case = format!("{locale:?} {state}");
+            if let Some(own) = own
+                && painted_texts(tree, own).is_empty()
+            {
+                failures.push(format!("{case}: the state's line {own} is not painted"));
+            }
+            let names = painted_texts(tree, &name);
+            let addresses = painted_texts(tree, info_view::RELEASES_SHOWN);
+            if let ([name_shape], [address_shape]) = (names.as_slice(), addresses.as_slice()) {
+                let name_rect = name_shape.visual_bounding_rect();
+                let address_rect = address_shape.visual_bounding_rect();
+                let room = address_rect.left() - settings_view::BODY_END - name_rect.left();
+                println!(
+                    "{case}: name {:.2}, address {:.2}, room {room:.2}",
+                    name_rect.width(),
+                    address_rect.width()
+                );
+            }
+            if names.len() != 1 {
+                failures.push(format!("{case}: {name} painted {} times", names.len()));
+            } else if names[0].galley.rows.len() != 1 || names[0].galley.elided {
+                let rows = names[0].galley.rows.len();
+                let elided = names[0].galley.elided;
+                failures.push(format!("{case}: {name}: {rows} rows, elided {elided}"));
+            }
+            if addresses.len() != 1 {
+                failures.push(format!("{case}: address painted {} times", addresses.len()));
+            } else if addresses[0].galley.elided {
+                failures.push(format!("{case}: address elided"));
+            }
+        }
+    }
+    println!("pixels per point {}", themed().pixels_per_point());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 // What 버전 shows of a newer version's install (ADR-0029): one status line,
@@ -30674,6 +32971,59 @@ fn quit_anyway_after_the_reader_left_and_the_install_sealed_gives_the_quit_to_th
     assert!(rig.app.quit_question.is_none());
 }
 
+/// As [`sealed_under_the_question`], but only the install's own count turns
+/// to a known zero: the keeper still counts the reader, so the window
+/// stays raised through the seal. The [`Reading`] is kept for its loop.
+fn sealed_raised(name: &str) -> (DownloadRig, Reading) {
+    let (mut rig, run) = install_rig_reading(name);
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    queued_jobs(&mut rig.app, install_inline, vec![ready]);
+    rig.app.ask_install();
+    let sent = rig.acting(100, |app, ctx, now| app.tray_quit(ctx, now));
+    assert_eq!(levels(&sent), [RAISE]);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(150)));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed, "the press did not seal");
+    assert!(rig.app.quit_question.is_some(), "the question went");
+    assert!(rig.app.raised, "the seal lowered the window");
+    (rig, run)
+}
+
+/// "Quit anyway" during a sealed install gives the quit to the machine;
+/// the next logic pass lowers the window, once.
+#[test]
+fn quit_anyway_during_a_sealed_install_lowers_the_level() {
+    let (mut rig, _run) = sealed_raised("question-sealed-level");
+    let mut sent = rig.acting(300, |app, ctx, now| app.quit_anyway(ctx, now));
+    assert!(
+        !rig.app.installing.sealed,
+        "the machine did not hear the quit"
+    );
+    assert!(rig.app.quit_question.is_none());
+    sent.extend(rig.acting(310, |_, _, _| {}));
+    sent.extend(rig.acting(320, |_, _, _| {}));
+    assert_eq!(levels(&sent), [FALL], "{sent:?}");
+}
+
+/// The install's hand-over hides the window inside a logic pass, before
+/// that pass settles the level: the fall goes out in the same pass.
+#[test]
+fn a_hand_over_that_hides_lowers_in_that_pass() {
+    let (mut rig, _run) = sealed_raised("question-hand-over-level");
+    to_prepare(&mut rig);
+    rig.at(5400);
+    assert!(rig.app.raised, "lowered before the hand-over");
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5450)));
+    rig.app.install_seam.spawn = install_no_thread;
+    rig.app.restart_seam.release = Box::new(|| true);
+    let sent = rig.acting(5450, |_, _, _| {});
+    assert!(rig.app.installing.handed_over, "the swap is handed over");
+    assert!(rig.app.quit_question.is_none(), "the question outlived it");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert_eq!(levels(&sent), [FALL], "{sent:?}");
+}
+
 /// After the hand-over the tray's Quit is only given to the machine, also
 /// while an app reads: no question, no close.
 #[test]
@@ -33658,7 +36008,8 @@ fn a_pressed_install_starts_setup_and_shows_waiting() {
     assert_eq!(
         rig.app.windows_install.phase(),
         &SetupPhase::Waiting {
-            file: crate::updater::update_file(&signed_find("0.2.0")).expect("a file")
+            file: crate::updater::update_file(&signed_find("0.2.0")).expect("a file"),
+            origin: crate::updater::setup::Origin::Pressed,
         }
     );
     assert_eq!(
@@ -34140,6 +36491,93 @@ fn an_automatic_download_does_not_replace_a_pressed_sweep() {
     rig.pass_seen(Some(true), Some(false));
     assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
     assert!(rig.app.installing.pressed_download);
+}
+
+/// On 버전, a file Garim downloaded by itself and would start by itself
+/// says it will be announced at an opening; once its version is stored as
+/// tried, that only a press installs it.
+#[test]
+fn a_ready_file_says_at_the_opening_until_its_version_is_tried() {
+    let mut rig = automatic_rig("ready-line");
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    let version = version_of("0.2.0");
+    let base = rig_now();
+    let at_opening = rig
+        .app
+        .strings
+        .install_line("about-install-ready-at-opening", &version);
+    let tree = rig.drawn(base, 0);
+    assert_eq!(rig.app.setup_line, Some(Line::ReadyAtOpening));
+    assert!(tree.texts().contains(&at_opening), "{:?}", tree.texts());
+    let path = rig.app.saved.path.clone().expect("a settings path");
+    crate::settings::save_update_tried(&path, &version).expect("stored");
+    rig.app.reload_tried();
+    let tree = rig.drawn(base, 100);
+    assert_eq!(rig.app.setup_line, Some(Line::ReadyPress));
+    let press = rig
+        .app
+        .strings
+        .install_line("about-install-ready", &version);
+    assert!(tree.texts().contains(&press), "{:?}", tree.texts());
+    assert!(!tree.texts().contains(&at_opening));
+}
+
+/// On 버전, Garim's own download that failed says Garim tries again only
+/// while it would fetch that version by itself; once the version is stored
+/// as tried, that a press fetches it again.
+#[test]
+fn a_failed_fetch_on_windows_says_again_only_while_garim_would_fetch() {
+    let mut rig = automatic_rig("failed-fetch-line");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    rig.app.download_seam.get = Arc::new(move || -> Box<dyn crate::updater::GetBody> {
+        Box::new(Served {
+            answer: Answer::Fail(FailureKind::Timeout),
+            asked: Arc::clone(&asked),
+        })
+    });
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    let version = version_of("0.2.0");
+    assert!(matches!(rig.app.download, Download::FailedPassing { .. }));
+    let line = |rig: &WindowsRig, id| rig.app.strings.install_line(id, &version);
+    let again = line(&rig, "about-install-fetch-failed-again");
+    let press = line(&rig, "about-install-fetch-failed-press");
+    let base = rig_now();
+    let tree = rig.drawn(base, 0);
+    assert!(tree.texts().contains(&again), "{:?}", tree.texts());
+    let path = rig.app.saved.path.clone().expect("a settings path");
+    crate::settings::save_update_tried(&path, &version).expect("stored");
+    rig.app.reload_tried();
+    let tree = rig.drawn(base, 100);
+    assert!(tree.texts().contains(&press), "{:?}", tree.texts());
+    assert!(!tree.texts().contains(&again));
+}
+
+/// On 버전, a ready file whose at-opening sentence is drawn says only a
+/// press installs it from the first drawn pass after 자동 업데이트 is
+/// switched off.
+#[test]
+fn turning_the_setting_off_with_a_ready_file_says_press() {
+    let mut rig = automatic_rig("setting-off-line");
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    let version = version_of("0.2.0");
+    let line = |rig: &WindowsRig, id| rig.app.strings.install_line(id, &version);
+    let at_opening = line(&rig, "about-install-ready-at-opening");
+    let press = line(&rig, "about-install-ready");
+    let base = rig_now();
+    let tree = rig.drawn(base, 0);
+    assert!(tree.texts().contains(&at_opening), "{:?}", tree.texts());
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    let tree = rig.drawn(base, 100);
+    assert!(tree.texts().contains(&press), "{:?}", tree.texts());
+    assert!(!tree.texts().contains(&at_opening));
 }
 
 #[test]
@@ -34649,6 +37087,56 @@ fn a_hide_and_a_show_between_two_passes_is_a_new_showing() {
     rig.app.show_window(&ctx);
     rig.drawn(base, 200);
     rig.drawn(base, 300);
+    assert!(rig.noticing());
+}
+
+impl WindowsRig {
+    /// The notice raised with a recording tray that is there, then a close
+    /// in a drawn pass at 200 ms, which hides the window, and logic passes
+    /// of the hidden window; the tray's record.
+    fn closed_during_the_notice(&mut self, base: Instant) -> Rc<RefCell<Record>> {
+        let record = tray_on(&mut self.app);
+        raise_notice(self, base);
+        self.logic_at(base + Duration::from_millis(200), Some(true), true);
+        assert!(self.app.hidden && !self.app.quitting, "the close hid");
+        // Past the notice's 8 s, on the clock the drawn passes use.
+        for step in 1..=20 {
+            let at = base + Duration::from_millis(200 + 500 * step);
+            self.logic_at(at, Some(false), false);
+        }
+        record
+    }
+
+    /// One logic pass at `at` (no `ui`), with the window's visibility as
+    /// given and a close asked when `close`; focused only when visible.
+    fn logic_at(&mut self, at: Instant, visible: Option<bool>, close: bool) {
+        let input = input_focused(visible, close, visible, Vec::new());
+        let app = &mut self.app;
+        let _ = self.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+    }
+}
+
+#[test]
+fn a_close_that_hides_during_the_notice_ends_it_and_starts_no_setup() {
+    let (mut rig, base) = notice_rig("notice-close-hides");
+    rig.closed_during_the_notice(base);
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+/// The tray's Open after such a hide is a new showing: the notice begins
+/// again at its first drawn, focused passes.
+#[test]
+fn a_show_from_the_tray_after_a_hide_begins_the_notice_again() {
+    let (mut rig, base) = notice_rig("notice-close-then-open");
+    let record = rig.closed_during_the_notice(base);
+    assert!(!rig.noticing(), "premise");
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    rig.logic_at(base + Duration::from_millis(10_500), Some(false), false);
+    assert!(!rig.app.hidden, "the Open showed the window");
+    rig.drawn(base, 11_000);
+    rig.drawn(base, 11_100);
     assert!(rig.noticing());
 }
 
@@ -35426,4 +37914,2032 @@ fn a_notice_that_is_not_drawn_leaves_a_still_row_at_the_tray_pace() {
     assert!(rig.app.notice_drawn_at.is_none(), "drawn on this pass");
     assert_eq!(delay, TRAY_POLL);
     assert!(failed(&rig.app.keeper.view()));
+}
+
+// The strip's sentence for an announced update that was not installed
+// (Windows).
+
+use crate::view_model::UPDATE_NOT_INSTALLED_STRIP_ID;
+
+/// A [`notice_rig`] whose notice ran its eight drawn seconds and whose
+/// Setup, started by Garim itself, ended `end` with Garim still running
+/// (read by the last pass); the rig's clock base and the ms of the next
+/// drawn pass after it.
+fn untold_rig(name: &str, end: SetupEnded) -> (WindowsRig, Instant, u64) {
+    let (mut rig, base) = notice_rig(name);
+    *rig.end.lock().expect("the end") = Some(end);
+    rig.app.setup_seam.spawn = setup_inline;
+    raise_notice(&mut rig, base);
+    let mut ms = 100;
+    while take_setup_spawns() == 0 {
+        assert!(ms < 9_500, "no Setup by {ms} ms");
+        ms += 500;
+        rig.drawn(base, ms);
+    }
+    // The pass after the start reads Setup's end.
+    ms += 500;
+    rig.drawn(base, ms);
+    assert_eq!(rig.app.windows_install.phase(), &SetupPhase::Idle);
+    (rig, base, ms + 500)
+}
+
+/// The version every walk here announces.
+fn announced() -> Option<Version> {
+    Some(version_of("0.2.0"))
+}
+
+/// The facts of one drawn pass of the shown, focused window at `at`
+/// (`logic`, then the pass's own drawing of the preview).
+fn drawn_facts(rig: &mut WindowsRig, at: Instant) -> crate::view_model::Facts {
+    let app = &mut rig.app;
+    let input = input_focused(Some(true), false, Some(true), Vec::new());
+    let _ = rig.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+    let mut facts = None;
+    frame(&rig.ctx, Vec::new(), |ui| {
+        facts = Some(app.draw(ui, (at, wall_of(at)), true).facts);
+    });
+    facts.expect("the pass")
+}
+
+/// Whether `tree` holds the sentence.
+fn has_not_installed(app: &App, tree: &Tree) -> bool {
+    tree.texts()
+        .contains(&app.strings.label(UPDATE_NOT_INSTALLED_STRIP_ID))
+}
+
+/// Whether `tree` draws the sentence over a covered picture.
+fn not_installed_on_a_covered_picture(app: &App, tree: &Tree) -> bool {
+    covered_and_drawn(app, tree) && has_not_installed(app, tree)
+}
+
+/// A covered window nobody reads holding the Setup machine of an
+/// [`untold_rig`] whose Setup exited 1. The machine is the window's whole
+/// account of it (no ready file is held here, so nothing hides the
+/// sentence); the rig is returned to keep its scratch.
+fn covered_untold(name: &str) -> (Reading, WindowsRig) {
+    let (mut rig, _, _) = untold_rig(name, SetupEnded::Exited(Some(1)));
+    let mut run = one_face_unread().0;
+    run.app.windows_install = std::mem::take(&mut rig.app.windows_install);
+    assert_eq!(run.app.windows_install.untold(), announced());
+    (run, rig)
+}
+
+#[test]
+fn an_unattended_setup_that_was_not_installed_is_said_on_the_strip() {
+    let (mut rig, base, ms) = untold_rig("untold-said", SetupEnded::Exited(Some(1)));
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(ms);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Picker);
+    let at = at + Duration::from_millis(500);
+    assert!(drawn_facts(&mut rig, at).update_not_installed, "the picker");
+    // Over a covered picture the strip says it, on the main screen and on
+    // the picker, with its close control.
+    let (mut run, _rig) = covered_untold("untold-said-covered");
+    let tree = drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+    let close = run.app.strings.label(STRIP_CLOSE_ID);
+    assert_eq!(tree.named(&close).map(Node::role), Some(Role::Button));
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+}
+
+/// The strip's close tells it (and is ignored under a dialog, as the
+/// sibling's); Version keeps its line.
+#[test]
+fn closing_the_strip_ends_it_for_that_failure() {
+    let (mut run, _rig) = covered_untold("untold-close");
+    let tree = drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    // Released under the quit question: ignored.
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.app.quit_question = Some(question(String::new(), false));
+    frame(&run.ctx, vec![button(false)], |ui| {
+        run.app.draw(ui, now(), true);
+    });
+    run.app.quit_question = None;
+    assert_eq!(
+        run.app.windows_install.untold(),
+        announced(),
+        "under a dialog"
+    );
+    let tree = drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert_eq!(run.app.windows_install.untold(), None);
+    let tree = drawn_covered(&mut run);
+    assert!(!has_not_installed(&run.app, &tree));
+    let outcome = run.app.windows_install.last().map(|outcome| outcome.exit);
+    assert_eq!(outcome, Some(crate::updater::setup::Exit::NotInstalled));
+}
+
+#[test]
+fn the_version_screens_line_ends_it() {
+    let (mut rig, base, ms) = untold_rig("untold-version", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms);
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled));
+    assert_eq!(rig.app.windows_install.untold(), None);
+    rig.app.set_screen(&ctx, Screen::Main);
+    let at = base + Duration::from_millis(ms + 500);
+    assert!(!drawn_facts(&mut rig, at).update_not_installed);
+}
+
+#[test]
+fn a_version_pass_while_checking_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-checking", SetupEnded::Exited(Some(1)));
+    rig.script.set(UpdateState::Checking);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    for step in 0..3 {
+        rig.drawn(base, ms + 500 * step);
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// After a Setup that exited 1, a known reader's line stands in place of
+/// "not installed": nothing is told.
+#[test]
+fn version_with_a_reader_holding_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-reader", SetupEnded::Exited(Some(1)));
+    readers_at(ReaderCount::Known(1), Some(rig_now()));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms);
+    rig.drawn(base, ms + 500);
+    assert_eq!(rig.app.setup_line, Some(Line::ReaderHolds));
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// A Setup that a reader kept Garim open for ends "refused", and that line
+/// stands before the reader's: Version tells it.
+#[test]
+fn stayed_then_version_with_a_reader_ends_it() {
+    let (mut rig, base) = notice_rig("untold-stayed");
+    raise_notice(&mut rig, base);
+    let mut ms = 100;
+    while take_setup_spawns() == 0 {
+        assert!(ms < 9_500, "no Setup by {ms} ms");
+        ms += 500;
+        rig.drawn(base, ms);
+    }
+    readers_at(ReaderCount::Known(1), Some(rig_now()));
+    rig.signal();
+    rig.drawn(base, ms + 500);
+    assert!(matches!(
+        rig.app.windows_install.phase(),
+        SetupPhase::Stayed { .. }
+    ));
+    run_held_setup();
+    rig.drawn(base, ms + 1_000);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms + 1_500);
+    assert_eq!(rig.app.setup_line, Some(Line::Refused));
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+#[test]
+fn a_minimised_version_pass_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-minimised", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    for step in 0..3 {
+        let at = base + Duration::from_millis(ms + 500 * step);
+        rig.drawn_seen(at, Some(false), Some(true));
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// The notice's own rows: a Version pass without the input focus counts
+/// as seen by nobody; a focused one tells.
+#[test]
+fn a_version_pass_without_focus_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-unfocused", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    for step in 0..3 {
+        let at = base + Duration::from_millis(ms + 500 * step);
+        rig.drawn_seen(at, Some(true), Some(false));
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    rig.drawn(base, ms + 1_500);
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+/// Nor while the session is locked; unlocked, the same pass tells.
+#[test]
+fn a_version_pass_of_a_locked_session_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-locked", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.app.keeper.set_locked(true);
+    for step in 0..3 {
+        rig.drawn(base, ms + 500 * step);
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    rig.app.keeper.set_locked(false);
+    rig.drawn(base, ms + 1_500);
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+/// After Setup found its file changed, 버전 offers that version by hand:
+/// drawn in a focused, visible pass, that line tells it.
+#[test]
+fn a_changed_file_then_version_ends_it() {
+    let (mut rig, base, ms) = untold_rig("untold-changed-version", SetupEnded::Changed);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::ByHand, version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+#[test]
+fn hiding_to_the_tray_keeps_it() {
+    let (mut rig, base, ms) = untold_rig("untold-hidden", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.hide(&ctx);
+    rig.pass_seen(Some(false), Some(false));
+    rig.app.show_window(&ctx);
+    let at = base + Duration::from_millis(ms);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// After Setup found its file changed, a newer version found and
+/// downloaded while the window is hidden hides the sentence (its notice is
+/// the next word), and that notice rises at the next showing's first drawn
+/// pass, which replaces the old news.
+#[test]
+fn a_newer_ready_file_hides_it_and_its_notice_rises_at_the_next_showing() {
+    let (mut rig, base, ms) = untold_rig("untold-newer", SetupEnded::Changed);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(ms);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    let ctx = rig.ctx.clone();
+    rig.app.hide(&ctx);
+    rig.found("0.3.0");
+    rig.pass();
+    rig.pass();
+    assert!(
+        matches!(&rig.app.download, Download::Ready { file, .. } if file.version == version_of("0.3.0"))
+    );
+    assert!(!rig.app.update_not_installed());
+    rig.app.show_window(&ctx);
+    rig.drawn(base, ms + 500);
+    rig.drawn(base, ms + 600);
+    assert!(rig.noticing(), "{:?}", rig.app.windows_install.phase());
+    assert_eq!(rig.app.notice_version(), Some(version_of("0.3.0")));
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+/// A pin (it passes without the change it guards): it fails if the
+/// sentence's fact were ever kept across a restart, or set from the
+/// installer's outcome. A Garim that Setup closed and started again holds
+/// no outcome of its own; what happened is the Version screen's
+/// (`--update-outcome`).
+#[test]
+fn a_start_with_an_update_outcome_says_nothing_on_the_strip() {
+    let mut rig = windows_rig("untold-restart");
+    rig.app.outcome = Some(crate::start::Token::Failed);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Main);
+    assert_eq!(rig.app.windows_install.untold(), None);
+    assert!(!drawn_facts(&mut rig, rig_now()).update_not_installed);
+}
+
+/// The version could not be stored, so nothing was started: Version says
+/// it was not installed and offers 지금 설치, and the strip says it.
+#[test]
+fn after_a_store_failure_version_says_not_installed_and_install_is_enabled() {
+    let (mut rig, base) = notice_rig("untold-store");
+    rig.app.setup_seam.save_tried = failing_store;
+    raise_notice(&mut rig, base);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert_eq!(take_setup_spawns(), 0);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(10_600);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, 11_100);
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled));
+    let shown = rig.app.update_look().expect("the rows");
+    assert_eq!(info_view::install_enabled(&shown), Some(true));
+}
+
+/// The version whose store failed is refused for the run: the sentence
+/// stands and no notice for that version rises in a later showing.
+#[test]
+fn after_a_store_failure_the_same_versions_notice_is_held_as_tried() {
+    let (mut rig, base) = notice_rig("untold-store-held");
+    rig.app.setup_seam.save_tried = failing_store;
+    raise_notice(&mut rig, base);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let ctx = rig.ctx.clone();
+    rig.app.hide(&ctx);
+    rig.app.show_window(&ctx);
+    for step in 0..10 {
+        rig.drawn(base, 20_000 + 500 * step);
+        assert!(!rig.noticing(), "{step}");
+    }
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(25_000);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+}
+
+/// A pin: the sentence changes no pace (the strip's text is not a
+/// picture the reader is sent).
+#[test]
+fn the_cameras_pace_does_not_change_for_the_sentence() {
+    let (mut rig, base, ms) = untold_rig("untold-pace", SetupEnded::Exited(Some(1)));
+    let facts = drawn_facts(&mut rig, base + Duration::from_millis(ms));
+    assert!(facts.update_not_installed, "the premise");
+    let without = crate::view_model::Facts {
+        update_not_installed: false,
+        ..facts.clone()
+    };
+    for bare in [false, true] {
+        for notice in [false, true] {
+            assert_eq!(
+                crate::view_model::camera_pace(&facts, bare, notice),
+                crate::view_model::camera_pace(&without, bare, notice),
+                "{bare} {notice}"
+            );
+        }
+    }
+}
+
+// ---- a start by a camera reader ----
+
+/// A start by a camera reader on macOS as its creator leaves it before the
+/// hide decision, as `run` sets the field from the parts.
+fn camera_starting() -> Starting {
+    let mut rig = starting_on(System::Macos, None);
+    rig.app.unopened_camera_start = true;
+    rig
+}
+
+/// The creator knows that this is a start by a camera reader before it
+/// makes the check's schedule and before the hide decision. Read by lines,
+/// for either line ending.
+#[test]
+fn the_creator_knows_a_camera_start_before_the_schedule_and_the_hide_decision() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let run = &file[start..];
+        let run = &run[..run.find("Ok(Box::new(app))").expect("the app")];
+        let set = "app.unopened_camera_start=parts.camera_start;";
+        assert_eq!(run.matches(set).count(), 1, "{run}");
+        let at = run.find(set);
+        for after in ["app.take_updates(", "app.start_unseen("] {
+            let later = run.find(after);
+            assert!(later.is_some() && at < later, "{after}: {run}");
+        }
+        assert_eq!(
+            run.matches("app.clear_leftovers=parts.clear_leftovers;")
+                .count(),
+            1,
+            "{run}"
+        );
+    }
+}
+
+/// With a tray, without one and with one whose presence is unknown, a
+/// start by a camera reader is made clear, hidden and never shown.
+#[test]
+fn a_camera_start_hides_its_window_with_and_without_the_tray() {
+    for case in ["present", "absent", "unknown"] {
+        let mut rig = camera_starting();
+        match case {
+            "absent" => rig.app.tray = None,
+            "unknown" => rig.tray.borrow_mut().unknown = true,
+            _ => {}
+        }
+        let said = lines_containing(OPENS_ITS_WINDOW, || rig.decide());
+        assert_eq!(said, 0, "{case}");
+        assert_eq!(rig.opacity.take(), [false], "{case}");
+        assert!(rig.app.hidden, "{case}");
+        assert!(!rig.app.ever_shown, "{case}");
+        let sent = rig.drawn(0, None);
+        assert!(sent.contains(&ViewportCommand::Visible(false)), "{case}");
+        assert!(!shows_window(&sent), "{case}: {sent:?}");
+        assert!(!rig.app.wanted(None), "{case}: no demand for a loop");
+    }
+}
+
+/// An app in the restart rig in `state`, with a tray, started by a camera
+/// reader: hidden, never shown.
+fn camera_restarting(state: DriverSetup) -> Restarting {
+    let mut rig = restarting_on(themed(), app(System::Macos), state, false);
+    tray_on(&mut rig.app);
+    rig.app.unopened_camera_start = true;
+    rig.app.ever_shown = false;
+    rig.app.hidden = true;
+    rig
+}
+
+/// What makes an unseen update start show its window by itself (the
+/// restart rule asks; a set-up step needs the user) shows nothing for a
+/// start by a camera reader; the twin, an unseen update start, shows.
+#[test]
+fn a_camera_start_shows_nothing_by_itself() {
+    for state in [
+        DriverSetup::ApprovedNotVisible,
+        DriverSetup::AwaitingApproval,
+    ] {
+        let mut rig = camera_restarting(state);
+        rig.script.front.set(Frontmost::Busy);
+        for ms in [0, 500, 1_000] {
+            let sent = rig.logic(ms, Some(false));
+            assert!(!shows_window(&sent), "{state:?} {ms}: {sent:?}");
+        }
+        assert!(rig.app.hidden && !rig.app.ever_shown, "{state:?}");
+        let mut twin = unseen_on(state);
+        twin.script.front.set(Frontmost::Busy);
+        let sent = twin.logic(0, Some(false));
+        assert!(shown_unasked(&sent), "{state:?}: the twin {sent:?}");
+    }
+}
+
+/// [`scheduled`] for a start by a camera reader: the state is known
+/// before the updates are taken, as the creator orders it.
+fn camera_scheduled() -> (App, ScriptedUpdates, Clocks) {
+    let mut app = app(System::Macos);
+    app.saved.user.auto_update = AutoUpdate::On;
+    app.unopened_camera_start = true;
+    app.clear_leftovers = counted_sweep;
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    script.set_verdict(passed_verdict());
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    app.fraction = Box::new(|| 0.5);
+    let clocks = Clocks::new();
+    schedule_at(&mut app, clocks.now);
+    take_sweeps();
+    (app, script, clocks)
+}
+
+#[test]
+fn a_camera_start_never_begins_the_check() {
+    let (mut app, script, mut clocks) = camera_scheduled();
+    assert!(app.schedule.is_none());
+    logic_passes(&mut app, &mut clocks, 3 * 60, MINUTE);
+    assert_eq!(script.asks(), 0);
+    assert_eq!(script.scheduled_asks(), 0);
+    // The twin: an ordinary start asks at 30 s.
+    let (mut twin, twin_script, mut twin_clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut twin, &mut twin_clocks, 60, HALF_SECOND);
+    assert_eq!(twin_script.asks(), 1);
+}
+
+#[test]
+fn hours_unopened_then_a_show_checks_at_thirty_seconds_and_not_before() {
+    let (mut app, script, mut clocks) = camera_scheduled();
+    logic_passes(&mut app, &mut clocks, 5 * 60, MINUTE);
+    let ctx = themed();
+    let _ = ctx.run_logic(&input(Some(false), false, Vec::new()), |ctx| {
+        app.open_camera_start(ctx);
+    });
+    assert!(!app.unopened_camera_start);
+    logic_passes(&mut app, &mut clocks, 59, HALF_SECOND);
+    assert_eq!(script.asks(), 0, "before 30 s");
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(script.asks(), 1, "at 30 s");
+}
+
+/// Before the clearing, a found version starts no download and a ready
+/// file begins no unattended install: the sweep reads "none ran", which
+/// no update gate takes as clean.
+///
+/// The gate is the sweep, which a camera start is given as "none ran";
+/// `main.rs`'s test `a_camera_start_takes_no_sweep_at_start` pins that at
+/// its source.
+#[test]
+fn a_camera_start_before_the_clearing_begins_no_download_and_no_unattended_install() {
+    let mut rig = auto_rig_with("camera-unopened", |rig| {
+        rig.app.unopened_camera_start = true;
+        rig.app.sweep = SweepHandle::none();
+        rig.app.schedule = None;
+    });
+    rig.script.find(signed_find("0.2.0"));
+    rig.hidden_until(500, 10_000, 500);
+    assert_eq!(take_download_spawns(), 0, "no download");
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    rig.hidden_until(10_500, 10_500 + 2 * FIVE_MINUTES_MS, 500);
+    assert!(!begun(&rig.app), "no unattended install");
+    assert!(rig.app.unopened_camera_start);
+}
+
+/// A start by a camera reader with a recording access seam and a counted
+/// sweep; the access script.
+fn camera_opened_rig() -> (Starting, ScriptedAccess) {
+    let mut rig = camera_starting();
+    let script = ScriptedAccess::new(Access::Granted);
+    rig.app.access = script.access();
+    rig.app.clear_leftovers = counted_sweep;
+    take_sweeps();
+    rig.decide();
+    (rig, script)
+}
+
+/// The run is an ordinary one: the sweep was taken once, asking at a loop
+/// start was allowed once, and a show nobody asked for shows again.
+fn assert_ordinary(rig: &mut Starting, script: &ScriptedAccess, way: &str) {
+    assert!(!rig.app.unopened_camera_start, "{way}");
+    assert_eq!(take_sweeps(), 1, "{way}");
+    assert_eq!(script.allows.get(), 1, "{way}");
+    let app = &mut rig.app;
+    let _ = rig
+        .ctx
+        .run_logic(&input(Some(false), false, Vec::new()), |ctx| {
+            app.hide(ctx);
+            app.show_unasked(ctx);
+        });
+    assert!(!rig.app.hidden, "{way}: an unasked show shows");
+}
+
+#[test]
+fn the_users_show_makes_it_an_ordinary_run() {
+    for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+        let (mut rig, script) = camera_opened_rig();
+        rig.tray.borrow_mut().queued.push(event);
+        rig.logic(0, Some(false));
+        assert!(!rig.app.hidden, "{event:?}");
+        assert_ordinary(&mut rig, &script, &format!("{event:?}"));
+        rig.open(1_000);
+        assert_eq!(take_sweeps(), 0, "{event:?}: one sweep for the run");
+        assert_eq!(script.allows.get(), 1, "{event:?}");
+    }
+    let (mut rig, script) = camera_opened_rig();
+    let opened = opened_again_on(&mut rig.app);
+    opened.send(()).expect("the receiver");
+    rig.logic(0, Some(false));
+    assert_ordinary(&mut rig, &script, "a reopen");
+    let (mut rig, script) = camera_opened_rig();
+    let app = &mut rig.app;
+    let _ = rig
+        .ctx
+        .run_logic(&input(Some(false), false, Vec::new()), |ctx| {
+            app.ask_quit(ctx, None, QuitAsked::Tray);
+        });
+    assert!(rig.app.quit_question.is_some());
+    assert_ordinary(&mut rig, &script, "the quit question");
+}
+
+/// With camera access undetermined, the tray's Open allows asking before
+/// the window asks anything of the keeper, once; the access step is shown.
+#[test]
+fn the_users_show_allows_asking_before_any_demand() {
+    let (mut rig, script) = camera_opened_rig();
+    script.status.set(Access::Pending);
+    let allowed_in_the_shows_pass = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&allowed_in_the_shows_pass);
+    let reads = Rc::clone(&script.reads);
+    *script.on_allow.borrow_mut() = Some(Box::new(move || seen.set(Some(reads.get()))));
+    rig.open(0);
+    assert_eq!(script.allows.get(), 1);
+    assert!(
+        allowed_in_the_shows_pass.get().is_some(),
+        "allowed in the show's pass"
+    );
+    rig.drawn(100, Some(true));
+    assert_eq!(rig.app.setup(), Some(SetupStep::CameraAccess));
+    rig.open(1_000);
+    assert_eq!(script.allows.get(), 1, "once for the run");
+}
+
+/// A reopen with access undetermined allows asking before any loop start.
+#[test]
+fn a_reopen_with_access_undetermined_asks_before_any_start() {
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = counted(System::Macos);
+    tray_on(&mut app);
+    let opacity = opacity_on(&mut app, 1);
+    let ctx = themed();
+    app.access = script.access();
+    app.unopened_camera_start = true;
+    app.clear_leftovers = counted_sweep;
+    take_sweeps();
+    app.start_unseen(&ctx);
+    assert_eq!(opacity.take(), [false]);
+    let at_allow = Rc::new(Cell::new(None));
+    let (seen, counted_starts) = (Rc::clone(&at_allow), Arc::clone(&starts));
+    *script.on_allow.borrow_mut() = Some(Box::new(move || {
+        seen.set(Some(counted_starts.load(Ordering::SeqCst)));
+    }));
+    let opened = opened_again_on(&mut app);
+    opened.send(()).expect("the receiver");
+    logic(&ctx, &mut app, Some(false), false);
+    assert_eq!(script.allows.get(), 1);
+    assert_eq!(at_allow.get(), Some(0), "no start before the allow");
+    assert!(!app.hidden && !app.unopened_camera_start);
+    assert_eq!(take_sweeps(), 1);
+}
+
+/// A reopen in a pass with a close request is ignored: its demand is made,
+/// the state holds and nothing is swept or allowed.
+#[test]
+fn an_ignored_reopen_clears_nothing() {
+    let (mut rig, script) = camera_opened_rig();
+    let opened = opened_again_on(&mut rig.app);
+    opened.send(()).expect("the receiver");
+    rig.logic_closing(0, Some(false), true);
+    assert!(rig.app.unopened_camera_start);
+    assert!(rig.app.hidden);
+    assert_eq!(take_sweeps(), 0);
+    assert_eq!(script.allows.get(), 0);
+}
+
+/// In each function through which the user causes a show, the state is
+/// cleared first: before the show and before the demand, except that a
+/// reopen clears only when it is not ignored. The last window's show is
+/// not the user's and clears nothing. In `show_on` and
+/// `drain_opened_again` `open_camera_start` comes before the demand, in
+/// `ask_quit` (which makes no demand) before the show; before the demand
+/// the order has no behaviour of its own, since the two calls share no
+/// state and no install can be in hand while a camera start is unopened,
+/// and it is kept so that it holds if that ever changes.
+#[test]
+fn every_user_show_clears_the_camera_start_before_its_demand() {
+    let text = include_str!("../app.rs").replace("\r\n", "\n");
+    let body = |signature: &str| -> Vec<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with(signature))
+            .unwrap_or_else(|| panic!("{signature}"));
+        lines[start..]
+            .iter()
+            .take_while(|line| **line != "    }")
+            .map(|line| line.trim().to_owned())
+            .collect()
+    };
+    let at = |lines: &[String], needle: &str| lines.iter().position(|l| l.contains(needle));
+    for function in ["fn show_on(", "fn ask_quit("] {
+        let lines = body(function);
+        let cleared = at(&lines, "self.open_camera_start(ctx);");
+        assert!(cleared.is_some(), "{function}");
+        for later in ["show_window(", "demand_now("] {
+            if let Some(found) = at(&lines, later) {
+                assert!(cleared < Some(found), "{function}: {later}");
+            }
+        }
+    }
+    let reopen = body("fn drain_opened_again(");
+    let guard = at(&reopen, "if !ignored {").expect("the guard");
+    assert_eq!(reopen[guard + 1], "self.open_camera_start(ctx);");
+    let demand = at(&reopen, "self.demand_now(ctx);").expect("the demand");
+    assert!(guard < demand && at(&reopen, "show_on(") > Some(demand));
+    let install = include_str!("install.rs").replace("\r\n", "\n");
+    assert!(!install.contains("open_camera_start"));
+}
+
+/// After the user's show a run started for a camera reader restarts as
+/// any run does: shown and focused on screen 3 with a clear front, it fires.
+#[test]
+fn an_opened_camera_start_restarts_as_any_run_does() {
+    let mut rig = camera_restarting(DriverSetup::ApprovedNotVisible);
+    rig.logic(0, Some(false));
+    assert_eq!(
+        rig.script.launches(),
+        0,
+        "the premise: nothing while unopened"
+    );
+    let app = &mut rig.app;
+    let _ = rig
+        .ctx
+        .run_logic(&input(Some(false), false, Vec::new()), |ctx| {
+            app.show_on(ctx, Screen::Main);
+        });
+    assert!(!rig.app.unopened_camera_start);
+    rig.fire(100);
+}
+
+/// A start by a camera reader whose window is not opened, its source
+/// [`Scripted`] with one counted reader, its camera access as `access`
+/// says; the reading run, its steps and its start count.
+fn camera_reading(access: Access) -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
+    let (mut run, steps, starts) = scripted_on(System::Macos, settings(), None, true);
+    run.app.access = ScriptedAccess::new(access).access();
+    run.app.unopened_camera_start = true;
+    let ctx = run.ctx.clone();
+    run.app.start_unseen(&ctx);
+    assert!(run.app.hidden, "the premise: hidden");
+    (run, steps, starts)
+}
+
+/// The reader's start fails with the permission error (access
+/// undetermined, read only); the user's show then brings the access step,
+/// under which no start is made by itself; the step's button asks the
+/// system once, and after the grant the start comes, as in any run.
+///
+/// The rig's source is the scripted one, so the refusal by the read is
+/// scripted (`Access::Pending`). What starts the loop after the grant is
+/// the window's demand once the access step is gone: the set-up no longer
+/// shows a step, so the shown window wants its preview, as in any run.
+/// That a camera start's real source reads and does not ask until asking
+/// is allowed, and then asks once, is proved in `source.rs`'s own tests.
+#[test]
+fn a_camera_start_refused_by_the_read_starts_after_the_access_step_is_answered() {
+    let (mut run, steps, starts) = camera_reading(Access::Pending);
+    let script = ScriptedAccess::new(Access::Pending);
+    run.app.access = script.access();
+    let ctx = run.ctx.clone();
+    // As `run` wires it: the answer makes the next pass read the status.
+    run.app.set_access_wake(waker(&ctx));
+    logic(&ctx, &mut run.app, Some(false), false);
+    await_start(&run, &starts, 1);
+    steps
+        .send(Step::Asked(Access::Pending))
+        .expect("the source");
+    await_failure(&run);
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    logic(&ctx, &mut run.app, Some(true), false);
+    for _ in 0..3 {
+        let tree = pass_run(&mut run);
+        assert!(shows_step(&run.app, &tree), "the access step");
+    }
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "none while the step shows"
+    );
+    press_get_started(&ctx, &mut run.app);
+    assert_eq!(script.requests.get(), 1);
+    script.answer(Access::Granted);
+    for _ in 0..3 {
+        pass_run(&mut run);
+    }
+    await_start(&run, &starts, 2);
+    steps
+        .send(Step::Asked(Access::Granted))
+        .expect("the source");
+}
+
+/// Whether a run started for a camera reader has something to do, by case:
+/// the window, the keeper's phase, the reader count, whether reader starts
+/// were last allowed (the tray is there and nothing blocks them), and a
+/// quit in hand.
+#[test]
+fn camera_busy_table() {
+    use crate::keeper::Phase;
+    let mut app = app(System::Macos);
+    let base = app.keeper.view();
+    let (zero, one) = (ReaderCount::Known(0), ReaderCount::Known(1));
+    // (case, hidden, phase, readers, reader starts last allowed, quitting, busy)
+    let rows = [
+        (
+            "known zero and idle",
+            true,
+            Phase::Idle,
+            zero,
+            Some(true),
+            false,
+            false,
+        ),
+        (
+            "a reader, the tray, a running loop",
+            true,
+            Phase::Running,
+            one,
+            Some(true),
+            false,
+            true,
+        ),
+        (
+            "a reader, the tray, no loop after a failed start",
+            true,
+            Phase::Idle,
+            one,
+            Some(true),
+            false,
+            true,
+        ),
+        (
+            "a reader with no tray",
+            true,
+            Phase::Idle,
+            one,
+            Some(false),
+            false,
+            false,
+        ),
+        (
+            "a reader before the first sync",
+            true,
+            Phase::Idle,
+            one,
+            None,
+            false,
+            false,
+        ),
+        (
+            "an unknown count with no loop",
+            true,
+            Phase::Idle,
+            ReaderCount::Unknown,
+            Some(true),
+            false,
+            false,
+        ),
+        (
+            "a loop starting",
+            true,
+            Phase::Starting,
+            zero,
+            Some(true),
+            false,
+            true,
+        ),
+        (
+            "a loop stopping",
+            true,
+            Phase::Stopping,
+            zero,
+            Some(true),
+            false,
+            true,
+        ),
+        (
+            "a reader gone and the loop stopped",
+            true,
+            Phase::Idle,
+            zero,
+            Some(true),
+            false,
+            false,
+        ),
+        ("quitting", true, Phase::Idle, zero, Some(true), true, true),
+        (
+            "the window shown",
+            false,
+            Phase::Idle,
+            zero,
+            Some(true),
+            false,
+            true,
+        ),
+    ];
+    for (case, hidden, phase, readers, sent, quitting, busy) in rows {
+        app.hidden = hidden;
+        app.reader_starts_sent = sent;
+        app.quitting = quitting;
+        let view = crate::keeper::LoopView {
+            phase,
+            readers,
+            ..base
+        };
+        assert_eq!(app.camera_busy(&view), busy, "{case}");
+    }
+}
+
+/// One pass of `App::logic` on the rig: its steps in that function's order
+/// (`App::logic` reads the real clock, so no test drives it), with the
+/// rig's clocks moved by `monotonic` and `wall` first; whether the run is
+/// quitting after it.
+fn camera_logic(
+    ctx: &egui::Context,
+    app: &mut App,
+    clocks: &mut Clocks,
+    (monotonic, wall): (Duration, Duration),
+    visible: Option<bool>,
+) -> bool {
+    clocks.now.0 += monotonic;
+    clocks.now.1 += wall;
+    let now = clocks.now;
+    let _ = ctx.run_logic(&input(visible, false, Vec::new()), |ctx| {
+        let gaps = app.measure_gaps(now);
+        app.woke_now = schedule::woke(gaps);
+        app.gaps_now = gaps;
+        app.on_logic(ctx, now.0);
+        app.pass_schedule(gaps);
+        app.quit_if_camera_idle(ctx, gaps);
+    });
+    app.quitting
+}
+
+const SEVEN_SECONDS: Duration = Duration::from_secs(7);
+
+/// Logic passes 7 s apart on both clocks from a first pass, for `passes`
+/// passes after it, with the keeper's turn awaited after each; the pass at
+/// which the run quit, if any.
+fn camera_passes(
+    ctx: &egui::Context,
+    app: &mut App,
+    passes: u32,
+    visible: Option<bool>,
+) -> Option<u32> {
+    let mut clocks = Clocks::new();
+    for pass in 0..=passes {
+        let step = if pass == 0 {
+            Duration::ZERO
+        } else {
+            SEVEN_SECONDS
+        };
+        let quit = camera_logic(ctx, app, &mut clocks, (step, step), visible);
+        assert!(app.keeper.wait_for_turn(GUARD));
+        if quit {
+            return Some(pass);
+        }
+    }
+    None
+}
+
+/// Through the steps of `App::logic`, passes 7 s apart with nothing to do
+/// end the run at the first pass at or past 30 s (35 s), not at 28 s; a
+/// wake in between starts the count again.
+#[test]
+fn a_camera_start_quits_through_the_real_pass_order() {
+    let mut rig = camera_starting();
+    rig.decide();
+    let (ctx, app) = (rig.ctx.clone(), &mut rig.app);
+    assert_eq!(camera_passes(&ctx, app, 10, Some(false)), Some(5));
+    assert!(app.quitting);
+    let mut rig = camera_starting();
+    rig.decide();
+    let (ctx, app) = (rig.ctx.clone(), &mut rig.app);
+    let mut clocks = Clocks::new();
+    let steps = |n| vec![(SEVEN_SECONDS, SEVEN_SECONDS); n];
+    let mut walk = vec![(Duration::ZERO, Duration::ZERO)];
+    walk.extend(steps(4));
+    // 28 s counted; then a pass after a sleep: the wall ran on.
+    walk.push((SEVEN_SECONDS, Duration::from_secs(600)));
+    walk.extend(steps(4));
+    // Each pass after a finished turn: idle time counts only on a view the
+    // keeper has renewed since the pass before.
+    for (pass, step) in walk.into_iter().enumerate() {
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let quit = camera_logic(&ctx, app, &mut clocks, step, Some(false));
+        assert!(!quit, "pass {pass}: the wake started the count again");
+    }
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert!(camera_logic(
+        &ctx,
+        app,
+        &mut clocks,
+        (SEVEN_SECONDS, SEVEN_SECONDS),
+        Some(false)
+    ));
+}
+
+/// The idle quit is called in `App::logic` after the logic pass, on the
+/// line after the schedule's pass, with the same measure. Read by lines
+/// from text with either line ending.
+#[test]
+fn the_idle_quit_is_called_in_logic_after_on_logic_beside_the_schedule() {
+    for ending in ["\n", "\r\n"] {
+        // `lines` and `trim` take either ending off.
+        let text = include_str!("../app.rs")
+            .replace("\r\n", "\n")
+            .replace('\n', ending);
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let start = lines
+            .iter()
+            .position(|line| {
+                line.starts_with(
+                    "fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame)",
+                )
+            })
+            .expect("fn logic(");
+        let logic: Vec<&str> = lines[start..]
+            .iter()
+            .take_while(|line| **line != "}")
+            .copied()
+            .collect();
+        let at = |needle: &str| logic.iter().position(|line| line.contains(needle));
+        let pass = at("on_logic(").expect("the logic pass");
+        let schedule = at("self.pass_schedule(gaps);").expect("the schedule");
+        let quit = at("self.quit_if_camera_idle(ctx, gaps);").expect("the idle quit");
+        assert!(pass < quit, "{logic:?}");
+        assert_eq!(quit, schedule + 1, "{logic:?}");
+        let calls = logic
+            .iter()
+            .filter(|line| line.contains("quit_if_camera_idle("))
+            .count();
+        assert_eq!(calls, 1);
+    }
+}
+
+/// An app on a [`Demanding`] source with the count at `Known(1)`, started
+/// by a camera reader and hidden; with a tray when `tray`.
+fn camera_demanding(tray: bool) -> (egui::Context, App) {
+    let (mut app, count) = demanding_app();
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    if tray {
+        tray_on(&mut app);
+    }
+    let ctx = themed();
+    app.unopened_camera_start = true;
+    app.start_unseen(&ctx);
+    assert!(app.hidden, "the premise: hidden");
+    (ctx, app)
+}
+
+#[test]
+fn a_camera_start_with_a_counted_reader_and_its_tray_never_ends_by_the_idle_rule() {
+    let (ctx, mut app) = camera_demanding(true);
+    assert_eq!(camera_passes(&ctx, &mut app, 20, Some(false)), None);
+    assert_ne!(app.keeper.view().phase, crate::keeper::Phase::Idle);
+}
+
+/// With no tray no loop is started for the reader, and the reader alone
+/// does not keep the run: it ends at the first pass at or past 30 s.
+#[test]
+fn a_reader_with_no_tray_does_not_keep_a_camera_start() {
+    let (ctx, mut app) = camera_demanding(false);
+    assert_eq!(camera_passes(&ctx, &mut app, 10, Some(false)), Some(5));
+    assert_eq!(app.keeper.view().generation, 0, "no loop was started");
+}
+
+/// A source whose `readers` waits, with no bound, until the sender of its
+/// receiver is dropped, and then answers a count of zero at once on every
+/// call. Its starts fail; no test here asks for one.
+struct HeldReaders(std::sync::mpsc::Receiver<()>);
+
+impl LoopSource for HeldReaders {
+    fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+        Err(FATAL)
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        // A bound would let the first turn finish by itself on a slow
+        // machine; the dropped sender ends the wait, also on a panic.
+        let _ = self.0.recv();
+        Some(ReaderCount::Known(0))
+    }
+}
+
+/// While the keeper's first turn is held, the view says "no reader" from
+/// before any turn: 70 s of idle passes count nothing. From the first
+/// turn on the count runs, and the run ends at the fifth pass (35 s).
+#[test]
+fn a_camera_start_counts_no_idle_time_while_the_keeper_finishes_no_turn() {
+    // Bound before the app, so it is dropped after it, also on unwind.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let keeper = spawn(Box::new(HeldReaders(held)), settings());
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    let ctx = themed();
+    app.unopened_camera_start = true;
+    app.start_unseen(&ctx);
+    assert!(app.hidden, "the premise: hidden");
+    let mut clocks = Clocks::new();
+    for pass in 0..=10 {
+        let step = if pass == 0 {
+            Duration::ZERO
+        } else {
+            SEVEN_SECONDS
+        };
+        let quit = camera_logic(&ctx, &mut app, &mut clocks, (step, step), Some(false));
+        assert!(!quit, "pass {pass}: idle time counted on a stale view");
+    }
+    assert_eq!(app.keeper.turns_finished(), 0, "the premise: held");
+    drop(release);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    let mut quit_at = None;
+    for pass in 1..=10 {
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let step = (SEVEN_SECONDS, SEVEN_SECONDS);
+        if camera_logic(&ctx, &mut app, &mut clocks, step, Some(false)) {
+            quit_at = Some(pass);
+            break;
+        }
+    }
+    assert_eq!(quit_at, Some(5));
+}
+
+/// The turn count is remembered at every pass that reaches the clock, a
+/// busy one and one after a wake included: each pass's remembered number
+/// lies between the counts read just before and just after it.
+#[test]
+fn the_remembered_turn_is_updated_on_every_pass_that_reaches_the_clock() {
+    let (ctx, mut app) = camera_demanding(true);
+    let mut clocks = Clocks::new();
+    let steps = [
+        (SEVEN_SECONDS, SEVEN_SECONDS),
+        (SEVEN_SECONDS, SEVEN_SECONDS),
+        (SEVEN_SECONDS, Duration::from_secs(600)),
+    ];
+    for (pass, step) in steps.into_iter().enumerate() {
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let before = app.keeper.turns_finished();
+        let measured_from = app.clocks;
+        assert!(!camera_logic(
+            &ctx,
+            &mut app,
+            &mut clocks,
+            step,
+            Some(false)
+        ));
+        let after = app.keeper.turns_finished();
+        let remembered = app.camera_turns;
+        assert!(
+            before <= remembered && remembered <= after,
+            "pass {pass}: {before} <= {remembered} <= {after}"
+        );
+        // The pass's own measure, taken again between the same two clock
+        // readings (the pass's `woke_now` is taken by the install's part).
+        let measured_at = app.clocks.expect("the pass's clocks");
+        app.clocks = measured_from;
+        let gaps = app.measure_gaps(measured_at);
+        assert_eq!(
+            schedule::woke(gaps),
+            pass == 2,
+            "pass {pass}: the premise: a wake {gaps:?}"
+        );
+        if pass < 2 {
+            assert!(
+                app.camera_busy(&app.keeper.view()),
+                "pass {pass}: the premise: busy"
+            );
+        }
+    }
+}
+
+/// A keeper whose thread has ended finishes no more turns, and its view is
+/// final: an idle run on it ends at the first pass at or past 30 s, as on a
+/// live keeper, and does not stay for good. The test ends the keeper by its
+/// quit without the window quitting, which the product does not do (there a
+/// quit sets the window's own quitting first); it proves the clause for a
+/// keeper that ended by a panic at idle.
+#[test]
+fn a_camera_start_whose_keeper_thread_has_ended_ends_by_the_idle_rule() {
+    let mut rig = camera_starting();
+    rig.decide();
+    let (ctx, app) = (rig.ctx.clone(), &mut rig.app);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(
+        app.keeper.quit_and_wait(GUARD),
+        crate::keeper::QuitOutcome::Stopped
+    );
+    assert!(!app.quitting, "the premise: the window does not quit");
+    let mut clocks = Clocks::new();
+    let mut quit_at = None;
+    for pass in 0..=10 {
+        let step = if pass == 0 {
+            Duration::ZERO
+        } else {
+            SEVEN_SECONDS
+        };
+        if camera_logic(&ctx, app, &mut clocks, (step, step), Some(false)) {
+            quit_at = Some(pass);
+            break;
+        }
+    }
+    assert_eq!(quit_at, Some(5));
+}
+
+/// A source whose `readers` answers a count of zero at once until the test
+/// arms its hold; from then on a call says that it has entered and waits,
+/// with no bound, until the sender of its release is dropped. Its starts
+/// fail; no test here asks for one.
+struct LaterHeldReaders {
+    armed: Arc<AtomicBool>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl LoopSource for LaterHeldReaders {
+    fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+        Err(FATAL)
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        if self.armed.load(Ordering::SeqCst) {
+            let _ = self.entered.send(());
+            // The dropped sender ends the wait, also on a panic.
+            let _ = self.release.recv();
+        }
+        Some(ReaderCount::Known(0))
+    }
+}
+
+/// Idle time counts only on a turn finished since the pass before, not on
+/// one finished at any time: while a later turn is held, ten idle passes
+/// 7 s apart count nothing; once turns finish again the run ends at the
+/// fifth pass (35 s).
+#[test]
+fn a_camera_start_counts_no_idle_time_while_a_later_turn_blocks() {
+    // Bound before the app, so it is dropped after it, also on unwind:
+    // dropping the app does not wait for the keeper's thread, and the
+    // dropped sender then frees it, so the test cannot hang.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (entered, entries) = std::sync::mpsc::channel::<()>();
+    let armed = Arc::new(AtomicBool::new(false));
+    let source = LaterHeldReaders {
+        armed: Arc::clone(&armed),
+        entered,
+        release: held,
+    };
+    let keeper = spawn(Box::new(source), settings());
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    let ctx = themed();
+    app.unopened_camera_start = true;
+    app.start_unseen(&ctx);
+    assert!(app.hidden, "the premise: hidden");
+    assert!(app.keeper.wait_for_turn(GUARD));
+    armed.store(true, Ordering::SeqCst);
+    assert!(entries.recv_timeout(GUARD).is_ok(), "the premise: held");
+    // After the hold, so no turn finishes between this pass and the next.
+    let mut clocks = Clocks::new();
+    let zero = (Duration::ZERO, Duration::ZERO);
+    assert!(!camera_logic(
+        &ctx,
+        &mut app,
+        &mut clocks,
+        zero,
+        Some(false)
+    ));
+    let frozen = app.keeper.turns_finished();
+    for pass in 1..=10 {
+        let step = (SEVEN_SECONDS, SEVEN_SECONDS);
+        let quit = camera_logic(&ctx, &mut app, &mut clocks, step, Some(false));
+        assert!(!quit, "pass {pass}: idle time counted on a stale view");
+    }
+    assert_eq!(app.keeper.turns_finished(), frozen, "the premise: held");
+    armed.store(false, Ordering::SeqCst);
+    drop(release);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    let mut quit_at = None;
+    for pass in 1..=10 {
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let step = (SEVEN_SECONDS, SEVEN_SECONDS);
+        if camera_logic(&ctx, &mut app, &mut clocks, step, Some(false)) {
+            quit_at = Some(pass);
+            break;
+        }
+    }
+    assert_eq!(quit_at, Some(5));
+}
+
+/// A counted reader that the keeper may start a loop for keeps a run
+/// started for a camera reader, also after a start for it that failed
+/// (here with the permission error; no second start is made by itself):
+/// [`App::camera_busy`]'s table row "a reader, the tray, no loop after a
+/// failed start". The run ends by the idle rule only after the reader has
+/// left: at the first pass at or past 30 s after the count reads zero.
+///
+/// The rig's scripted source reports the count as it is. The real source
+/// passes a count above zero through its guard (`guarded` in `source.rs`,
+/// described on its `readers`): at the count's arrival it reads the
+/// camera access status once, and unless that read said granted or a
+/// grant came after it, the count is `Unknown`. So with camera access not
+/// granted the real source counts no reader, no start is tried, and the
+/// run ends by the unknown-count rule (the table's row "an unknown count
+/// with no loop").
+#[test]
+fn a_camera_start_whose_readers_start_failed_keeps_running_while_the_reader_is_counted() {
+    let (mut run, steps, starts) = camera_reading(Access::Pending);
+    let ctx = run.ctx.clone();
+    logic(&ctx, &mut run.app, Some(false), false);
+    await_start(&run, &starts, 1);
+    steps
+        .send(Step::Asked(Access::Pending))
+        .expect("the source");
+    await_failure(&run);
+    assert_eq!(camera_passes(&ctx, &mut run.app, 10, Some(false)), None);
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "no second start");
+    let view = run.app.keeper.view();
+    assert_eq!(view.phase, crate::keeper::Phase::Idle);
+    assert!(view.start_error.is_some(), "the first start's error");
+    assert_eq!(view.readers, ReaderCount::Known(1));
+    assert_eq!(run.app.reader_starts_sent, Some(true));
+    assert!(run.app.unopened_camera_start && run.app.hidden);
+    // The reader leaves.
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(run.app.keeper.view().readers, ReaderCount::Known(0));
+    assert_eq!(camera_passes(&ctx, &mut run.app, 10, Some(false)), Some(5));
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "no second start");
+}
+
+/// A window that is shown is always busy: such a run never ends by the
+/// idle rule, even with the state held.
+#[test]
+fn a_shown_window_never_ends_by_the_idle_rule() {
+    let mut rig = camera_starting();
+    rig.decide();
+    rig.app.hidden = false;
+    let (ctx, app) = (rig.ctx.clone(), &mut rig.app);
+    assert_eq!(camera_passes(&ctx, app, 20, Some(true)), None);
+    assert!(app.unopened_camera_start, "the premise: the state held");
+}
+
+/// Opened by the user and then hidden to the tray, the run is an ordinary
+/// one and never ends by the idle rule.
+#[test]
+fn an_opened_then_hidden_camera_start_never_ends_by_the_idle_rule() {
+    let (mut rig, _script) = camera_opened_rig();
+    rig.tray.borrow_mut().queued.push(TrayEvent::Open);
+    rig.logic(0, Some(false));
+    assert!(!rig.app.unopened_camera_start);
+    let (ctx, app) = (rig.ctx.clone(), &mut rig.app);
+    let _ = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| app.hide(ctx));
+    assert!(app.hidden);
+    assert_eq!(camera_passes(&ctx, app, 20, Some(false)), None);
+}
+
+/// In the restart state (the driver asks for a restart of Garim) a start
+/// by a camera reader with a counted reader and its tray asks nothing,
+/// launches nothing, stays hidden, starts no loop (reader starts are
+/// blocked there), and ends by the idle rule at the first pass at or past
+/// 30 s.
+#[test]
+fn an_unopened_camera_start_in_the_restart_state_asks_nothing_and_fires_nothing() {
+    let (mut app, count) = demanding_app();
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    tray_on(&mut app);
+    let mut rig = restarting_on(themed(), app, DriverSetup::ApprovedNotVisible, false);
+    rig.app.unopened_camera_start = true;
+    let ctx = rig.ctx.clone();
+    rig.app.start_unseen(&ctx);
+    assert!(rig.app.hidden, "the premise: hidden");
+    assert_eq!(camera_passes(&ctx, &mut rig.app, 10, Some(false)), Some(5));
+    assert_eq!(rig.script.launches(), 0);
+    assert!(rig.app.hidden && !rig.app.ever_shown);
+    assert_eq!(rig.app.keeper.view().generation, 0, "no loop was started");
+}
+
+/// With its tray a start by a camera reader starts a loop for a reader
+/// while hidden, as a hidden ordinary Garim does; with no tray it starts
+/// none (the driver then shows its own frame).
+#[test]
+fn a_camera_start_with_the_tray_starts_a_loop_for_a_reader_and_none_without_it() {
+    for tray in [true, false] {
+        let (mut app, count) = demanding_app();
+        if tray {
+            tray_on(&mut app);
+        }
+        let ctx = themed();
+        app.unopened_camera_start = true;
+        app.start_unseen(&ctx);
+        assert!(app.hidden, "{tray}: the premise");
+        assert_eq!(
+            a_reader_started_a_loop(&ctx, &mut app, &count),
+            tray,
+            "{tray}"
+        );
+        assert!(app.unopened_camera_start && app.hidden, "{tray}");
+    }
+}
+
+/// The window is built from the system and the strings alone: nothing of a
+/// start by a camera reader reaches eframe's options (its event-loop hook
+/// is `main`'s, chosen from the marker). By source text, since `run`
+/// opens a real window: `native_options` takes only those two, `run`
+/// calls it with them, and nothing before `eframe::run_native(` reads the
+/// camera start. Read by lines, for either line ending.
+#[test]
+fn the_window_builder_is_the_same_for_a_camera_start() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let built = "fnnative_options(system:System,strings:&Strings)->eframe::NativeOptions{";
+        assert_eq!(file.matches(built).count(), 1);
+        let start = file.find("pubfnrun(").expect("run");
+        let run = &file[start..];
+        let run = &run[..run.find("eframe::run_native(").expect("run_native")];
+        assert_eq!(
+            run.matches("letmutoptions=native_options(platform::SYSTEM,&parts.strings);")
+                .count(),
+            1,
+            "{run}"
+        );
+        assert!(!run.contains("camera_start"), "{run}");
+        let options = &file[file.find(built).expect("native_options")..];
+        let options = &options[..options.find("fntray_labels(").expect("the next fn")];
+        assert!(!options.contains("camera"), "{options}");
+    }
+}
+
+/// What the user sees on opening with access undetermined: the camera
+/// access step, not the "permission off" row.
+#[test]
+fn a_camera_start_opened_with_access_undetermined_shows_the_access_step() {
+    let (mut run, steps, starts) = camera_reading(Access::Pending);
+    let ctx = run.ctx.clone();
+    logic(&ctx, &mut run.app, Some(false), false);
+    await_start(&run, &starts, 1);
+    steps
+        .send(Step::Asked(Access::Pending))
+        .expect("the source");
+    await_failure(&run);
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    logic(&ctx, &mut run.app, Some(true), false);
+    let tree = pass_run(&mut run);
+    assert_eq!(run.app.setup(), Some(SetupStep::CameraAccess));
+    assert!(shows_step(&run.app, &tree));
+}
+
+// The driver set-up told that the user asked to see the window.
+
+/// Gives `app` a driver seam that counts the user's shows it is told of,
+/// and is otherwise inert; the count.
+fn telling_on(app: &mut App) -> Rc<std::cell::Cell<u32>> {
+    let told = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&told);
+    app.driver = DriverSetupSeam {
+        user_opened: Box::new(move || count.set(count.get() + 1)),
+        ..DriverSetupSeam::not_applicable()
+    };
+    told
+}
+
+/// One logic pass with the window visible in which `act` is given the app.
+fn acting_on(ctx: &egui::Context, app: &mut App, mut act: impl FnMut(&mut App, &egui::Context)) {
+    let _ = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+        act(app, ctx);
+    });
+}
+
+/// Each of the user's own shows tells the driver once: the tray's Open,
+/// Settings and Help, a reopen of a hidden window (once, through
+/// `show_on`), a reopen of a shown one, and the start of a run that opens
+/// its window shown by the user's act.
+#[test]
+fn the_users_show_tells_the_driver() {
+    let ctx = themed();
+    for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+        let mut app = app(System::Macos);
+        let record = tray_on(&mut app);
+        let told = telling_on(&mut app);
+        app.hidden = true;
+        record.borrow_mut().queued.push(event);
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(!app.hidden, "{event:?}: the premise");
+        assert_eq!(told.get(), 1, "{event:?}");
+    }
+    for hidden in [true, false] {
+        let mut app = app(System::Macos);
+        tray_on(&mut app);
+        let told = telling_on(&mut app);
+        app.hidden = hidden;
+        let opened = opened_again_on(&mut app);
+        opened.send(()).expect("the receiver");
+        logic(&ctx, &mut app, Some(!hidden), false);
+        assert!(!app.hidden, "hidden {hidden}: the premise");
+        assert_eq!(told.get(), 1, "a reopen, hidden {hidden}");
+    }
+    for update_start in [None, Some(UpdateStart::Pressed)] {
+        let mut rig = starting_on(System::Macos, update_start);
+        let told = telling_on(&mut rig.app);
+        rig.decide();
+        assert!(!rig.app.hidden, "{update_start:?}: the premise");
+        rig.logic(0, Some(true));
+        assert_eq!(told.get(), 1, "{update_start:?}");
+    }
+}
+
+/// No show the user did not ask for tells the driver: the show nobody
+/// asked for (the restart rule's ask and a set-up step's both go through
+/// `show_unasked`), the window after a failed launch, the install's last
+/// window, the quit question by the tray's Quit and by a close with a
+/// reader, and a reopen in a closing pass.
+#[test]
+fn an_unasked_show_does_not_tell_the_driver() {
+    let ctx = themed();
+    for ever_shown in [false, true] {
+        let mut app = app(System::Macos);
+        let told = telling_on(&mut app);
+        app.hidden = true;
+        app.ever_shown = ever_shown;
+        acting_on(&ctx, &mut app, |app, ctx| app.show_unasked(ctx));
+        acting_on(&ctx, &mut app, |app, ctx| app.show_after_failed_launch(ctx));
+        assert!(!app.hidden, "the premise");
+        assert_eq!(told.get(), 0, "ever shown {ever_shown}");
+    }
+    let (parts_ctx, mut last) = parts_app();
+    let told = telling_on(&mut last);
+    last.hidden = true;
+    with_parts(&parts_ctx, &mut last, |parts| {
+        parts.last_window(AtPath::Nothing)
+    });
+    assert!(!last.hidden, "the last window: the premise");
+    assert_eq!(told.get(), 0, "the last window");
+    for close in [false, true] {
+        let mut run = reading();
+        let told = telling_on(&mut run.app);
+        if close {
+            run.app.tray = None;
+            logic(&run.ctx, &mut run.app, Some(true), true);
+        } else {
+            run.quit(Some(true));
+        }
+        assert!(
+            run.app.quit_question.is_some(),
+            "close {close}: the premise"
+        );
+        assert_eq!(told.get(), 0, "the quit question, close {close}");
+    }
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let told = telling_on(&mut app);
+    let opened = opened_again_on(&mut app);
+    opened.send(()).expect("the receiver");
+    logic(&ctx, &mut app, Some(true), true);
+    assert_eq!(told.get(), 0, "an ignored reopen");
+}
+
+/// An unattended update start whose restart rule answers Ask shows its
+/// window in one pass, unasked, and tells nothing. The rig's own driver
+/// seam keeps the restart state; only its `user_opened` is counted.
+#[test]
+fn an_unattended_start_that_must_ask_does_not_tell_the_driver() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    let told = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&told);
+    rig.app.driver.user_opened = Box::new(move || count.set(count.get() + 1));
+    rig.script.front.set(Frontmost::Busy);
+    let sent = rig.logic(0, Some(false));
+    assert_eq!(rig.app.restart, Restart::Ask, "the premise");
+    assert!(shown_unasked(&sent), "the premise: {sent:?}");
+    assert_eq!(told.get(), 0);
+}
+
+/// A set-up screen's quit with a reader counted raises the quit question
+/// and tells nothing.
+#[test]
+fn a_setup_screens_quit_with_a_reader_does_not_tell_the_driver() {
+    let mut run = reading();
+    let told = telling_on(&mut run.app);
+    let (at, _) = now();
+    acting_on(&run.ctx, &mut run.app, |app, ctx| {
+        app.quit_from_tray(ctx, at)
+    });
+    assert!(run.app.quit_question.is_some(), "the premise");
+    assert_eq!(told.get(), 0);
+}
+
+/// While a restart is launching, and after an install's hand-over, the
+/// tray's Open, Settings and Help show nothing, so they tell nothing.
+#[test]
+fn the_trays_open_while_launching_or_handed_over_does_not_tell_the_driver() {
+    let ctx = themed();
+    for handed_over in [false, true] {
+        for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+            let mut app = app(System::Macos);
+            let record = tray_on(&mut app);
+            let told = telling_on(&mut app);
+            app.hidden = true;
+            if handed_over {
+                app.installing.handed_over = true;
+            } else {
+                app.attempt = Attempt::Launching;
+                app.launch_deadline = Some(rig_now() + Duration::from_secs(60));
+            }
+            record.borrow_mut().queued.push(event);
+            logic(&ctx, &mut app, Some(false), false);
+            assert!(app.hidden, "{event:?}, handed over {handed_over}");
+            assert_eq!(told.get(), 0, "{event:?}, handed over {handed_over}");
+        }
+    }
+}
+
+/// A restart's successor, shown or silent, tells nothing at its start or
+/// at its first pass: nobody acted.
+#[test]
+fn a_restarts_successor_does_not_tell_the_driver_at_its_first_pass() {
+    for silent in [false, true] {
+        let mut rig = starting_on(System::Macos, None);
+        rig.app.restart_seam = RestartSeam::never_as_successor();
+        rig.app.silent_successor = silent;
+        let told = telling_on(&mut rig.app);
+        rig.decide();
+        assert_eq!(rig.app.hidden, silent, "silent {silent}: the premise");
+        rig.logic(0, Some(!silent));
+        assert_eq!(told.get(), 0, "silent {silent}");
+    }
+}
+
+/// An unattended update start tells nothing, hidden behind its tray or
+/// opening its window for want of one, and nor does a start by a camera
+/// reader.
+#[test]
+fn a_silent_start_tells_the_driver_nothing_with_or_without_a_tray() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    let told = telling_on(&mut rig.app);
+    rig.decide();
+    assert!(rig.app.hidden, "the premise: it stays hidden");
+    rig.logic(0, Some(false));
+    assert_eq!(told.get(), 0, "an unattended start with a tray");
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.app.tray = None;
+    let told = telling_on(&mut rig.app);
+    rig.decide();
+    assert!(!rig.app.hidden, "the premise: it opens its window");
+    rig.logic(0, Some(true));
+    assert_eq!(told.get(), 0, "an unattended start with no tray");
+    let mut rig = camera_starting();
+    let told = telling_on(&mut rig.app);
+    rig.decide();
+    assert!(rig.app.hidden, "the premise: a camera start is hidden");
+    rig.logic(0, Some(false));
+    assert_eq!(told.get(), 0, "a camera start");
+}
+
+/// The driver is told at the user's shows only: three places in the
+/// window's code, in `show_on` after the camera start is opened and
+/// before the demand, in `drain_opened_again` before its in-place show,
+/// and in `start_unseen` behind the successor's exclusion; never in the
+/// install's parts. Any other spelling of a call in `app.rs` changes the
+/// counts below, and the window's other modules that could show the
+/// window do not name the seam at all; a new such module is added to the
+/// list at the end. Read by lines, for either line ending.
+#[test]
+fn the_driver_is_told_of_the_users_show_at_three_places_only() {
+    const CALL: &str = "user_opened)(";
+    const CALL_LINE: &str = "(self.driver.user_opened)();";
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let text = with(include_str!("../app.rs"));
+        let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+        let product = lines
+            .iter()
+            .position(|l| l.starts_with("#[cfg(test)]"))
+            .unwrap_or(lines.len());
+        let product_lines = &lines[..product];
+        // The seam's own lines, spelt `user_opened:`: the field's
+        // declaration, and its line in `not_applicable` and in `of`.
+        let seam = product_lines.iter().filter(|l| l.contains("user_opened:"));
+        assert_eq!(seam.count(), 3);
+        // `.user_opened`, four times: the three calls, each a line of its
+        // own spelt `CALL_LINE`, and `of`'s `opener.user_opened_window()`.
+        let dotted: Vec<&&str> = product_lines
+            .iter()
+            .filter(|l| l.contains(".user_opened"))
+            .collect();
+        let not_calls: Vec<&&&str> = dotted.iter().filter(|l| l.trim() != CALL_LINE).collect();
+        assert_eq!(not_calls.len(), 1, "{not_calls:?}");
+        assert!(
+            not_calls[0].contains("opener.user_opened_window()"),
+            "{not_calls:?}"
+        );
+        assert_eq!(dotted.len(), 4, "{dotted:?}");
+        let calls = product_lines.iter().filter(|l| l.contains(CALL));
+        assert_eq!(calls.count(), 3);
+        let body = |signature: &str| -> Vec<String> {
+            let start = lines
+                .iter()
+                .position(|line| line.trim_start().starts_with(signature))
+                .unwrap_or_else(|| panic!("{signature}"));
+            lines[start..]
+                .iter()
+                .take_while(|line| **line != "    }")
+                .map(|line| line.trim().to_owned())
+                .collect()
+        };
+        // Every needle is required: a missing one fails here, rather than
+        // passing an order comparison as `None`.
+        let at = |lines: &[String], needle: &str| -> usize {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} in {lines:?}"))
+        };
+        let count = |lines: &[String]| lines.iter().filter(|l| l.contains(CALL)).count();
+        let show = body("fn show_on(");
+        assert_eq!(count(&show), 1);
+        let told = at(&show, CALL);
+        assert!(at(&show, "open_camera_start(") < told, "{show:?}");
+        assert!(told < at(&show, "demand_now("), "{show:?}");
+        let reopen = body("fn drain_opened_again(");
+        assert_eq!(count(&reopen), 1);
+        let told = at(&reopen, CALL);
+        assert!(at(&reopen, "\"main-screen\"") < told, "{reopen:?}");
+        assert!(told < at(&reopen, "self.show_window(ctx);"), "{reopen:?}");
+        let start = body("fn start_unseen(");
+        assert_eq!(count(&start), 1);
+        let told = at(&start, CALL);
+        assert!(
+            at(&start, "!self.restart_seam.successor") < told,
+            "{start:?}"
+        );
+        assert!(told < at(&start, "return;"), "{start:?}");
+        // The window's other modules that could show the window, product
+        // code only (up to their test module, if any).
+        let others = [
+            ("install.rs", include_str!("install.rs")),
+            ("camera_start.rs", include_str!("camera_start.rs")),
+            ("own.rs", include_str!("own.rs")),
+            ("../mod.rs", include_str!("../mod.rs")),
+            ("../tray.rs", include_str!("../tray.rs")),
+        ];
+        for (name, source) in others {
+            let text = with(source);
+            let named = text
+                .lines()
+                .map(|l| l.trim_end_matches('\r'))
+                .take_while(|l| !l.starts_with("#[cfg(test)]"))
+                .any(|l| l.contains("user_opened"));
+            assert!(!named, "{name}");
+        }
+        // Over the whole crate, with no hand-kept list: the only code lines
+        // that name the seam are its three lines and the three calls in
+        // `window/app.rs`, so `user_opened_window` is named only in `of`.
+        let (found, read) = user_opened_lines(&with);
+        let mut allowed: Vec<String> = [
+            CALL_LINE,
+            CALL_LINE,
+            CALL_LINE,
+            "pub(crate) user_opened: Box<dyn Fn()>,",
+            "user_opened: Box::new(|| {}),",
+            "user_opened: Box::new(move || opener.user_opened_window()),",
+        ]
+        .iter()
+        .map(|line| format!("window/app.rs: {line}"))
+        .collect();
+        allowed.sort();
+        assert_eq!(found, allowed);
+        assert!(read > 50, "{read}");
+    }
+}
+
+/// Every code line (comment lines left out) of the crate's product sources
+/// that names `user_opened`, as `path: line` with the path under `src`
+/// and the line trimmed, sorted; and how many files were read. Each file
+/// is read through `with`; `tests.rs` files, `tests` directories and test
+/// modules are left out.
+fn user_opened_lines(with: &dyn Fn(&str) -> String) -> (Vec<String>, usize) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut pending = vec![src.clone()];
+    let (mut found, mut read) = (Vec::new(), 0);
+    while let Some(path) = pending.pop() {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if name != "tests" {
+                let entries = fs::read_dir(&path).expect("the directory");
+                pending.extend(entries.map(|entry| entry.expect("an entry").path()));
+            }
+        } else if name.ends_with(".rs") && name != "tests.rs" {
+            let relative: Vec<String> = path
+                .strip_prefix(&src)
+                .expect("under src")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let shown = relative.join("/");
+            let source = with(&fs::read_to_string(&path).expect("the source"));
+            for line in code_above_the_test_module(&source).lines() {
+                let line = line.trim();
+                if !line.starts_with("//") && line.contains("user_opened") {
+                    found.push(format!("{shown}: {line}"));
+                }
+            }
+            read += 1;
+        }
+    }
+    found.sort();
+    (found, read)
+}
+
+// The development tool's picture of the window (`Shot`).
+
+/// The pictures a shot's `take` was handed, in order.
+type Taken = Arc<Mutex<Vec<Arc<egui::ColorImage>>>>;
+
+/// Gives `app` a shot asked at its `after`-th drawn frame; what its `take`
+/// records. The rig builds its apps without [`run`], so the member is set
+/// here as `run` sets it from the parts.
+fn shot_on(app: &mut App, after: u32) -> Taken {
+    let taken = Taken::default();
+    let sink = Arc::clone(&taken);
+    let take: Box<dyn FnOnce(Arc<egui::ColorImage>) + Send> =
+        Box::new(move |image| sink.lock().expect("the list").push(image));
+    let after = NonZeroU32::new(after).expect("a frame");
+    app.shot = ShotState::from(Some(Shot { after, take }));
+    taken
+}
+
+/// The screenshot requests among `sent`, in order.
+fn screenshots(sent: Vec<ViewportCommand>) -> Vec<egui::ScreenshotCallback> {
+    sent.into_iter()
+        .filter_map(|command| match command {
+            ViewportCommand::Screenshot(callback) => Some(callback),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A picture as eframe would deliver it.
+fn delivered_picture() -> Arc<egui::ColorImage> {
+    Arc::new(egui::ColorImage::filled([2, 2], Color32::RED))
+}
+
+/// The one screenshot request of a shown full pass.
+fn the_ask(ctx: &egui::Context, app: &mut App) -> egui::ScreenshotCallback {
+    let mut asked = screenshots(full(ctx, app, Some(true), false));
+    assert_eq!(asked.len(), 1, "one ask");
+    asked.remove(0)
+}
+
+#[test]
+fn a_shot_is_asked_once_at_the_given_drawn_frame() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let _taken = shot_on(&mut app, 3);
+    for pass in 1..=6 {
+        let asked = screenshots(full(&ctx, &mut app, Some(true), false)).len();
+        assert_eq!(asked, usize::from(pass == 3), "pass {pass}");
+    }
+}
+
+#[test]
+fn no_shot_is_asked_without_the_member() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    for pass in 1..=8 {
+        let asked = screenshots(full(&ctx, &mut app, Some(true), false)).len();
+        assert_eq!(asked, 0, "pass {pass}");
+    }
+}
+
+#[test]
+fn a_hidden_windows_passes_do_not_count_toward_the_shot() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let _record = tray_on(&mut app);
+    let _taken = shot_on(&mut app, 3);
+    assert!(screenshots(full(&ctx, &mut app, Some(true), false)).is_empty());
+    // The close hides, as the tray is present; then four more hidden passes.
+    assert!(screenshots(full(&ctx, &mut app, Some(true), true)).is_empty());
+    assert!(app.hidden);
+    for pass in 2..=5 {
+        let asked = screenshots(full(&ctx, &mut app, Some(true), false)).len();
+        assert_eq!(asked, 0, "hidden pass {pass}");
+    }
+    app.set_hidden(false);
+    assert!(screenshots(full(&ctx, &mut app, Some(true), false)).is_empty());
+    let _ask = the_ask(&ctx, &mut app);
+}
+
+#[test]
+fn the_window_quits_after_the_shot_is_delivered_and_not_before() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    for pass in 1..=2 {
+        let sent = full(&ctx, &mut app, Some(true), false);
+        assert!(
+            !sent.contains(&ViewportCommand::Close),
+            "pass {pass}: {sent:?}"
+        );
+    }
+    let image = delivered_picture();
+    callback.complete(Arc::clone(&image));
+    {
+        let taken = taken.lock().expect("the list");
+        assert_eq!(taken.len(), 1);
+        assert!(Arc::ptr_eq(&taken[0], &image));
+    }
+    let sent = full(&ctx, &mut app, Some(true), false);
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(app.quitting);
+    for pass in 1..=3 {
+        let asked = screenshots(full(&ctx, &mut app, Some(true), false)).len();
+        assert_eq!(asked, 0, "later pass {pass}");
+    }
+}
+
+#[test]
+fn a_shot_delivered_while_hidden_still_quits_and_hands_nothing_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let _record = tray_on(&mut app);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    // The close becomes a hide; the same pass's `ui` is a hidden one.
+    full(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    callback.complete(delivered_picture());
+    // As eframe runs a hidden window: `logic` only.
+    let sent = logic(&ctx, &mut app, Some(false), false);
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(app.quitting);
+    assert!(taken.lock().expect("the list").is_empty());
+    let sent = logic(&ctx, &mut app, Some(false), true);
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::Visible(true)), "{sent:?}");
+}
+
+#[test]
+fn a_shot_of_a_window_reported_unseen_is_not_handed_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    full(&ctx, &mut app, Some(false), false);
+    callback.complete(delivered_picture());
+    assert!(taken.lock().expect("the list").is_empty());
+    let sent = full(&ctx, &mut app, Some(true), false);
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(app.quitting);
+}
+
+#[test]
+fn a_shot_whose_next_pass_is_launching_is_not_handed_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    // As a successor's launch leaves it: the window out of sight.
+    app.attempt = Attempt::Launching;
+    app.launch_deadline = Some(rig_now() + Duration::from_secs(60));
+    full(&ctx, &mut app, Some(true), false);
+    assert!(app.launching(), "the premise: the pass was a launching one");
+    callback.complete(delivered_picture());
+    assert!(taken.lock().expect("the list").is_empty());
+}
+
+#[test]
+fn a_shot_whose_next_pass_is_the_last_windows_is_not_handed_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let taken = shot_on(&mut app, 1);
+    let callback = the_ask(&ctx, &mut app);
+    app.installing.last_window = Some(AtPath::Nothing);
+    full(&ctx, &mut app, Some(true), false);
+    callback.complete(delivered_picture());
+    assert!(taken.lock().expect("the list").is_empty());
+}
+
+#[test]
+fn passes_of_one_frame_count_once() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let _taken = shot_on(&mut app, 2);
+    // egui runs `ui` twice in this one frame: a discarded pass, then one.
+    let passes = frame_of_passes(&ctx, true, |ui| app.both(ui));
+    assert_eq!(passes, 2, "the premise: two passes of one frame");
+    assert!(
+        matches!(app.shot, ShotState::Waiting { .. }),
+        "asked within the first frame"
+    );
+    let _ask = the_ask(&ctx, &mut app);
+}
+
+#[test]
+fn a_waiting_shot_asks_for_its_next_frame() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    for _ in 0..3 {
+        full(&ctx, &mut app, Some(true), false);
+    }
+    let seen = repaints(&ctx);
+    let list = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clone();
+    full(&ctx, &mut app, Some(true), false);
+    assert!(
+        !asked(&seen, Duration::ZERO),
+        "the premise: a still screen asks for no frame at once: {:?}",
+        list(&seen)
+    );
+    let _taken = shot_on(&mut app, 5);
+    seen.lock().expect("the list").clear();
+    full(&ctx, &mut app, Some(true), false);
+    assert!(asked(&seen, Duration::ZERO), "{:?}", list(&seen));
 }

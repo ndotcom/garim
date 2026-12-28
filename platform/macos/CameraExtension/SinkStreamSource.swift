@@ -37,7 +37,7 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
     private var wait = SinkWait()
     /// Its baseline is taken once here and moved on by every completed
     /// request, never reset when a session begins (`AfterSleepGate`).
-    private var sleepGate = AfterSleepGate(offset: SinkStreamSource.sleepOffsetNow())
+    private var sleepGate = AfterSleepGate(offset: StreamSource.clockReading().sleepOffset)
 
     init(streamID: UUID, source: StreamSource) {
         self.streamID = streamID
@@ -159,16 +159,20 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
         }
     }
 
-    /// On `source.queue`.
+    /// On `source.queue`. One read of the two clocks serves the whole
+    /// request: the gate's offset and the time the sample is stored under. A
+    /// sleep before or inside that read is seen by the gate; a sleep after it
+    /// leaves a stored time from before the sleep, which the tick finds stale.
     private func completed(
         _ session: SinkSession<SinkClient>, sample: CMSampleBuffer?, sequenceNumber: UInt64,
         moreWaiting: Bool
     ) {
         guard ownership.isCurrent(session) else { return }
+        let reading = StreamSource.clockReading()
         let slept = sleepGate.drops(
-            at: Self.sleepOffsetNow(), frameInterval: frameInterval, delivered: sample != nil)
+            at: reading.sleepOffset, frameInterval: frameInterval, delivered: sample != nil)
         if let sample {
-            take(sample, slept: slept)
+            take(sample, slept: slept, arrival: reading.now)
             reportConsumed(sequenceNumber)
         } else if let next = ownership.emptyAnswer(
             for: session, stillStreaming: stream.streamingClients.map(SinkClient.init(client:)))
@@ -199,7 +203,7 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
     /// presentation time); the extension never reads a fed frame's pixels.
     /// A refused sample is dropped; the placeholder follows after
     /// `FramePolicy.timeout`. Nothing read is logged.
-    private func take(_ sample: CMSampleBuffer, slept: Bool) {
+    private func take(_ sample: CMSampleBuffer, slept: Bool, arrival: UInt64) {
         guard !slept else { return }
         // The stream's own format description, which the buffer was checked
         // to match; the feeder's description is not trusted.
@@ -208,18 +212,12 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
         else { return }
         let presented = HostTime.nanoseconds(CMSampleBufferGetPresentationTimeStamp(sample))
         let verdict = FedAge.judge(
-            arrival: StreamSource.staleClockNow(),
+            arrival: arrival,
             hostNow: HostTime.nanoseconds(CMClockGetTime(CMClockGetHostTimeClock())) ?? 0,
             presented: presented, timeout: FramePolicy.timeout)
         guard case .keep(let showableFrom) = verdict else { return }
         source.store.frame = FedFrame(
             pixelBuffer: buffer, format: source.streamFormat.formatDescription,
             arrival: showableFrom)
-    }
-
-    private static func sleepOffsetNow() -> UInt64 {
-        SleepCheck.offset(
-            monotonic: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW),
-            uptime: clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
     }
 }

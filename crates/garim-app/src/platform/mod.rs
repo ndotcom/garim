@@ -159,21 +159,52 @@ pub const fn manifest_target(system: System, arch: Arch) -> Option<crate::update
 
 /// Whether, on `system`, an application that reads Garim Camera may start
 /// the frame loop while Garim's window is not shown (ADR-0012, amendment
-/// on a reader's demand). The window passes the answer to the loop's
-/// source as a value, so the source never asks this module itself.
+/// on a reader's demand). `main` passes the answer to the loop's source
+/// as a value, so the source never asks this module itself.
 ///
-/// macOS: yes. Windows: no, until its last entry condition is met:
-/// whether another process of the same user can write a readers record is
-/// not checked (not decided; ADR-0012). The other two are met (ADR-0012,
-/// ADR-0021): while this process's transport is not started, a scan that
-/// counts a reader answers an unknown count when another holder has the
-/// frames' name, and when the filter is not registered or its
-/// registration cannot be read (how soon a change of either reaches the
-/// count is in the doc of `garim_vcam::ReaderWatch::readers`), so a reader
-/// of another feeder, and a record that outlived an unregistered filter,
-/// are not counted while Garim's transport is not started. Linux: no; it
-/// has no reader watch.
+/// macOS and Windows: yes. Linux: no; it has no reader watch.
+///
+/// On Windows a readers record is a hint that a reader may be present,
+/// never a grant (ADR-0012, amendment of 2026-12-09). A count may ask
+/// the keeper for a loop; before one starts for a reader these hold. The
+/// source answers a positive count only while camera access is known to
+/// be granted (`Source::readers` in `crate::source`); on Windows the
+/// system's access status always answers granted, so this holds nothing
+/// back there. The keeper starts a loop for a reader only while the app
+/// has said the tray's icon is present and the screen is not locked,
+/// only when its last start for a reader with the window not shown is
+/// at least the keeper's spacing ago (a start an event re-armed does not
+/// wait for it), and not again for a reader after a loop that ended by
+/// itself until the user retries or the window has been shown and then
+/// not shown again.
+///
+/// A loop started for a reader begins with the neutral frame.
+///
+/// While this process's transport is not started, a scan that counts a
+/// reader answers an unknown count when another holder has the frames'
+/// name, and when the filter is not registered or its registration cannot
+/// be read (how soon a change of either reaches the count is in the doc
+/// of `garim_vcam::ReaderWatch::readers`), so a reader of another feeder,
+/// and a record that outlived an unregistered filter, are not counted
+/// while Garim's transport is not started (ADR-0012, ADR-0021).
+///
+/// Stated limits on Windows. Whether another process of the same user
+/// wrote the record is not checked, so a record that keeps beating keeps
+/// a loop it started running; while that loop runs the tray's Quit asks
+/// first; and while the count is known above zero an update by Garim,
+/// pressed or automatic, is held back. The count also
+/// reaches the update's conditions and the window's rows while no loop
+/// runs. The per-user switch that lets desktop programs use the camera is
+/// not read: with it off, Windows refuses the camera, the start fails,
+/// Garim sends nothing and the reader sees the filter's own frames.
 pub const fn reader_demand(system: System) -> bool {
+    matches!(system, System::Macos | System::Windows)
+}
+
+/// Whether, on `system`, a start by a camera reader opens a host with no
+/// window shown (ADR-0012 item 2): macOS only. Elsewhere such a start
+/// takes the lock and ends, holding nothing.
+pub const fn camera_start_has_host(system: System) -> bool {
     matches!(system, System::Macos)
 }
 
@@ -723,6 +754,21 @@ pub(crate) fn clear_undecorated_shadow(cc: &eframe::CreationContext<'_>) {
 /// add link only where this is true.
 pub const fn file_panel(system: System) -> bool {
     matches!(system, System::Macos | System::Windows)
+}
+
+/// Whether, on `system`, the system has a settings page for camera access
+/// that Garim can open (`Address::CameraSettings`): macOS and Windows.
+/// The permission panel draws its button only where this is true.
+pub const fn camera_settings_page(system: System) -> bool {
+    matches!(system, System::Macos | System::Windows)
+}
+
+/// Whether, on `system`, a camera that was refused can be opened again by
+/// a running Garim once the user has allowed it in the system's settings:
+/// Windows. Where true, the window tries the camera once when the user
+/// comes back from the settings page it opened.
+pub const fn camera_grant_reaches_running(system: System) -> bool {
+    matches!(system, System::Windows)
 }
 
 /// The thread-starting function [`pick_picture`] waits on the panel with:
@@ -1337,6 +1383,11 @@ pub struct RestartMarker {
     /// the successors' words and anything else. Read by the window: the
     /// hold of readers; and, with a window never shown, the restart rule.
     pub update_start: Option<UpdateStart>,
+    /// This process was started by a camera reader. Not carried by the
+    /// environment: [`restart_marker`] always leaves it `false`, and only
+    /// the opener of a start by a camera sets it, from the kind of start.
+    /// Read by [`event_loop_hook`]: such a start opens behind.
+    pub camera: bool,
 }
 
 /// Which update start a Garim was launched as (ADR-0029, R5 and section 10).
@@ -1369,6 +1420,7 @@ fn marker_of(value: Option<&std::ffi::OsStr>) -> RestartMarker {
         } else {
             None
         },
+        camera: false,
     }
 }
 
@@ -1579,13 +1631,14 @@ pub(crate) fn launch_installed_bundle(
 }
 
 /// For a successor marked `back` or `back-silent`, and for an unattended
-/// update start (`update-silent`), on macOS, the hook that builds the
+/// update start (`update-silent`), and for a start by a camera reader
+/// ([`RestartMarker::camera`]), on macOS, the hook that builds the
 /// event loop with winit's activation at launch off, so the start opens
 /// behind and, when it starts with no window, takes nothing from the
 /// application in front; `None` otherwise (`front`, `update-pressed`, no
 /// word) and on other systems.
 pub fn event_loop_hook(marker: RestartMarker) -> Option<eframe::EventLoopBuilderHook> {
-    let behind = marker.successor && !marker.activate;
+    let behind = (marker.successor && !marker.activate) || marker.camera;
     if !behind && marker.update_start != Some(UpdateStart::Unattended) {
         return None;
     }
@@ -3355,6 +3408,7 @@ mod tests {
             activate: false,
             silent: false,
             update_start: None,
+            camera: false,
         };
         assert_eq!(
             of(Some("front")),
@@ -3363,6 +3417,7 @@ mod tests {
                 activate: true,
                 silent: false,
                 update_start: None,
+                camera: false,
             }
         );
         assert_eq!(
@@ -3372,6 +3427,7 @@ mod tests {
                 activate: false,
                 silent: false,
                 update_start: None,
+                camera: false,
             }
         );
         for other in [
@@ -3410,6 +3466,7 @@ mod tests {
                     activate: false,
                     silent: false,
                     update_start: Some(start),
+                    camera: false,
                 },
                 "{word}"
             );
@@ -3429,6 +3486,7 @@ mod tests {
                 activate: false,
                 silent: true,
                 update_start: None,
+                camera: false,
             }
         );
         for word in ["front", "back", "update-silent", "update-pressed"] {
@@ -3446,6 +3504,7 @@ mod tests {
             activate: false,
             silent: false,
             update_start: None,
+            camera: false,
         };
         for other in [
             "back_silent",
@@ -3769,6 +3828,57 @@ mod tests {
         assert!(!hooked(None));
     }
 
+    #[test]
+    fn a_camera_start_has_a_host_on_macos_only() {
+        for (system, host) in [
+            (System::Macos, true),
+            (System::Windows, false),
+            (System::Linux, false),
+        ] {
+            assert_eq!(camera_start_has_host(system), host, "{system:?}");
+        }
+    }
+
+    /// The kind of start is the start's own, never a word of the marker:
+    /// every word, and none, leaves `camera` false.
+    #[test]
+    fn no_marker_word_makes_a_camera_start() {
+        for value in [
+            None,
+            Some("front"),
+            Some("back"),
+            Some("back-silent"),
+            Some("update-silent"),
+            Some("update-pressed"),
+            Some("camera"),
+            Some("back-camera"),
+            Some(""),
+        ] {
+            let marker = marker_of(value.map(std::ffi::OsStr::new));
+            assert!(!marker.camera, "{value:?}");
+        }
+    }
+
+    /// A start by a camera reader with no marker word opens behind (on
+    /// macOS): it must not take the front from the meeting application.
+    #[test]
+    fn a_camera_start_with_no_marker_gets_the_behind_hook() {
+        let marker = RestartMarker {
+            camera: true,
+            ..marker_of(None)
+        };
+        assert_eq!(event_loop_hook(marker).is_some(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn an_ordinary_window_start_gets_no_hook() {
+        let marker = RestartMarker {
+            camera: false,
+            ..marker_of(None)
+        };
+        assert!(event_loop_hook(marker).is_none());
+    }
+
     /// Off the main thread nothing is set on any system; on systems other
     /// than macOS nothing is set at all.
     #[test]
@@ -3889,7 +3999,7 @@ mod tests {
     fn reader_demand_table() {
         for (system, on) in [
             (System::Macos, true),
-            (System::Windows, false),
+            (System::Windows, true),
             (System::Linux, false),
         ] {
             assert_eq!(reader_demand(system), on, "{system:?}");
@@ -3954,6 +4064,28 @@ mod tests {
             (System::Linux, false),
         ] {
             assert_eq!(file_panel(system), on, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_camera_settings_page_exists_on_macos_and_windows() {
+        for (system, on) in [
+            (System::Macos, true),
+            (System::Windows, true),
+            (System::Linux, false),
+        ] {
+            assert_eq!(camera_settings_page(system), on, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn a_camera_grant_reaches_a_running_garim_on_windows_only() {
+        for (system, on) in [
+            (System::Macos, false),
+            (System::Windows, true),
+            (System::Linux, false),
+        ] {
+            assert_eq!(camera_grant_reaches_running(system), on, "{system:?}");
         }
     }
 

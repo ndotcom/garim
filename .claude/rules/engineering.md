@@ -263,6 +263,16 @@ Two things are not development controls and stay:
   fixtures or snapshots, an issue or a pull request. The repository is
   public, and its fixtures are synthetic or CC0 (`testing.md`,
   `tests/fixtures/SOURCES.md`).
+  This guards what a development camera sees and what a recording
+  holds. A demonstration picture is a different case (maintainer,
+  2026-12-28: "공개 저장소에 실제 사람의 사진을 넣지 않는다 <- 이건
+  안전장치고, 데모이미지에서는 다른 경우라 생각해"; entered by the
+  coordinator that day; wording to be reviewed by them): the README's
+  and the documents' pictures may show a person from a stock photograph
+  whose licence allows modified copies to be redistributed, with
+  Garim's cover drawn over the face, under `licensing.md`, "Pictures in
+  documents". Never a picture from a development camera or recording,
+  and never such a person with the face uncovered.
 - All of this is about development. The product still never stores or
   sends a frame and never logs pixels (`privacy-invariants.md`).
 

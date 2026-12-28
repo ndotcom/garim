@@ -27,5 +27,10 @@ trim_trailing_whitespace = false
 insert_final_newline = unset
 trim_trailing_whitespace = unset
 
+# Standard licence texts held byte for byte (their SOURCE.md); some lines end in a blank.
+[scripts/fixtures/licence-texts/*.txt]
+trim_trailing_whitespace = false
+insert_final_newline = false
+
 [COMMIT_EDITMSG]
 max_line_length = unset

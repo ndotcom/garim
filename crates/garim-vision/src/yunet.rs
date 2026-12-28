@@ -301,7 +301,8 @@ fn failed_run(
     (broken, last_failure): (&mut bool, &mut Option<InferenceError>),
 ) -> StageError {
     if is_new_failure(last_failure, InferenceError::RunFailed) {
-        tracing::warn!(%error, "the face detector's run failed");
+        let code = error.code();
+        tracing::warn!(?code, "the face detector's run failed");
     }
     if reset_refused || run_options.unterminate().is_err() {
         *broken = true;

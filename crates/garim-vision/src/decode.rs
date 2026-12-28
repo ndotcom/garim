@@ -53,7 +53,10 @@ pub(crate) enum InferenceError {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct DetectionRule {
     /// Lowest score reported, in `(0, 1]`. The score is
-    /// `sqrt(cls * obj)`, as OpenCV computes it.
+    /// `sqrt(cls * obj)`, as OpenCV computes it. A detection at this score
+    /// is admitted to the tracker, which continues a track on it; a track is
+    /// reported only from a detection at the tracker's start bar, 0.45
+    /// (`track.rs`, #38).
     pub min_score: f32,
     /// Lowest box height reported, as a fraction of the frame height, in
     /// `[0, 1)`. Checked on the box before clamping, so a face leaving
@@ -62,7 +65,8 @@ pub struct DetectionRule {
 }
 
 impl Default for DetectionRule {
-    /// Score at least 0.3 and box height at least 32/720 of the frame height
+    /// Score at least 0.3 (what the tracker admits; its start bar is 0.45,
+    /// `track.rs`) and box height at least 32/720 of the frame height
     /// (provisional, issue #38).
     fn default() -> DetectionRule {
         DetectionRule {
