@@ -202,8 +202,11 @@ pub(crate) fn code_above_the_test_module(source: &str) -> String {
 /// `source`'s product code as text: comments are gone (each leaves a
 /// space) and each item marked exactly `#[cfg(test)]` is gone wherever it
 /// stands (the repository's scanner); what the scanner cannot measure
-/// stays and is read as product code, which can only make a guard
-/// stricter. Line breaks are kept, CRLF read as LF.
+/// stays and is read as product code. That makes a guard that forbids a
+/// call stricter; for a guard that requires one, a test item the scanner
+/// could not measure could supply the needle, which the guards' sentinels
+/// (a name only the file's test module holds must be absent) refuse. Line
+/// breaks are kept, CRLF read as LF.
 fn product_code(source: &str) -> String {
     without_test_items(&lex(source))
         .iter()

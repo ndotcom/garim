@@ -336,9 +336,20 @@ mod tests {
     /// test items).
     fn mains_body() -> String {
         let compact = compact_outside_tests(include_str!("main.rs"));
+        assert_main_test_module_unread(&compact);
         let start = compact.find("fnmain()").unwrap();
         let brace = start + compact[start..].find('{').unwrap();
         compact[brace + 1..].to_string()
+    }
+
+    /// The sentinel of the guards that require a text in `main.rs`'s
+    /// product code: `compact`, a rendering of `main.rs`, holds no function
+    /// of its test module, so no needle can be met by test code.
+    fn assert_main_test_module_unread(compact: &str) {
+        assert!(
+            !compact.contains("fnmains_body("),
+            "main.rs's test module was read as product code"
+        );
     }
 
     /// Nothing, in any build profile, may come before the switches
@@ -435,6 +446,7 @@ mod tests {
     #[test]
     fn the_window_opens_in_the_stored_language() {
         let compact = compact_outside_tests(include_str!("main.rs"));
+        assert_main_test_module_unread(&compact);
         let start = compact.find("fnopen_window(").unwrap();
         let end = start + compact[start..].find("fnfallback_theme_for(").unwrap();
         let body = &compact[start..end];
@@ -967,7 +979,11 @@ mod tests {
     /// `source`'s product code with every whitespace character removed:
     /// comments are gone and each item marked exactly `#[cfg(test)]` is
     /// gone wherever it stands (the repository's scanner); what the scanner
-    /// cannot measure stays and is read as product code. A string literal
+    /// cannot measure stays and is read as product code. That makes a guard
+    /// that forbids a call stricter; for a guard that requires one, a test
+    /// item the scanner could not measure could supply the needle, which the
+    /// sentinels (in [`mains_body`] and its kin: a name only the test module
+    /// holds must be absent) refuse. A string literal
     /// keeps its text less its whitespace, the form the needles of the
     /// guards are written in ([`product_text`] keeps it whole). The result
     /// holds no `#[cfg(test)]` outside string literals.
@@ -2230,8 +2246,9 @@ mod tests {
 
     /// A reader's demand is the system's answer, passed to the real source
     /// in one place, `open_window`. Scanned: every `.rs` file under `src`,
-    /// `examples` and `benches` other than a `tests.rs`, each cut at its
-    /// first `#[cfg(test)]` (`compact_outside_tests`); in that text the
+    /// `examples` and `benches` other than a `tests.rs`, each as its product
+    /// code with its test items removed wherever they stand
+    /// (`compact_outside_tests`); in that text the
     /// method form occurs once and the path form (`Type::with_reader_demand(`)
     /// never, so no second call there can hard-code the value. The names
     /// are assembled with `concat!` so this test's own text does not count.
@@ -2375,28 +2392,40 @@ mod tests {
     /// The source-text guards' walkers skip some files as test code, each
     /// by a rule of its own written inline (`sources_under`,
     /// [`compact_sources_outside_tests`], the library's
-    /// `calls_outside_tests` and the updater's `product_files`). This test
-    /// holds its own copy of their union, so a rule changed in a walker is
-    /// not noticed here: a file named `tests.rs` or `test_log.rs`, or
-    /// anything under a directory named `tests`. Every file so skipped
-    /// under `src`, `examples` and `benches` is declared under
+    /// `calls_outside_tests` and the updater's `product_files`). That every
+    /// file so skipped under `src` is declared test-only is held, for every
+    /// crate and by a wider name rule, by `garim-core`'s `repo_conventions`
+    /// test `every_file_skipped_as_test_code_is_declared_test_only`. This
+    /// test holds the rest, with its own copy of the walkers' union (a rule
+    /// changed in a walker is not noticed here): a file named `tests.rs` or
+    /// `test_log.rs`, or anything under a directory named `tests`. Every
+    /// file so skipped under `examples` and `benches` is declared under
     /// `#[cfg(test)]` (for a file under a `tests` directory, that
-    /// directory's module is), and no product `#[path = …]` in `src` names
-    /// a skipped file: a product file the walkers skip fails here.
+    /// directory's module is), and no product `#[path = …]` in `src`
+    /// (whitespace inside the brackets allowed) names a skipped file.
     #[test]
-    fn every_file_a_walker_skips_is_declared_test_only() {
+    fn skipped_files_outside_src_are_test_only_and_no_product_path_names_one() {
         let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut wrong = Vec::new();
-        for dir in ["src", "examples", "benches"] {
+        let (mut wrong, mut checked) = (Vec::new(), Vec::new());
+        for dir in ["examples", "benches"] {
             let root = crate_dir.join(dir);
             for relative in rs_files_under(&root, std::path::Path::new("")) {
-                if let Some(entry) = skipped_entry(&relative) {
-                    if !entry_declared_test_only(&root, &entry) {
-                        wrong.push(format!("{dir}/{}: not declared test-only", entry.display()));
-                    }
-                } else if dir == "src" {
-                    wrong.extend(product_paths_to_skipped(&root, &relative));
+                let Some(entry) = skipped_entry(&relative) else {
+                    continue;
+                };
+                checked.push(format!("{dir}/{}", relative.display()).replace('\\', "/"));
+                if !entry_declared_test_only(&root, &entry) {
+                    wrong.push(format!("{dir}/{}: not declared test-only", entry.display()));
                 }
+            }
+        }
+        // A walk that found nothing would pass on nothing.
+        let known = "examples/replay_measure/matte/tests.rs";
+        assert!(checked.iter().any(|path| path == known), "{checked:?}");
+        let src = crate_dir.join("src");
+        for relative in rs_files_under(&src, std::path::Path::new("")) {
+            if skipped_entry(&relative).is_none() {
+                wrong.extend(product_paths_to_skipped(&src, &relative));
             }
         }
         wrong.sort();
@@ -2448,7 +2477,9 @@ mod tests {
 
     /// Whether the module `entry` (a path from `root`) is declared only
     /// under `#[cfg(test)]` in its parent: `lib.rs` or `main.rs` at the
-    /// root, else the directory's `mod.rs` or the file beside it.
+    /// root, else the directory's `mod.rs`, the file beside it, or the
+    /// directory's `main.rs` (the crate root of an example or a bench made
+    /// of a directory, `examples/<name>/main.rs`).
     fn entry_declared_test_only(root: &std::path::Path, entry: &std::path::Path) -> bool {
         let Some(name) = entry.file_stem().and_then(|stem| stem.to_str()) else {
             return false;
@@ -2460,6 +2491,7 @@ mod tests {
             vec![
                 root.join(dir).join("mod.rs"),
                 root.join(dir).with_extension("rs"),
+                root.join(dir).join("main.rs"),
             ]
         };
         let declaring: Vec<String> = parents
@@ -2493,11 +2525,11 @@ mod tests {
     /// names a file the walkers skip, a line saying so.
     fn product_paths_to_skipped(root: &std::path::Path, relative: &std::path::Path) -> Vec<String> {
         let source = std::fs::read_to_string(root.join(relative)).unwrap();
-        let product = text(&without_test_items(&lex(&source)));
+        let product = text(&compact(&without_test_items(&lex(&source))));
         let dir = root.join(relative).parent().unwrap().to_path_buf();
         let root = root.canonicalize().unwrap();
         let mut found = Vec::new();
-        for (at, _) in product.match_indices("#[path") {
+        for (at, _) in product.match_indices("#[path=") {
             let named = product[at..].split('"').nth(1).unwrap_or_default();
             let Ok(target) = dir.join(named).canonicalize() else {
                 continue;
@@ -2510,7 +2542,8 @@ mod tests {
         found
     }
 
-    /// The deciding rule of `every_file_a_walker_skips_is_declared_test_only`.
+    /// The deciding rule of
+    /// `skipped_files_outside_src_are_test_only_and_no_product_path_names_one`.
     #[test]
     fn a_module_is_test_only_when_declared_only_under_the_marker() {
         assert!(declared_test_only("#[cfg(test)]\nmod tests;\n", "tests"));

@@ -27,8 +27,9 @@ pub mod platform;
 pub mod settings;
 pub mod source;
 pub mod start;
-// The repository's scanner of Rust source text, which the binary's tests
-// include too. A plain comment: the file has its own inner docs.
+// The repository's scanner of Rust source text, for this crate's
+// source-text tests (the binary's tests include it too). Not a doc comment:
+// the file documents itself with inner docs.
 #[cfg(test)]
 #[path = "../../garim-core/tests/scan/mod.rs"]
 mod scan;
