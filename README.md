@@ -16,7 +16,7 @@ English | [한국어](README.ko.md)
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)](LICENSE)
 [![Platforms: macOS, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows-lightgrey)](#download)
 
-<a href="https://github.com/ndotcom/garim/releases/latest"><img src="docs/images/hero-en.png" width="720" alt="Garim's window showing a person on a video call whose nose and mouth are covered by a drawn mask"></a>
+<a href="https://github.com/ndotcom/garim/releases/latest"><img src="docs/images/main-mask-en.png" width="420" alt="Garim's window showing a person on a video call whose nose and mouth are covered by a drawn mask"></a>
 
 </div>
 
@@ -86,14 +86,16 @@ The Windows Setup is not signed in this release.
 
 ## What it does
 
-<img src="docs/images/styles-en.png" width="720" alt="The same face under the three cover styles side by side: Mask, Mosaic and Emoji">
+<img src="docs/images/main-mask-en.png" width="270" alt="Garim's window: the Mask style">
+<img src="docs/images/main-mosaic-en.png" width="270" alt="Garim's window: the Mosaic style">
+<img src="docs/images/main-emoji-en.png" width="270" alt="Garim's window: the Emoji style">
 
 **Cover styles.** **Mask**: a 3D mask drawn over the lower half of your
 face, in one of two shapes (**First**, **Second**) and six colours.
 **Mosaic**: the face pixelated; fine, medium or coarse. **Emoji**: the face
 covered by one of six emoji, or by **My picture**, a PNG or JPEG you choose.
 
-<img src="docs/images/background-en.png" width="720" alt="Garim's window with the background behind the person replaced by a picture">
+<img src="docs/images/main-background-en.png" width="420" alt="Garim's window with the background behind the person replaced by a picture">
 
 **Background**: as is, blurred, or replaced by a picture (24 come with
 Garim).

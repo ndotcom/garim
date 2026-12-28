@@ -16,7 +16,7 @@
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)](LICENSE)
 [![Platforms: macOS, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows-lightgrey)](#내려받기)
 
-<a href="https://github.com/ndotcom/garim/releases/latest"><img src="docs/images/hero-ko.png" width="720" alt="화상 통화 중인 사람의 코와 입이 그려진 마스크로 가려진 가림 창"></a>
+<a href="https://github.com/ndotcom/garim/releases/latest"><img src="docs/images/main-mask-ko.png" width="420" alt="화상 통화 중인 사람의 코와 입이 그려진 마스크로 가려진 가림 창"></a>
 
 </div>
 
@@ -75,14 +75,16 @@
 
 ## 하는 일
 
-<img src="docs/images/styles-ko.png" width="720" alt="같은 얼굴을 마스크, 모자이크, 이모지 세 가지 가리는 방식으로 나란히 보여 주는 그림">
+<img src="docs/images/main-mask-ko.png" width="270" alt="가림 창: 마스크 방식">
+<img src="docs/images/main-mosaic-ko.png" width="270" alt="가림 창: 모자이크 방식">
+<img src="docs/images/main-emoji-ko.png" width="270" alt="가림 창: 이모지 방식">
 
 **가리는 방식.** **마스크**는 얼굴 아래쪽 절반에 입체 마스크를 그려요.
 마스크 종류는 **첫 번째**와 **두 번째**, 색상은 여섯 가지예요. **모자이크**는
 얼굴을 **잘게**, **보통**, **크게** 픽셀로 덮어요. **이모지**는 여섯 가지
 이모지나, 직접 고른 PNG·JPEG 그림인 **내 그림**으로 얼굴을 덮어요.
 
-<img src="docs/images/background-ko.png" width="720" alt="사람 뒤의 배경이 그림으로 바뀐 가림 창">
+<img src="docs/images/main-background-ko.png" width="420" alt="사람 뒤의 배경이 그림으로 바뀐 가림 창">
 
 **배경**은 **그대로**, **흐림**, **이미지** 중에서 골라요. 이미지는 24장이
 들어 있어요.
