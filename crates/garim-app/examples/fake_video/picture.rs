@@ -99,9 +99,11 @@ impl Models {
     }
 }
 
-/// The still's size: the product's capture size (`source.rs`'s `WIDTH`
-/// and `HEIGHT`, private there).
+/// The still's width: the product's capture width (`source.rs`'s `WIDTH`,
+/// private there; a test holds the two equal).
 pub const WIDTH: u32 = 1280;
+/// The still's height: the product's capture height (`source.rs`'s
+/// `HEIGHT`, private there; a test holds the two equal).
 pub const HEIGHT: u32 = 720;
 
 /// A bundled model file, found from this crate's directory at compile
@@ -272,6 +274,10 @@ pub struct PictureSource {
 }
 
 impl PictureSource {
+    /// A source that feeds `frame` (BGRA, exactly `size`) to every loop it
+    /// starts, over `models` and one `artwork`, under `limits` and `clock`,
+    /// its virtual camera keeping `ring` sent frames, the frames delivered
+    /// as `pace` says. Never fails; a start's failures are `start`'s.
     #[expect(
         clippy::too_many_arguments,
         reason = "each part goes to its own place in the loop; a struct would only rename them"
@@ -355,8 +361,12 @@ impl LoopSource for PictureSource {
             yunet_factory(self.models.detector.clone()),
             landmark_factory(self.models.landmarks.clone()),
             landscape_factory(Some(self.models.segmenter.clone())),
-            // The product's default kind; no multiclass model, so nothing
-            // is prepared and nothing is written under the cache.
+            // The landscape model: what the product runs on Windows and
+            // Linux, and on macOS when the multiclass model is absent; on
+            // macOS the product otherwise uses the multiclass model, so a
+            // composite made here can differ from a Mac user's. The
+            // multiclass model is not used because preparing it writes a
+            // cache: nothing is prepared and nothing written here.
             Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
             MaskReady::new(),
             cover_factory(Ok(self.artwork.clone()), self.size),
@@ -785,6 +795,32 @@ mod tests {
                 .iter()
                 .all(|p| *p == [9, 9, 9, 0xFF])
         );
+    }
+
+    /// The copies here of the product's private `LIMITS`, `WIDTH` and
+    /// `HEIGHT` (`src/source.rs`) are held to the product's text, so a
+    /// change there fails here rather than leaving the still on another
+    /// loop.
+    #[test]
+    fn the_still_runs_the_products_limits_and_size() {
+        let text = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/source.rs"));
+        let bare: String = text
+            .replace("\r\n", "\n")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let needles = [
+            "constWIDTH:u32=1280;",
+            "constHEIGHT:u32=720;",
+            "constLIMITS:Limits=Limits{capture_timeout:Duration::from_millis(167),\
+             output_limit:Duration::from_millis(333),};",
+        ];
+        for needle in needles {
+            assert!(bare.contains(needle), "source.rs no longer holds {needle}");
+        }
+        assert_eq!((WIDTH, HEIGHT), (1280, 720));
+        assert_eq!(LIMITS.capture_timeout, Duration::from_millis(167));
+        assert_eq!(LIMITS.output_limit, Duration::from_millis(333));
     }
 
     #[test]

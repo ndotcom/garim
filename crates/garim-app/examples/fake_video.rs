@@ -121,8 +121,12 @@
 //! (an 8-bit RGB or RGBA PNG of exactly 1280 x 720, read and checked before
 //! the window opens) and the loop is the product's own, with the product's
 //! limits: the real face detector, landmark model and mask gate, the
-//! landscape segmenter (so `--background blur | image` composites as the
-//! product does) and the real cover; only the capture and the virtual
+//! landscape segmenter for `--background blur | image` and the real cover.
+//! The landscape model is what the product runs on Windows and Linux, and
+//! on macOS when the multiclass model is absent; on macOS the product
+//! otherwise uses the multiclass model, so a background composite made
+//! here can differ from the one a Mac user sees. The multiclass model is
+//! not used here because preparing it writes a cache. Only the capture and the virtual
 //! camera are fakes, and a feeder thread delivers the still about 30
 //! times a second to each loop the keeper starts. It needs
 //! `--onnxruntime <absolute path>`; `--detector`, `--landmarks` and
@@ -1974,7 +1978,7 @@ mod tests {
         assert_eq!(given.user.background, BackgroundEffect::Picture);
         // The real segmenter is what "present" means here.
         assert_eq!(given.model, Model::Present);
-        assert_eq!(parsed(&[]).unwrap().still, None);
+        assert!(parsed(&[]).unwrap().still.is_none());
     }
 
     #[test]
