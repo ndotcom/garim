@@ -2030,8 +2030,18 @@ Test-Case 'the_page_says_garims_sentences_in_order' {
     Assert-Equal "'{#PrivacyAddress}';|end;" ($text[($text.Count - 2)..($text.Count - 1)] -join '|') 'DoesText ends with the address'
     $defines = @($lines | ForEach-Object { [regex]::Match($_.Trim(), '^#define PrivacyAddress "([^"]+)"$') } | Where-Object { $_.Success })
     Assert-Equal 1 $defines.Count 'one PrivacyAddress'
-    Assert-True ($defines[0].Groups[1].Value.EndsWith('/blob/main/docs/privacy.md')) "PrivacyAddress names docs/privacy.md: $($defines[0].Groups[1].Value)"
+    Assert-Equal 'https://github.com/ndotcom/garim/blob/main/docs/privacy.md' $defines[0].Groups[1].Value 'PrivacyAddress'
     Assert-True (Test-Path -LiteralPath (Join-Path $repository 'docs\privacy.md') -PathType Leaf) 'docs/privacy.md exists'
+}
+
+Test-Case 'the_privacy_address_is_shown_and_never_opened' {
+    # The address reaches the script's code in one place, the page's text;
+    # no other line can hand it to anything that opens it.
+    $lines = Get-IssLines
+    $uses = @($lines | Where-Object { $_.Contains('{#PrivacyAddress}') } | ForEach-Object { $_.Trim() })
+    Assert-Equal "'{#PrivacyAddress}';" ($uses -join '|') 'the lines that use PrivacyAddress'
+    $text = Get-IssFunction $lines 'function DoesText(const NewLine: String): String;'
+    Assert-True ($text -ccontains $uses[0]) 'the one use is a line of DoesText'
 }
 
 Test-Case 'the_page_wraps_and_scrolls' {
@@ -2066,9 +2076,14 @@ Test-Case 'install_is_captioned_only_on_the_last_page' {
     Assert-Equal 'WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);' $changed[$condition[0] + 1] 'the caption under the condition'
 }
 
-Test-Case 'back_is_off_while_the_runtime_page_is_busy' {
-    $apply = Get-IssFunction (Get-IssLines) 'procedure ApplyRuntimePageState;'
-    Assert-True ($apply -ccontains 'WizardForm.BackButton.Enabled := not RuntimeBusy;') 'ApplyRuntimePageState sets Back'
+Test-Case 'back_is_set_only_by_the_runtime_page' {
+    # Back is off while the runtime page is busy and on otherwise; no other
+    # page touches it, so Inno Setup's own handling holds there.
+    $lines = Get-IssLines
+    $sets = @($lines | Where-Object { $_.Contains('BackButton.Enabled') } | ForEach-Object { $_.Trim() })
+    Assert-Equal 'WizardForm.BackButton.Enabled := not RuntimeBusy;' ($sets -join '|') 'the lines that set Back'
+    $apply = Get-IssFunction $lines 'procedure ApplyRuntimePageState;'
+    Assert-True ($apply -ccontains $sets[0]) 'the one line is in ApplyRuntimePageState'
 }
 
 Test-Case 'the_ready_page_stays_off' {
@@ -2460,11 +2475,13 @@ Test-Case 'the_gating_tests_fetch_nothing_from_the_internet' {
     $fetchers = @(('Invoke-' + 'WebRequest'), ('Invoke-' + 'RestMethod'), ('Start-' + 'BitsTransfer'), ('cu' + 'rl'), ('Web' + 'Client'))
     # The loopback listener; the two permalinks, named for comparison; a
     # reserved name that never resolves (RFC 2606), given to package.ps1 as
-    # the source address; the usage text's placeholder; and the publisher's
+    # the source address; the usage text's placeholder; the publisher's
     # address, named for comparison with garim.iss's AppPublisherURL (Setup
-    # stores it in the uninstall entry; nothing requests it).
+    # stores it in the uninstall entry; nothing requests it); and the
+    # privacy statement's address, named for comparison with garim.iss's
+    # PrivacyAddress (Setup shows it as text; nothing requests it).
     $allowed = @('https://aka.ms/vc14/vc_redist.x64.exe', 'https://aka.ms/vc14/vc_redist.arm64.exe', 'https://example.invalid/garim', 'https://...',
-        'https://netwalk.me')
+        'https://netwalk.me', 'https://github.com/ndotcom/garim/blob/main/docs/privacy.md')
     # The rule itself: a foreign address beside an allowed one, joined as
     # an expected list would be, is found and nothing else is; an allowed
     # address with more after it is foreign. The foreign name is joined so
@@ -2488,13 +2505,20 @@ Test-Case 'the_gating_tests_fetch_nothing_from_the_internet' {
 }
 
 Test-Case 'the_address_control_is_created_in_one_place' {
+    # Every control the script creates, so that none that could carry or
+    # open an address appears unnoticed. The memo is the read-only text of
+    # the page that says what Setup does: it shows the privacy statement's
+    # address and opens nothing.
     $lines = Get-IssLines
     $creations = @($lines | Where-Object { $_ -match '\.Create\(' } | ForEach-Object { $_.Trim() })
-    Assert-Equal 'Result := TNewEdit.Create(WizardForm);|Result := TNewStaticText.Create(WizardForm);|RuntimeButton := TNewButton.Create(WizardForm);' `
-        ($creations -join '|') 'controls created'
+    Assert-Equal ('Result := TNewEdit.Create(WizardForm);|Result := TNewStaticText.Create(WizardForm);|RuntimeButton := TNewButton.Create(WizardForm);|' +
+        'Memo := TNewMemo.Create(WizardForm);') ($creations -join '|') 'controls created'
     $edit = Get-IssFunction $lines 'function NewAddressEdit(Parent: TWinControl): TNewEdit;'
     Assert-True ($edit -contains 'Result.Text := RuntimeAddress;') 'the address box holds the constant'
     Assert-True ($edit -contains 'Result.ReadOnly := True;') 'the address box is read-only'
+    $memo = Get-IssFunction $lines 'procedure CreateDoesPage;'
+    Assert-True ($memo -ccontains 'Memo.Text := DoesText(#13#10);') "the memo holds the page's text"
+    Assert-True ($memo -ccontains 'Memo.ReadOnly := True;') 'the memo is read-only'
 }
 
 Test-Case 'no_program_is_closed_or_shut_down' {

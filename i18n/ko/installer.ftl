@@ -72,6 +72,6 @@ installer-does-camera = Garim Camera라는 카메라를 이 컴퓨터의 모든 
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-does-remove = 이 모두를 없애려면 Windows의 설정 > 앱에 있는 설치된 앱 목록에서 Garim을 제거해 주세요. 가림 설정이 들어 있는 폴더는 그대로 남아요.
 # draft (Windows installer): not yet confirmed by the maintainer
-installer-does-update = 가림은 실행 중에 새 버전이 있는지 GitHub에 물어봐요. 시작할 때 한 번, 그 뒤로는 하루에 한 번쯤이에요. 자동 업데이트가 켜져 있으면(처음에는 켜져 있어요) 새 버전을 스스로 내려받고, 가림 창에서 알린 뒤에 그 버전의 설치 프로그램을 시작해요. 그러면 Windows가 허용할지 물어봐요.
+installer-does-update = 자동 업데이트가 켜져 있으면(처음에는 켜져 있어요) 가림은 새 버전이 있는지 GitHub에 물어봐요. 시작하고 잠시 뒤에 한 번, 그 뒤로는 실행 중에 하루에 한 번쯤이에요. 새 버전이 있으면 스스로 내려받고, 가림 창에서 알린 뒤에 그 버전의 설치 프로그램을 시작해요. 그러면 Windows가 허용할지 물어봐요.
 # draft (Windows installer): not yet confirmed by the maintainer
-installer-does-privacy = 이 요청에는 사용자나 이 컴퓨터에 관한 정보가 들어 있지 않아요. 다른 요청과 마찬가지로 GitHub는 네트워크 주소를 볼 수 있어요. 끄려면 가림의 설정에서 자동 업데이트를 꺼 주세요. 개인정보 안내:
+installer-does-privacy = 이 요청에는 다른 요청에 들어 있는 것 말고는 사용자나 이 컴퓨터에 관한 정보가 들어 있지 않아요. GitHub는 네트워크 주소를 볼 수 있고, 내려받기에서는 이 가림이 최신 버전이 아니라는 것도 알 수 있어요. 이 모두를 끄려면 가림의 설정에서 자동 업데이트를 꺼 주세요. 개인정보 안내:

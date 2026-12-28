@@ -73,6 +73,6 @@ installer-does-camera = It registers a camera named Garim Camera for every user 
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-does-remove = To remove all of this, uninstall Garim from Windows' list of installed apps, under Settings > Apps. The folder with your Garim settings is kept.
 # draft (Windows installer): not yet confirmed by the maintainer
-installer-does-update = While Garim runs, it asks GitHub whether a newer version exists, when it starts and about once a day. With automatic updates on, which is how it starts out, it downloads a newer version by itself and, after saying so in its window, starts that version's Setup. Windows then asks you to allow it.
+installer-does-update = With automatic updates on, which is how it starts out, Garim asks GitHub whether a newer version exists, shortly after it starts and about once a day while it runs. It downloads a newer version by itself and, after saying so in its window, starts that version's Setup. Windows then asks you to allow it.
 # draft (Windows installer): not yet confirmed by the maintainer
-installer-does-privacy = These requests carry nothing about you or this computer; GitHub sees your network address, as with any request. To switch this off, open Settings in Garim and turn Automatic updates off. The privacy statement:
+installer-does-privacy = These requests carry nothing about you or this computer beyond what any request carries: GitHub sees your network address, and a download shows that this copy is not the newest. To switch all of this off, open Settings in Garim and turn Automatic updates off. The privacy statement:

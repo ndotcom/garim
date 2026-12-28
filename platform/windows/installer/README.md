@@ -157,7 +157,7 @@ Exit codes:
 | 0 | Installed. |
 | 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Inno Setup refuses such a machine before Garim's code runs, with one message for both causes; each Setup puts in its place Garim's sentence naming the processor and the Windows it needs (`installer-needs-x64`, `installer-needs-arm64`), shown in a box or, with `/SUPPRESSMSGBOXES`, written to the log that `/LOG` names. `-Only Compile` runs the other architecture's Setup in both languages and checks that sentence in its log. Also a second Setup started while one is running, in a silent run (below). |
 | 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`, which turns closing on), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs; a silent run never downloads it, below), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). In an update started by Garim (below) also `update-arguments`, `host-not-asked` and `host-stayed`; there a refusal that comes after Garim's event was set (`host-stayed`, or `in-use` from the last probe) comes after Garim was asked to close, which is the one change such a refusal makes, and Setup then starts Garim again with `failed` or `in-use`. Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
-| 2 | In a run with a window, the user left the runtime page (below) with Cancel, before a press, after a failed press or after a successful one: Inno Setup's code for "The user clicked Cancel in the wizard before the actual installation started" (its help, "Setup Exit Codes"). Nothing of Garim's was installed; Microsoft's runtime, if the button installed it, stays. Cancel on the Preparing page of a refusal gives 7, above. |
+| 2 | In a run with a window, the user left the page that says what Setup does (below) with Cancel, also after Back from a refused Preparing page, or the runtime page (below), before a press, after a failed press or after a successful one: Inno Setup's code for "The user clicked Cancel in the wizard before the actual installation started" (its help, "Setup Exit Codes"). Nothing of Garim's was installed; Microsoft's runtime, if the button installed it, stays. Cancel on the Preparing page of a refusal gives 7, above. |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. In an update started by Garim this comes after Garim was asked to close, and Garim is started again with `failed`. |
 
 No log is written unless `/LOG` is given, so a run that fails in its window
@@ -194,11 +194,14 @@ A run with a window first shows one page, before anything is installed:
 what Setup installs and where (its own folder under Program Files and a
 Start-menu entry, for every user), the camera it registers for every user
 (Garim Camera), how to remove all of it (Windows' list of installed apps;
-the folder with the user's settings is kept), that a running Garim asks
-GitHub for a newer version and, with automatic updates on, fetches it and
+the folder with the user's settings is kept), that with automatic
+updates on (the default) a running Garim asks GitHub for a newer version
+shortly after it starts and about once a day, fetches one it finds and
 starts its Setup after saying so in its window, with Windows asking the
 user to allow it, that those requests carry nothing about the user or the
-computer and how to switch them off, and the address of Garim's privacy
+computer beyond what any request carries (GitHub sees the network
+address, and a download shows that the copy is not the newest), how to
+switch all of it off, and the address of Garim's privacy
 statement (`docs/privacy.md` on GitHub). The sentences are
 `installer-does-*` in `i18n/<language>/installer.ftl`; the address is the
 script's `PrivacyAddress`, shown as text that can be selected and copied.
@@ -212,7 +215,14 @@ language's sentences.
 
 After a refusal in a run with a window, the Preparing page has Back as
 well as Cancel: Back returns to this page (or to the runtime page), and
-Install then checks everything again.
+Install then checks everything again; a refusal that the command line
+decides (`close-applications`, a given directory) comes back the same.
+Cancel on the Preparing page ends Setup with 7; Cancel after Back ends it
+with 2, Inno Setup's code for a run cancelled before the installation,
+because Inno Setup gives 7 only while the Preparing page is the current
+page (`Setup.MainForm.pas` L441-446 at tag is-6_7_1). Runs with the
+runtime page behaved so already. A silent run has no Back and is not
+affected.
 
 Run by hand on a test machine with the runtime present, before a
 release: the page in English and in Korean (first page, button Install,
@@ -558,8 +568,8 @@ program's windows and a service has none (on Windows on ARM the
 translation-cache service XtaCache is listed beside every x86 holder).
 
 In a window the refusal is the Preparing page with Back and Cancel:
-close the programs, then Back and Install check again, or run Setup
-again. The
+close the programs, then Back and Install check again (above, "The page
+that says what Setup does"), or run Setup again. The
 uninstaller shows the sentence in a message box when it runs with a
 window (from Windows' Installed apps); a silent uninstall (`/SILENT` or
 `/VERYSILENT`, as Windows' quiet uninstall runs it) shows nothing, logs
