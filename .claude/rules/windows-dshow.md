@@ -30,11 +30,18 @@ paths:
   outputs a placeholder frame, never the last real frame indefinitely.
   (The filter's rule is unchanged by ADR-0004's amendment of 2026-12-03:
   a late host may send its last frame again within its own bound.) The
-  placeholder is the neutral frame while a start of the host is under way, or a resting
-  host's beat proves one, and its start-up allowance has not ended; ADR-0021's Freshness rule says
-  which starts a streaming run counts and from when, and that a reader the
-  host has lapped is shown the neutral frame. Otherwise the placeholder is
-  the "Garim is not running" picture (ADR-0012).
+  placeholder is the neutral frame while the run's latest sign that a
+  host may feed soon is less than the start-up allowance (10 s) ago: a
+  host frame delivered or a lap, a "starting" header's new appearance, a
+  resting host's proof (once in a run), a start stamped in the process's
+  word, or a gap of more than a second in the streaming thread's steps
+  (a wake); ADR-0021's amendment of 2026-12-28 says which signs count,
+  when, and what bounds them. A sample filled while the graph is paused
+  is always the neutral frame. Otherwise the placeholder is the "Garim is
+  not running" picture (ADR-0012): the neutral frame with the picture's
+  rectangle, compiled into the filter from
+  `platform/windows/src/not_running_picture.inc`, which is generated from
+  the committed PNG and checked by CI; the filter reads no file for it.
 - C++17, `/W4 /WX`, no exceptions across the COM boundary, RAII for all
   handles. `clang-format` with the repo `.clang-format`.
 - Build with CMake + MSVC on Windows only; a Media Foundation virtual camera

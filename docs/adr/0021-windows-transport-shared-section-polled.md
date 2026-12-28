@@ -176,7 +176,7 @@ below as Garim's own) has a precedent.
   is under way, judged on the filter's own clock from its own start of
   the host, or from first seeing the header say "starting", until the
   allowance ends; the "Garim is not running" picture otherwise. So the
-  host can shorten a frame's life and never extend the neutral time. The
+  host can shorten a frame's life and never extend the neutral time. [2026-12-28: replaced by the amendment of that day, "the placeholder is chosen from the latest sign": each new sign gives one more allowance of the neutral frame.] The
   filter holds `Frames` only while it streams: it opens the name when its
   thread starts, closes view and handle when the thread ends (pause,
   stop) and whenever it sees no fresh frame, and opens again on later
@@ -971,7 +971,7 @@ here. A reader's graph starting a real host has not been run.
   itself makes, which is counted like any other, its failure included.
   The host can shorten a frame's life and never extend the neutral time: a
   "starting" header seen while a run is counting does not move the count's
-  beginning. A reader the host has lapped shows the neutral frame whatever
+  beginning. [2026-12-28: replaced by the amendment of that day, "the placeholder is chosen from the latest sign": each new sign gives one more allowance of the neutral frame.] A reader the host has lapped shows the neutral frame whatever
   the allowance says, as before. Sharing a start's time between the filter
   instances of one process is Garim's own rule; no project read has two
   readers in a process share a start.
@@ -1099,7 +1099,7 @@ They disagree on the length and agree on the shape; both have one
 placeholder. Delivering no sample instead of blocking, counting once,
 and counting from the first look are Garim's own rules, chosen because
 Garim has two placeholders and must not show the wrong one, and they
-follow this ADR's "never extend the neutral time". The bound is this
+follow this ADR's "never extend the neutral time". [2026-12-28: that sentence is replaced by the amendment of that day; delivering no sample for the withheld tick and counting a proof once in a run stay.] The bound is this
 ADR's freshness limit, 333 ms, between softcam's two waits and inside
 the 500 ms Microsoft's hardware tests allow a camera for its first frame
 ("The first video and photo frames must be captured within 500ms",
@@ -1110,3 +1110,69 @@ read 2026-12-02).
 one tick withheld and then the neutral frame for a resting host that
 beats; a dead table never shows the neutral frame; one allowance for a
 flapping beat; a served run is never withheld.
+
+## Amendment, 2026-12-28: the placeholder is chosen from the latest sign (#163's Windows half)
+
+Decided by the coordinator on 2026-12-28 with the Windows lane's design
+(five reads of the plan, two of the design): it is ADR-0012 rule 1 applied
+to the filter, as the macOS extension has it since #1026; the maintainer
+approved that rule for macOS on 2026-12-27. It trades one placeholder for
+the other and never either for a camera frame. Wording to be reviewed by
+the maintainer.
+
+Until now both placeholders were the same pixels;
+with the picture drawn, a run that was served and then met a camera change, a
+restart or a wake was called 'not running' while Garim ran. The rule that
+replaces 'Freshness''s sentence on the allowance and the amendment 'a resting
+host's beat is proof of a start' where they differ:
+A streaming run keeps one time, its latest sign that a host may feed soon. A
+tick with no fresh frame shows the neutral frame while that time is less than
+the start-up allowance (10 s) ago, and the 'Garim is not running' picture
+otherwise. Each sign is an event: (1) a host frame delivered, or the host
+seen to lap this reader; (2) the header saying 'starting' on a tick after one
+on which a header said otherwise or no section existed under the name; (3) a
+resting host's proof, counted from the run's first look at the table, once in
+a run and only while the host has not served it; (4) a start stamped in the
+process's word, from its stamp; (5) a step of the streaming thread more than
+the beat timeout (1 s) after the run's last one (a wake from sleep, a
+suspended process), counted from that step, and given only if since the
+run's last such sign it has seen a sign of kind 1 or 2, the host's beat
+change, or its first look at a held table. Nothing ends a count early: a cleared
+word ends the word's own count and never shortens another sign's. A sample
+filled while the graph is paused is the neutral frame.
+This replaces: 'the host can shorten a frame's life and never extend the
+neutral time' (each new sign gives one more allowance of the neutral frame);
+'when the filter lets go of the table, a run that counts from a proof is back
+to Garim is not running' (a let-go no longer changes the placeholder); and
+the limit 'a run whose count from a proof ran out no longer counts from a
+starting header that comes later' (it does). 'Counts from a proof once in a
+run' stays. The ticks that deliver nothing are unchanged.
+What bounds it: only a live host can hold a reader on the neutral frame: by
+publishing, by starting its loop anew, or, behind a consumer that blocks its
+own streaming thread for more than a second in every call, by beating. A
+host whose process is gone gets its last sign's allowance and at most two
+more from gaps; a host frozen while 'starting' gets one in a run. Neither placeholder
+holds a camera pixel, and no host frame older than the freshness limit is
+shown under any of this.
+Limits: (a) a Garim that runs and runs no loop (no camera, the chosen camera
+not found, reader starts blocked, set-up not done) shows the neutral frame
+for 10 s from the reader's first look, then the picture, and after a wake
+10 s of the neutral frame again (#1038); (b) a proof that comes late (no
+Wake event; a host slow to answer; a Pause long enough for the host to stop
+its loop) leaves up to
+about 0.7 s of the picture before the neutral frame; (c) a camera change, a
+restart of Garim or a wake that takes more than 10 s to the next frame or
+'starting' shows the picture until then; (d) a reader refused the readers
+table (below medium integrity) over a Garim that has not fed it shows the
+picture from its open until 'starting' or frames; (e) with no Garim at a
+reader's open the picture shows at once, also after a wake (macOS: after
+10 s); a Garim that quits or is killed under a reader: the neutral frame for
+10 s from the last frame shown (a view still held shows the last frame
+again while it is fresh, up to 333 ms after the host's last publish, and
+each such tick is a sign), then the picture; (f) a loop restarted within one tick gives no new
+sign; (g) a consumer that blocks for more than a second in every call over a
+Garim that runs and feeds nothing sees the neutral frame for as long as that
+lasts. Precedent: ADR-0012 rule 1's bracket of 2026-12-27 (the macOS
+extension counts from the latest of a host frame, a stream start and a
+wake); the Windows virtual cameras read (OBS, akvirtualcamera, UnityCapture,
+softcam) have one placeholder and no allowance.

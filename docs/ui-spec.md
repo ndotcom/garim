@@ -2155,7 +2155,7 @@ fixed value as the camera select's guard in 7.)
 | Brief loss | Cover held and enlarged (for a face that counts) |
 | Person present, face not found | Whole picture strongly blurred (default); a solid frame or a background image, with nothing from the camera; or as is |
 | Nobody in the picture | The scene with the background effect |
-| Garim not running and not being started, or not started within the start-up allowance | Icon and "가림이 실행 중이 아니에요", in the system's language [2026-12-27: no words: the app icon and a camera-off glyph on the neutral grey, one picture for every language (ADR-0012 rule 1's amendment of that day); on macOS the allowance is 10 seconds, counted from the latest of a host frame, a reader's stream start and a wake; shown by the macOS camera extension from its version 1.0.3; Windows and Linux still show the neutral frame] |
+| Garim not running and not being started, or not started within the start-up allowance | Icon and "가림이 실행 중이 아니에요", in the system's language [2026-12-27: no words: the app icon and a camera-off glyph on the neutral grey, one picture for every language (ADR-0012 rule 1's amendment of that day); on macOS the allowance is 10 seconds, counted from the latest of a host frame, a reader's stream start and a wake; shown by the macOS camera extension from its version 1.0.3; on Windows (2026-12-28, #163's Windows half) the camera filters show it too, 10 seconds after the latest sign that Garim may send soon, and at once when no Garim is there at a program's open; Linux still shows the neutral frame] |
 
 ## 10. Behaviour requirements raised by the reviews (need ADRs)
 
