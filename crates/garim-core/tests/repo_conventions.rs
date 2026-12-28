@@ -11882,8 +11882,10 @@ const SERIAL_GROUP_CONFIGURATION: &str = "\
 # one at a time.
 [test-groups]
 # Processes that predict through CoreML share Metal's shader cache, one
-# directory per user for executables without a bundle; two at once have
-# crashed one of them (SIGBUS in MTLCompilerFSCache, 2026-12-29).
+# directory per user for executables without a bundle. One of these tests
+# crashed in that cache's code during a whole run (SIGBUS in
+# MTLCompilerFSCache, 2026-12-29); the likely cause is two such processes
+# on the cache at once.
 coreml = { max-threads = 1 }
 
 [[profile.default.overrides]]
@@ -11929,7 +11931,8 @@ fn table_lines(lines: &[String], at: usize) -> Vec<String> {
 /// no second override); no inline `overrides = [...]`; and `test-group` on
 /// no other line. One spelling is accepted (single quotes, as written).
 /// Text matching after [`nextest_lines`]: TOML that means the same in
-/// another layout is rejected, which errs on the safe side.
+/// another layout is rejected, which errs on the safe side. A key written
+/// with a Unicode escape (deliberate obfuscation) is not seen.
 fn serial_group_faults(text: &str) -> Vec<String> {
     let lines = nextest_lines(text);
     let mut faults = Vec::new();
@@ -12009,6 +12012,11 @@ fn the_serial_group_check_rejects_a_loosened_configuration() {
         edited("[test-groups]\n", "").replace("coreml = { max-threads = 1 }\n", ""),
         correct.replace('\'', "\""),
         format!("{correct}\n[profile.ci]\noverrides = [{{ filter = 'all()', retries = 2 }}]\n"),
+        // Caught only by the `test-group` rule: a quoted key over lines.
+        format!(
+            "{correct}\n[profile.ci]\n\"overrides\" = [\n  \
+             {{ filter = 'all()', test-group = '@global' }},\n]\n"
+        ),
     ];
     for text in loosened {
         assert!(!serial_group_faults(&text).is_empty(), "accepted:\n{text}");
@@ -12016,13 +12024,21 @@ fn the_serial_group_check_rejects_a_loosened_configuration() {
 }
 
 /// The CoreML test binary's tests run one at a time: processes that predict
-/// through CoreML share Metal's shader cache, and two at once have crashed
-/// one of them. Not covered: `cargo test`, which runs a binary's tests as
-/// threads of one process (the crash was across processes).
+/// through CoreML share Metal's shader cache; one of these tests crashed in
+/// that cache's code during a whole run, the likely cause being two such
+/// processes on the cache at once. The file ends with
+/// [`SERIAL_GROUP_CONFIGURATION`], so the self-test's fixture cannot drift
+/// from it. Not covered: `cargo test`, which runs a binary's tests as
+/// threads of one process (the likely cause is across processes).
 #[test]
 fn the_coreml_test_binary_runs_one_test_at_a_time() -> Result<(), Box<dyn std::error::Error>> {
     // `source` resolves from `crates/garim-core/src`.
-    let faults = serial_group_faults(&source("../../../.config/nextest.toml")?);
+    let configuration = source("../../../.config/nextest.toml")?.replace('\r', "");
+    assert!(
+        format!("{configuration}\n").ends_with(SERIAL_GROUP_CONFIGURATION),
+        ".config/nextest.toml must end with SERIAL_GROUP_CONFIGURATION, comments included"
+    );
+    let faults = serial_group_faults(&configuration);
     assert!(
         faults.is_empty(),
         ".config/nextest.toml must end with the `coreml` test group and its one \

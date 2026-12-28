@@ -15,8 +15,10 @@ path = "junit.xml"
 # one at a time.
 [test-groups]
 # Processes that predict through CoreML share Metal's shader cache, one
-# directory per user for executables without a bundle; two at once have
-# crashed one of them (SIGBUS in MTLCompilerFSCache, 2026-12-29).
+# directory per user for executables without a bundle. One of these tests
+# crashed in that cache's code during a whole run (SIGBUS in
+# MTLCompilerFSCache, 2026-12-29); the likely cause is two such processes
+# on the cache at once.
 coreml = { max-threads = 1 }
 
 [[profile.default.overrides]]

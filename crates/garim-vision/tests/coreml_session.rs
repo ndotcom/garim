@@ -16,11 +16,12 @@
 //! Predicting through CoreML also uses Metal's shader cache, which for an
 //! executable without a bundle is one directory per user
 //! (`$(getconf DARWIN_USER_CACHE_DIR)com.apple.metal/`), shared by every
-//! such process. Two of these tests predicting at once have crashed one of
-//! them (SIGBUS in Metal's cache code, 2026-12-29), so nextest runs this
-//! binary's tests one at a time (the `coreml` test group in
-//! `.config/nextest.toml`). A built tool or another checkout's test binary
-//! that predicts through CoreML at the same moment still shares that cache.
+//! such process. One of these tests crashed in that cache's code during a
+//! whole run (SIGBUS, 2026-12-29); the likely cause is two such processes
+//! on the cache at once, so nextest runs this binary's tests one at a time
+//! (the `coreml` test group in `.config/nextest.toml`). A built tool or
+//! another checkout's test binary that predicts through CoreML at the same
+//! moment still shares that cache.
 //!
 //! Not run by ADR-0007's telemetry job, which runs three named tests of
 //! `spike_inference` under an empty home and cache.
