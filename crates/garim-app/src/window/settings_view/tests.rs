@@ -1376,8 +1376,12 @@ fn every_face_lost_option_has_a_line_of_at_most_two_rows() {
                 let rows = galley.galley.rows.len();
                 if !(1..=2).contains(&rows) {
                     let wrap = galley.galley.job.wrap.max_width;
+                    let chars: Vec<(Locale, usize)> = Locale::SHIPPED
+                        .map(|other| (other, Strings::new(other).label(id).chars().count()))
+                        .to_vec();
                     failures.push(format!(
-                        "{locale:?} {open:?} {id}: {rows} rows at {wrap} px: {line:?}"
+                        "{locale:?} {open:?} {id}: {rows} rows (2 allowed) at {wrap} pt: \
+                         {line:?}; characters {chars:?}"
                     ));
                 }
             }

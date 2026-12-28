@@ -2451,8 +2451,11 @@ mod tests {
     fn the_notice_row_is_drawn_under_the_badge_and_above_the_strip() {
         let ctx = themed();
         let theme = ctx.theme();
-        // Every row without the room is collected, so one run names them all.
+        // Every row without the room is collected, so one run names them all,
+        // with the measures that say by how much.
         let mut no_room = Vec::new();
+        let mut measures = Vec::new();
+        let mut band_height = None;
         for locale in Locale::SHIPPED {
             let strings = Strings::for_system(locale, System::Windows);
             for view in one_view_per_row() {
@@ -2465,13 +2468,28 @@ mod tests {
                     assert!(notice_band(&tree, theme).is_none(), "{case}");
                     continue;
                 }
+                let strip = view.strip().map(|m| (m.id(), strings.text(m)));
+                // Read without asserting: only for the failure message.
+                let strip_rows = strip.as_ref().and_then(|(_, text)| {
+                    let shape = painted_texts(&tree, text).into_iter().next()?;
+                    let rows = shape.galley.rows.len().max(1);
+                    let height = shape.galley.size().y / rows as f32;
+                    Some((rows, shape.galley.job.wrap.max_width, height))
+                });
+                let badge_bottom = tree.of_role(Role::Status).map(|n| bounds(n).bottom());
+                let strip_top = strip_fill(&tree).map(|s| s.top());
+                if format!("{:?}", view.row) == "BareFaceLastSent" {
+                    measures.push(format!(
+                        "{case}: strip {strip:?} rows, wrap, row height {strip_rows:?}"
+                    ));
+                }
                 if !output.notice_room {
-                    let strip = view.strip().map(|m| (m.id(), strings.text(m)));
-                    no_room.push(format!("{case}: no room; strip {strip:?}"));
+                    no_room.push((case, strip, strip_rows, badge_bottom, strip_top));
                     continue;
                 }
                 assert!(output.notice_drawn, "{case}");
                 let band = notice_band(&tree, theme).unwrap_or_else(|| panic!("{case}: no row"));
+                band_height = Some(band.height());
                 let frame = bounds(image(&tree));
                 assert!(
                     frame.contains_rect(band),
@@ -2485,7 +2503,26 @@ mod tests {
                 assert!(above >= space::X2 - 0.5, "{case}: {above} above the strip");
             }
         }
-        assert!(no_room.is_empty(), "{no_room:#?}");
+        // What the row would need: under the badge by `space::X2`, its own
+        // height, and `space::X2` above the strip.
+        let needs = |badge: Option<f32>, top: Option<f32>| {
+            let band = band_height.unwrap_or(f32::NAN);
+            badge
+                .zip(top)
+                .map(|(b, t)| b + space::X2 + band + space::X2 - t)
+        };
+        let no_room: Vec<String> = no_room
+            .into_iter()
+            .map(|(case, strip, rows, badge, top)| {
+                let short = needs(badge, top);
+                format!(
+                    "{case}: no room; strip {strip:?}; rows, wrap, row height {rows:?}; \
+                     badge bottom {badge:?}, strip top {top:?}, band height {band_height:?}, \
+                     short by {short:?} pt"
+                )
+            })
+            .collect();
+        assert!(no_room.is_empty(), "{no_room:#?}\n{measures:#?}");
         let strings = Strings::for_system(Locale::En, System::Windows);
         let (tree, output) = draw_narrow(&ctx, &noticed(&blurred(), LONGEST), &strings);
         assert!(!output.notice_room);
@@ -2573,6 +2610,19 @@ mod tests {
         }
     }
 
+    /// The width `galley`'s text takes laid out whole on one row in its own
+    /// font and size, uncut: for failure messages that say by how much a
+    /// text misses its place.
+    fn whole_width(galley: &Galley) -> f32 {
+        let ctx = themed();
+        // One pass makes the fonts; its textures are not needed.
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        let mut job = (*galley.job).clone();
+        job.wrap = egui::text::TextWrapping::default();
+        ctx.fonts_mut(|fonts| fonts.layout_job(job)).rect.width()
+    }
+
     /// The sentence with the longest version stays one whole row beside
     /// its button, `space::X2` apart, at the preview's width, in every
     /// shipped language.
@@ -2585,10 +2635,19 @@ mod tests {
             let (tree, _) = draw(&ctx, Vec::new(), &noticed(&blurred(), LONGEST), &strings);
             let galley = one_galley(&tree, &sentence, &format!("{locale:?}"));
             let button = strings.label(NOTICE_SKIP_ID);
+            // Read without asserting: only for the failure message.
+            let button_whole = painted_texts(&tree, &button)
+                .first()
+                .map(|shape| whole_width(&shape.galley));
+            let button_box = tree.named(&button).map(|node| bounds(node).width());
+            let band = notice_band(&tree, ctx.theme()).map(|band| band.width());
             assert!(
                 !galley.elided,
-                "{locale:?}: cut: {sentence:?} painted {} px wide beside {button:?}",
-                galley.rect.width()
+                "{locale:?}: cut: {sentence:?} whole {:.1} pt, allowed {:.1} pt; \
+                 button {button:?} text whole {button_whole:?} pt, button {button_box:?} pt \
+                 (kept whole); row {band:?} pt",
+                whole_width(&galley),
+                galley.job.wrap.max_width
             );
             assert_eq!(galley.rows.len(), 1, "{locale:?}");
             let text = label_bounds(&tree, &sentence, "row");

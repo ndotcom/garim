@@ -828,10 +828,25 @@ fn segment_texts(tree: &Tree) -> Vec<(String, f32)> {
     found
 }
 
+/// The width `shape`'s text takes laid out whole on one row in its own
+/// font and size, uncut: for failure messages that say by how much a text
+/// misses its place.
+fn whole_width(shape: &egui::epaint::TextShape) -> f32 {
+    let ctx = themed();
+    // One pass makes the fonts; its textures are not needed.
+    let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+    output.textures_delta.clear();
+    let mut job = (*shape.galley.job).clone();
+    job.wrap = egui::text::TextWrapping::default();
+    ctx.fonts_mut(|fonts| fonts.layout_job(job)).rect.width()
+}
+
 #[test]
 fn every_segment_label_fits_uncut_in_english_and_korean() {
-    // Every failing label is collected, so one run names them all.
+    // Every failing label is collected, so one run names them all; the
+    // measures of every label go with the failure message.
     let mut failures = Vec::new();
+    let mut measures = Vec::new();
     for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let (tree, _) = shown(&strings, &user(CoverStyle::Mosaic));
@@ -843,6 +858,11 @@ fn every_segment_label_fits_uncut_in_english_and_korean() {
                 panic!("{locale:?} {name}: painted {} times", painted.len());
             };
             let width = text.galley.rect.width();
+            measures.push(format!(
+                "{locale:?} {name:?}: whole {:.1} pt, room {room:.1} pt (wrap {:.1} pt)",
+                whole_width(text),
+                text.galley.job.wrap.max_width
+            ));
             if text.galley.elided {
                 failures.push(format!(
                     "{locale:?} {name}: cut (painted {width} of room {room})"
@@ -853,7 +873,7 @@ fn every_segment_label_fits_uncut_in_english_and_korean() {
             }
         }
     }
-    assert!(failures.is_empty(), "{failures:#?}");
+    assert!(failures.is_empty(), "{failures:#?}\n{measures:#?}");
 }
 
 #[test]
@@ -1177,8 +1197,10 @@ fn the_reason_is_drawn_uncut_in_english_and_korean() {
         );
         assert!(
             !text.galley.elided,
-            "{locale:?}: cut: {BACKGROUND_UNAVAILABLE_ID} {reason:?}, painted {} px",
-            text.galley.rect.width()
+            "{locale:?}: cut: {BACKGROUND_UNAVAILABLE_ID} {reason:?}, painted {} pt, whole {:.1} pt, allowed {:.1} pt",
+            text.galley.rect.width(),
+            whole_width(text),
+            text.galley.job.wrap.max_width
         );
     }
 }
