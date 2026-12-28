@@ -66,7 +66,8 @@
 #
 # Every Setup and uninstaller is started with one command line,
 # /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="<file>" (and /LANG= where
-# a test reads the sentence of a refused Setup), and waited for
+# a test reads the sentence of a refused Setup or the length of the text
+# of the page that says what Setup does), and waited for
 # with a limit; after an uninstaller the script also waits for the copy of
 # it that does the work (_unins.tmp) to end. Each test prints ::group::
 # lines for CI, ok or FAIL; a summary follows, and the exit code is 1 if any
@@ -3181,6 +3182,35 @@ function Invoke-FullRun {
         $run = Invoke-Setup $test.Setup
         Assert-Refused 'runtime-missing' $run
         if ((Get-RuntimePageDecision $run) -ne 'offered') { throw 'the page would not be offered' }
+    }
+
+    # The page that says what Setup does, in each language: the test build
+    # logs the length of its text with '|' for each line end, also in a
+    # silent run, which has no page. The expected length is that language's
+    # five sentences as the generator reads them, four '||' and one '|',
+    # and the privacy statement's address as garim.iss defines it. English
+    # text in a Korean run, or a sentence left out, gives another length;
+    # their order is held by installer_scripts.tests.ps1. The run is refused
+    # for the runtime, so it installs nothing.
+    Invoke-Test 'the_page_text_is_each_languages_own' {
+        $defines = @((Read-SourceLines $Iss) | ForEach-Object { [regex]::Match($_.Trim(), '^#define PrivacyAddress "([^"]+)"$') } |
+                Where-Object { $_.Success })
+        if ($defines.Count -ne 1) { throw "expected one #define PrivacyAddress in $Iss, found $($defines.Count)" }
+        $address = $defines[0].Groups[1].Value
+        foreach ($language in 'en', 'ko') {
+            $fluent = Join-Path $Repository "i18n\$language\installer.ftl"
+            $sentences = Read-InstallerMessages (Read-SourceLines $fluent) $fluent
+            $expected = 9 + $address.Length
+            foreach ($key in 'files', 'camera', 'remove', 'update', 'privacy') { $expected += $sentences["installer-does-$key"].Length }
+            Set-RuntimePrefix $TestRuntimePrefix
+            $run = Invoke-Setup $test.Setup -Extra @("/LANG=$language")
+            Assert-Refused 'runtime-missing' $run
+            Assert-State Absent
+            $messages = Get-LogMessages $run.Log
+            $values = @($messages | ForEach-Object { if ($_ -match '^garim-test-does-page: (.+)$') { $Matches[1] } })
+            if ($values.Count -ne 1) { throw "expected one garim-test-does-page line in $($run.Log), found $($values.Count)" }
+            if ($values[0] -cne "$language $expected") { throw "the $language run logged '$($values[0])', not '$language $expected'" }
+        }
     }
 
     Invoke-Test 'the_runtime_page_is_not_offered_before_a_downgrade' {

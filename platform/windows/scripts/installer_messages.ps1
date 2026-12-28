@@ -70,6 +70,13 @@ $InstallerMessageNames = [ordered]@{
     'installer-runtime-still-missing'    = 'RuntimeStillMissing'
     'installer-runtime-still-missing-manual' = 'RuntimeStillMissingManual'
     'installer-runtime-missing-page'     = 'RuntimeMissingPage'
+    'installer-does-title'               = 'DoesTitle'
+    'installer-does-subtitle'            = 'DoesSubtitle'
+    'installer-does-files'               = 'DoesFiles'
+    'installer-does-camera'              = 'DoesCamera'
+    'installer-does-remove'              = 'DoesRemove'
+    'installer-does-update'              = 'DoesUpdate'
+    'installer-does-privacy'             = 'DoesPrivacy'
 }
 
 $PreprocessorKeys = @('installer-registration-failed', 'installer-needs-x64', 'installer-needs-arm64')
