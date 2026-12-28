@@ -944,7 +944,14 @@ fn choosing_an_entry_reports_the_setting_and_the_note_follows_in_the_same_pass()
 /// in `Locale::SHIPPED`'s order, in every window language.
 #[test]
 fn the_language_select_lists_system_then_the_shipped_languages() {
-    const NAMES: [&str; 3] = ["Deutsch", "English", "한국어"];
+    const NAMES: [&str; 6] = [
+        "Deutsch",
+        "English",
+        "Español",
+        "Français",
+        "Português (Brasil)",
+        "한국어",
+    ];
     assert_eq!(LANGUAGES.len(), Locale::SHIPPED.len() + 1);
     for locale in Locale::SHIPPED {
         let mut screen = Screen::new(locale, UserSettings::default());
@@ -965,6 +972,66 @@ fn the_language_select_lists_system_then_the_shipped_languages() {
         korean.label("settings-language-system"),
         "시스템 언어 따르기"
     );
+}
+
+/// Whether the open list's option named `name` lies inside the list box's
+/// bounds: what a click can reach.
+fn option_inside_the_list(tree: &Tree, name: &str) -> bool {
+    let Some(list) = tree.of_role(Role::ListBox) else {
+        return false;
+    };
+    let option = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::ListBoxOption && node.label() == Some(name));
+    option.is_some_and(|node| bounds(list).contains_rect(bounds(node)))
+}
+
+/// The list shows fewer rows than the select has entries, yet opening it,
+/// by a click and by the keyboard, shows the chosen row inside the list:
+/// the last entry when it is chosen, the first when the follow row is.
+#[test]
+fn opening_the_language_list_shows_the_chosen_row_inside_it() {
+    let (first, last) = (&LANGUAGES[0], &LANGUAGES[LANGUAGES.len() - 1]);
+    for choice in [first, last] {
+        for by_click in [true, false] {
+            let user = UserSettings {
+                language: choice.value,
+                ..UserSettings::default()
+            };
+            let mut screen = Screen::new(Locale::En, user);
+            let name = screen.label(choice.label_id);
+            let mut tree = if by_click {
+                let tree = screen.pass(Vec::new());
+                screen.click(bounds(language_combo(&tree).1).center());
+                screen.pass(Vec::new())
+            } else {
+                screen.open_language()
+            };
+            let mut inside = false;
+            for _ in 0..4 {
+                inside = option_inside_the_list(&tree, &name);
+                if inside {
+                    break;
+                }
+                tree = screen.pass(Vec::new());
+            }
+            assert!(inside, "{name}, by click {by_click}");
+        }
+    }
+}
+
+/// Every entry of the Language select is named in [`SETTINGS_IDS`], so the
+/// tests that hold every file to that list hold its name too.
+#[test]
+fn the_settings_ids_name_every_language_entry() {
+    for choice in LANGUAGES {
+        assert!(
+            SETTINGS_IDS.contains(&choice.label_id),
+            "{}",
+            choice.label_id
+        );
+    }
 }
 
 /// Each language's entry carries its tag in any window not in that

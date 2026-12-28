@@ -2106,6 +2106,7 @@ fn mask_titles<'t>(tree: &'t Tree, strings: &Strings) -> [&'t TextShape; 2] {
 /// painted text, not a node: its group carries it as its name.
 #[test]
 fn the_mask_row_has_a_title_over_each_part() {
+    let mut cut = Vec::new();
     for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let names = [MASK_SHAPE_ID, "controls-mask-colour"].map(|id| strings.label(id));
@@ -2139,7 +2140,14 @@ fn the_mask_row_has_a_title_over_each_part() {
         let room = rects.divider.left() - space::X1;
         assert!(shapes.right() <= room, "{locale:?}: {shapes:?} vs {room}");
         for text in mask_titles(&tree, &strings) {
-            assert!(!text.galley.elided, "{locale:?}: cut");
+            if text.galley.elided {
+                let room = text.galley.job.wrap.max_width;
+                let whole = crate::window::test_support::whole_width(&text.galley);
+                cut.push(format!(
+                    "{locale:?}: cut: {:?} whole {whole:.1} pt, room {room:.1} pt",
+                    text.galley.job.text
+                ));
+            }
         }
         for name in &names {
             let nodes: Vec<_> = tree
@@ -2168,6 +2176,7 @@ fn the_mask_row_has_a_title_over_each_part() {
             assert!(painted_texts(&tree, &name).is_empty(), "{locale:?}: {name}");
         }
     }
+    assert!(cut.is_empty(), "{cut:#?}");
 }
 
 /// Each title of the mask row is laid out to its own part of the row: the
