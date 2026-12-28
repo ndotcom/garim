@@ -15,8 +15,11 @@ Garim finds where a face is in the camera picture so that it can draw a
 cover over it. It does not recognise whose face it is: it computes, stores,
 compares and sends no identity data. To keep the cover on, Garim
 remembers, in memory only, where a face was, until the camera's picture
-starts anew, and, for up to a minute, the last covered picture it sent; it
-never keeps what a face looks like, writes it down or compares it. Garim covers faces for
+starts anew; while a face is in view, where the points of its outline are,
+so that the mask is drawn steadily; and, for up to a minute, the last
+covered picture it sent, in which the parts of a face that the cover leaves
+open can show. It writes none of this down and compares none of it with
+anything. Garim covers faces for
 appearance; it is not an anonymity tool.
 
 ## What leaves the computer
