@@ -1,7 +1,7 @@
 # Privacy
 
-Garim sends no camera picture, no face data, no usage data and no telemetry
-anywhere. What the camera sees is processed on your computer and goes only
+Garim itself sends no camera picture, no face data, no usage data and no
+telemetry anywhere. What the camera sees is processed on your computer and goes only
 to Garim's own window and to the virtual camera "Garim Camera" on that
 computer, for the programs you point at it.
 
