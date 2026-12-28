@@ -100,7 +100,7 @@ $WindowsDlls = @(
     'api-ms-win-crt-filesystem-l1-1-0.dll'
 )
 
-# Windows modules the host alone may import, for the opt-in update check
+# Windows modules the host alone may import, for the update check
 # (ADR-0026), whose HTTP client and TLS the host links: crypt32.dll for the
 # platform certificate verifier, bcrypt.dll for ring's randomness and
 # ws2_32.dll for the standard library's TCP: exactly what dumpbin reported

@@ -157,7 +157,7 @@ Exit codes:
 | 0 | Installed. |
 | 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Inno Setup refuses such a machine before Garim's code runs, with one message for both causes; each Setup puts in its place Garim's sentence naming the processor and the Windows it needs (`installer-needs-x64`, `installer-needs-arm64`), shown in a box or, with `/SUPPRESSMSGBOXES`, written to the log that `/LOG` names. `-Only Compile` runs the other architecture's Setup in both languages and checks that sentence in its log. Also a second Setup started while one is running, in a silent run (below). |
 | 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`, which turns closing on), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs; a silent run never downloads it, below), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). In an update started by Garim (below) also `update-arguments`, `host-not-asked` and `host-stayed`; there a refusal that comes after Garim's event was set (`host-stayed`, or `in-use` from the last probe) comes after Garim was asked to close, which is the one change such a refusal makes, and Setup then starts Garim again with `failed` or `in-use`. Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
-| 2 | In a run with a window, the user left the runtime page (below) with Cancel, before a press, after a failed press or after a successful one: Inno Setup's code for "The user clicked Cancel in the wizard before the actual installation started" (its help, "Setup Exit Codes"). Nothing of Garim's was installed; Microsoft's runtime, if the button installed it, stays. Cancel on the Preparing page of a refusal gives 7, above. |
+| 2 | In a run with a window, the user left the page that says what Setup does (below) with Cancel, also after Back from a refused Preparing page, or the runtime page (below), before a press, after a failed press or after a successful one: Inno Setup's code for "The user clicked Cancel in the wizard before the actual installation started" (its help, "Setup Exit Codes"). Nothing of Garim's was installed; Microsoft's runtime, if the button installed it, stays. Cancel on the Preparing page of a refusal gives 7, above. |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. In an update started by Garim this comes after Garim was asked to close, and Garim is started again with `failed`. |
 
 No log is written unless `/LOG` is given, so a run that fails in its window
@@ -188,16 +188,65 @@ what "No" at its confirmation gives, and the code of a second Setup
 started while one runs. Only the log tells them apart. A refused uninstall removes nothing: the
 directory, the registration and the uninstall entry stay.
 
+## The page that says what Setup does
+
+A run with a window first shows one page, before anything is installed:
+what Setup installs and where (its own folder under Program Files and a
+Start-menu entry, for every user), the camera it registers for every user
+(Garim Camera), how to remove all of it (Windows' list of installed apps;
+the folder with the user's settings is kept), that with automatic
+updates on (the default) a running Garim asks GitHub for a newer version
+shortly after it starts and about once a day, fetches one it finds and
+starts its Setup after saying so in its window, with Windows asking the
+user to allow it, that those requests carry nothing about the user or the
+computer beyond what any request carries (GitHub sees the network
+address, and a download shows that the copy is not the newest), how to
+switch all of it off, and the address of Garim's privacy
+statement (`docs/privacy.md` on GitHub). The sentences are
+`installer-does-*` in `i18n/<language>/installer.ftl`; the address is the
+script's `PrivacyAddress`, shown as text that can be selected and copied.
+Setup opens no address. The text sits in one read-only box that wraps and
+scrolls, so a longer language loses nothing. The page's button says
+Install, or Next when the runtime page (below) follows it. A silent run
+(`/SILENT`, `/VERYSILENT`), and so an update started by Garim, shows no
+page. A test build logs `garim-test-does-page: <language> <length>`, the
+length of the page's text, also in a silent run; CI holds it to each
+language's sentences.
+
+After a refusal in a run with a window, the Preparing page has Back as
+well as Cancel: Back returns to this page (or to the runtime page), and
+Install then checks everything again; a refusal that the command line
+decides (`close-applications`, a given directory) comes back the same.
+Cancel on the Preparing page ends Setup with 7; Cancel after Back ends it
+with 2, Inno Setup's code for a run cancelled before the installation,
+because Inno Setup gives 7 only while the Preparing page is the current
+page (`Setup.MainForm.pas` L441-446 at tag is-6_7_1). Runs with the
+runtime page behaved so already. A silent run has no Back and is not
+affected.
+
+Run by hand on a test machine with the runtime present, before a
+release: the page in English and in Korean (first page, button Install,
+no Back, the text wrapped, nothing selected and nothing cut, at 100 % and
+150 % scaling, and again with Windows in dark mode, the text readable on
+its background), and Install installing; with the runtime missing, the
+page saying Next, the runtime page following with Back and Install, Back
+returning to the page, and Back, Next and Cancel off during a pressed
+download and Microsoft's installer; a refusal (Garim Camera held by a
+browser) showing its sentence and Back, then Back, the browser closed and
+Install installing; a windowed upgrade over an installed Garim showing
+the page again; `/SILENT` and `/VERYSILENT` showing no page.
+
 ## Microsoft's C++ runtime: the button
 
 When Microsoft's Visual C++ runtime is missing or too old, and nothing
 else would refuse the run (a command line that asks to close programs, a
 given directory, a directory with foreign rules, a newer Garim installed),
 a Setup run with a window shows a page of its own before anything is
-installed: the sentence that the runtime is missing, Microsoft's address
+installed, after the page that says what Setup does: the sentence that the runtime is missing, Microsoft's address
 (`https://aka.ms/vc14/vc_redist.x64.exe` or `.arm64.exe`, as text), a
 button "Download and install" with a sentence that this is Microsoft's
-software under Microsoft's terms, and a status line. The page's Install
+software under Microsoft's terms, and a status line. Its Back returns to
+the page before it. The page's Install
 button goes on only when the runtime check passes; until then it says to
 use the button or the address, or, after a failed press, the address
 alone. A press after the runtime has appeared (installed by hand while
@@ -268,7 +317,7 @@ the file is deleted, not run, and the page says to install the runtime
 from the address. Setup then starts the copy as
 `vc_redist.exe /install /passive /norestart` in that directory:
 Microsoft's own progress window, asking nothing, never restarting. While
-it runs, the page's Install and Cancel buttons are disabled and the
+it runs, the page's Install, Back and Cancel buttons are disabled and the
 window's close box does nothing (measured: a close sent then did nothing
 and was not acted on later). For up to about three seconds after
 Microsoft's installer has ended, while Setup retries the removal of the
@@ -368,8 +417,8 @@ no), and that a run with `/VERYSILENT` or `/SILENT` and the download
 pointed at a local listener never connects.
 Run by hand on a test machine without the runtime, before a release: the
 press, the download, Microsoft's installer, Setup going on; offline; a
-standard user elevating with an administrator's credentials; Install and
-the close box dead while Microsoft's installer runs; a second press after
+standard user elevating with an administrator's credentials; Install, Back
+and the close box dead while Microsoft's installer runs; a second press after
 1602 and after 1618; a failed press leaving the page usable; a planted or
 hard-linked file at the download path refused and the run directory gone
 afterwards; the run directory's file held open by another program as
@@ -518,8 +567,9 @@ critical processes are left out, because the sentence asks to close a
 program's windows and a service has none (on Windows on ARM the
 translation-cache service XtaCache is listed beside every x86 holder).
 
-In a window the refusal is the Preparing page with Cancel only; there is
-no retry inside the run: close the programs and run Setup again. The
+In a window the refusal is the Preparing page with Back and Cancel:
+close the programs, then Back and Install check again (above, "The page
+that says what Setup does"), or run Setup again. The
 uninstaller shows the sentence in a message box when it runs with a
 window (from Windows' Installed apps); a silent uninstall (`/SILENT` or
 `/VERYSILENT`, as Windows' quiet uninstall runs it) shows nothing, logs
@@ -772,7 +822,8 @@ text test holds that.
   have been deleted (its delete succeeded on Windows 11).
 - While it probes, the Preparing page does not repaint, for about four
   seconds at most; Cancel pressed then is acted on afterwards (exit 7).
-  There is no retry inside a run: close the programs and run Setup again.
+  A silent run has no retry inside it: close the programs and run Setup
+  again (in a window, Back and Install check again).
   After Garim is closed, a second run may name another program that still
   holds a filter: each run names what holds the files then.
 - Between the check and the copy a program can still load a filter. It

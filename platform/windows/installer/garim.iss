@@ -20,7 +20,8 @@
 ;                     signer's name with another (never the root), stand
 ;                     in for Inno Setup's non-elevated first process and
 ;                     shorten the wait for Garim's end in the update mode,
-;                     and adds log lines of their own
+;                     and adds log lines of their own (among them the
+;                     length of the page's text)
 ; and names the output with ISCC's /F. Garim Camera's class id is not among
 ; them: the script holds it, and a build given Clsid is refused.
 ;
@@ -28,7 +29,10 @@
 ; registers both filters through the regsvr32 of their architecture, reads
 ; both registry views back before the installation can no longer be rolled
 ; back, adds one Start-menu entry for every user, and starts no program of
-; Garim's except in an update started by Garim (below). When Microsoft's
+; Garim's except in an update started by Garim (below). A run with a
+; window first shows a page that says what Setup does, in Garim's
+; sentences, with the address of Garim's privacy statement as text; a
+; silent run has no page. When Microsoft's
 ; C++ runtime is missing, a run with a window offers a button; only after
 ; the user presses it does Setup download
 ; Microsoft's package from Microsoft's address, copy it into a directory
@@ -134,6 +138,11 @@
 ; and scripts\check_install.ps1 holds the same value.
 #define AppGuid "D2AD5225-D20E-4117-BE88-47D798DA7123"
 
+; Where Garim's privacy statement is, shown as text on the page that says
+; what Setup does. An address reads the same in every language, so it is
+; not among the sentences of i18n/*/installer.ftl. Setup never opens it.
+#define PrivacyAddress "https://github.com/ndotcom/garim/blob/main/docs/privacy.md"
+
 [Setup]
 AppId={{{#AppGuid}}
 AppName=Garim
@@ -148,7 +157,7 @@ AppVersion={#AppVersion}
 ; uninstaller. No support or updates link, contact, phone, readme or
 ; comment is set in the entry: the app's About gives the homepage and a
 ; contact, and nothing behind an updates link would update Garim, which
-; has its own opt-in check. The year is fixed, as in the macOS line, so a
+; has its own check. The year is fixed, as in the macOS line, so a
 ; tag builds the same line whenever it is built (platform/macos/README.md).
 ; Setup is not Authenticode-signed, so the name is what the file states
 ; about itself; Windows has not verified it. Inno Setup reads this script,
@@ -414,6 +423,9 @@ var
   UninstallKeyAtStart: Boolean;
   CopyStarted: Boolean;
   RuntimeAddressEdit: TNewEdit;
+  // The page that says what Setup does, made in every run with a window;
+  // nil in a silent run.
+  DoesPage: TWizardPage;
   // The runtime page and its button, made only in a run with a window
   // whose first refusal would be runtime-missing; nil otherwise.
   RuntimePage: TWizardPage;
@@ -2488,8 +2500,12 @@ end;
 // Puts the page's state on its controls, when the page is shown. The
 // download page's Hide comes back to the runtime page through SetCurPage,
 // which enables Next and Cancel again (Setup.WizardForm.pas L2320-2378 at
-// tag is-6_7_1), so CurPageChanged calls this too. While busy, Next and
-// Cancel are disabled; the window's close box then does nothing.
+// tag is-6_7_1), so CurPageChanged calls this too. The page has Back, to
+// the page that says what Setup does. While busy, Next, Back and Cancel
+// are disabled; the window's close box then does nothing. Back matters
+// because Inno Setup's Exec processes window messages while it waits for
+// Microsoft's installer (Setup.InstFunc.pas L597-619), so a live Back
+// could leave the page in the middle of that install.
 procedure ApplyRuntimePageState;
 begin
   if (RuntimePage = nil) or (WizardForm.CurPageID <> RuntimePage.ID) then
@@ -2501,6 +2517,7 @@ begin
   // says so (Inno Setup's help, DisableReadyPage).
   WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
   WizardForm.NextButton.Enabled := not RuntimeBusy;
+  WizardForm.BackButton.Enabled := not RuntimeBusy;
   WizardForm.CancelButton.Enabled := not RuntimeBusy;
 end;
 
@@ -2607,7 +2624,7 @@ var
   Sentence, Note: TNewStaticText;
   Address: TNewEdit;
 begin
-  RuntimePage := CreateCustomPage(wpWelcome, SetupMessage(msgWizardPreparing), '');
+  RuntimePage := CreateCustomPage(DoesPage.ID, SetupMessage(msgWizardPreparing), '');
   DownloadPage := CreateDownloadPage(SetupMessage(msgWizardPreparing), '', nil);
   Sentence := NewPageLabel(0, CustomMessage('RuntimeMissingPage'));
   Address := NewAddressEdit(RuntimePage.Surface);
@@ -2624,6 +2641,46 @@ begin
   RuntimeStatusLabel := NewPageLabel(Note.Top + Note.Height + ScaleY(16), '');
   RuntimeButtonEnabled := True;
   RuntimeStatus := '';
+end;
+
+// --- The page that says what Setup does ---
+
+// What the page says: Garim's five sentences in their order, an empty
+// line between, the privacy statement's address last on its own line.
+function DoesText(const NewLine: String): String;
+begin
+  Result := CustomMessage('DoesFiles') + NewLine + NewLine +
+    CustomMessage('DoesCamera') + NewLine + NewLine +
+    CustomMessage('DoesRemove') + NewLine + NewLine +
+    CustomMessage('DoesUpdate') + NewLine + NewLine +
+    CustomMessage('DoesPrivacy') + NewLine +
+    '{#PrivacyAddress}';
+end;
+
+// The page: one read-only memo over the whole surface. It wraps and has a
+// vertical scroll bar, so a language whose sentences are longer loses
+// nothing; the address can be selected and copied, and Setup opens no
+// address. Read-only, WantReturns off and the button face's colour are
+// what Inno Setup's own Ready memo has (Setup.WizardForm.dfm at tag
+// is-6_7_1), so Enter still presses the wizard's button. The memo keeps
+// its tab stop, as Inno's licence and memo pages keep theirs, so a
+// keyboard can scroll it and a screen reader reads it. The anchors make it
+// follow a resized window.
+procedure CreateDoesPage;
+var
+  Memo: TNewMemo;
+begin
+  DoesPage := CreateCustomPage(wpWelcome, CustomMessage('DoesTitle'), CustomMessage('DoesSubtitle'));
+  Memo := TNewMemo.Create(WizardForm);
+  Memo.Parent := DoesPage.Surface;
+  Memo.SetBounds(0, 0, DoesPage.SurfaceWidth, DoesPage.SurfaceHeight);
+  Memo.Anchors := [akLeft, akTop, akRight, akBottom];
+  Memo.ReadOnly := True;
+  Memo.WordWrap := True;
+  Memo.ScrollBars := ssVertical;
+  Memo.WantReturns := False;
+  Memo.Color := clBtnFace;
+  Memo.Text := DoesText(#13#10);
 end;
 
 #ifdef TestHooks
@@ -2708,9 +2765,13 @@ begin
     Log('garim-test-runtime-page: offered')
   else
     Log('garim-test-runtime-page: not-offered');
+  // Test builds only: the length of what the page says, in this run's
+  // language, also in a silent run, which has no page.
+  Log('garim-test-does-page: ' + ActiveLanguage + ' ' + IntToStr(Length(DoesText('|'))));
 #endif
   if WizardSilent then
     Exit;
+  CreateDoesPage;
   if RuntimePageWanted then
     CreateRuntimePage;
 end;
@@ -2756,6 +2817,11 @@ begin
   end;
   if WizardSilent then
     Exit;
+  // The last page before the installation says Install (Inno Setup's
+  // help, DisableReadyPage); with the runtime page after it, this page
+  // keeps Next.
+  if (DoesPage <> nil) and (CurPageID = DoesPage.ID) and (RuntimePage = nil) then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
   ShowRuntimeAddress((CurPageID = wpPreparing) and (RefusalToken = 'runtime-missing'));
   ApplyRuntimePageState;
 end;

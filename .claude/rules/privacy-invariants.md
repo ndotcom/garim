@@ -723,6 +723,20 @@ that weakens one needs an ADR and explicit user approval.
   face under "show as is"); they are scratch (`engineering.md`,
   "Development with a real camera") and never enter the repository. The
   product itself writes no frame, as before.
+  A second development tool may write a picture, on another ground
+  (entered by the coordinator on 2026-12-28 for #1045, on the
+  maintainer's word of that day to rebuild the README with screenshots;
+  wording to be reviewed by them): the example `fake_video`, never
+  packaged, opens no camera (its video is generated, or a still picture
+  its user names on the command line), and with `--shot <path>` it
+  writes ONE picture of its own window as a PNG: only when its user
+  names the path, outside any git work tree, created and never
+  overwritten, refused before a window opens. What it writes is the
+  window as drawn, with the preview it shows; it is how the documents'
+  pictures are made (`licensing.md`, "Pictures in documents"). The
+  window's code hands the pixels to a callback that only that example
+  sets; `main.rs` sets none and a source-text test holds that. The
+  product writes no picture of its window or of a frame, as before.
 - `tracing` only: no `println!`/`dbg!` in library crates; never log pixels.
 
 ## Review checklist (used by the privacy-reviewer subagent)
