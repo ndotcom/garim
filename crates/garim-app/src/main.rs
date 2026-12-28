@@ -2632,6 +2632,32 @@ mod tests {
         assert!(!read.contains("hidden_in_test"), "{read}");
     }
 
+    /// The shipped languages are listed once, in `i18n.rs`: no other
+    /// product file spells a language's tag (`"ko"`) or names a language
+    /// other than English (`Locale::Ko`), except the Language select's one
+    /// entry per language in `settings_view.rs`, which takes its label from
+    /// `Locale::endonym_id`. English is left out: its tag is also the
+    /// fallback's and the English licence texts'. Read through
+    /// [`product_text`].
+    #[test]
+    fn no_second_list_of_languages_stands_in_product_code() {
+        use garim_app::i18n::Locale;
+        let files = app_product_texts();
+        for locale in Locale::SHIPPED.into_iter().filter(|l| *l != Locale::En) {
+            let tag = format!("\"{}\"", locale.tag());
+            let found = occurrences(&files, &tag);
+            // One in `Locale::tag`, one in `files!`.
+            assert_eq!(found, [("src/i18n.rs".to_owned(), 2)], "{tag}");
+            let named = format!("Locale::{locale:?}");
+            let outside: Vec<(String, usize)> = occurrences(&files, &named)
+                .into_iter()
+                .filter(|(name, _)| name != "src/i18n.rs")
+                .collect();
+            let select = ("src/window/settings_view.rs".to_owned(), 1);
+            assert_eq!(outside, [select], "{named}");
+        }
+    }
+
     /// Every `.rs` file under the crate's directory `dir`, as its path from
     /// the crate (with `/`) and its [`product_text`]; none when `dir` does
     /// not exist.

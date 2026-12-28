@@ -762,7 +762,16 @@ mod tests {
     use garim_vcam::SessionState;
 
     const BLUR: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
-    const LOCALES: [Locale; 3] = [Locale::En, Locale::Ko, Locale::Pseudo];
+    /// The shipped languages and the pseudo locale.
+    const LOCALES: [Locale; Locale::SHIPPED.len() + 1] = {
+        let mut all = [Locale::Pseudo; Locale::SHIPPED.len() + 1];
+        let mut at = 0;
+        while at < Locale::SHIPPED.len() {
+            all[at] = Locale::SHIPPED[at];
+            at += 1;
+        }
+        all
+    };
     const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
 
     /// A live loop whose covered picture an app reads.
@@ -1213,12 +1222,12 @@ mod tests {
         }
     }
 
-    /// Never cut, beside its close control, in English and Korean on both
-    /// rows that carry it.
+    /// Never cut, beside its close control, in every shipped language on
+    /// both rows that carry it.
     #[test]
-    fn the_sentence_fits_the_strip_in_en_and_ko() {
+    fn the_sentence_fits_the_strip_in_every_language() {
         let ctx = themed();
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let strings = Strings::for_system(locale, System::Windows);
             for view in not_installed_views() {
                 let case = format!("{locale:?} {:?}", view.row);
@@ -1285,7 +1294,7 @@ mod tests {
     /// makes it fail). The notice row's room is read by the conditions of
     /// Garim's own start (`Rows::notice_room`): a sentence on the strip
     /// that grew into that room would keep a newer version's notice from
-    /// rising. At the window's width, in English and Korean, the
+    /// rising. At the window's width, in every shipped language, the
     /// not-installed sentence with its close control leaves the room, as
     /// the same facts without it do.
     #[test]
@@ -1295,7 +1304,7 @@ mod tests {
             readers: Readers::NoReader,
             ..facts()
         });
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let strings = Strings::for_system(locale, System::Windows);
             for with in not_installed_views() {
                 let case = format!("{locale:?} {:?}", with.row);
@@ -2432,8 +2441,8 @@ mod tests {
         (tree, output)
     }
 
-    /// In every state row with a picture place of its own, in English and
-    /// Korean, the row is drawn with the longest version between the badge
+    /// In every state row with a picture place of its own, in every shipped
+    /// language, the row is drawn with the longest version between the badge
     /// and the strip (or the preview's bottom), `space::X2` clear of both,
     /// inside the frame; over a panel it is not drawn. In a preview too
     /// small for it beside its strip it is not drawn, and the room is said
@@ -2442,7 +2451,9 @@ mod tests {
     fn the_notice_row_is_drawn_under_the_badge_and_above_the_strip() {
         let ctx = themed();
         let theme = ctx.theme();
-        for locale in [Locale::En, Locale::Ko] {
+        // Every row without the room is collected, so one run names them all.
+        let mut no_room = Vec::new();
+        for locale in Locale::SHIPPED {
             let strings = Strings::for_system(locale, System::Windows);
             for view in one_view_per_row() {
                 let case = format!("{locale:?} {:?}", view.row);
@@ -2454,7 +2465,11 @@ mod tests {
                     assert!(notice_band(&tree, theme).is_none(), "{case}");
                     continue;
                 }
-                assert!(output.notice_room, "{case}");
+                if !output.notice_room {
+                    let strip = view.strip().map(|m| (m.id(), strings.text(m)));
+                    no_room.push(format!("{case}: no room; strip {strip:?}"));
+                    continue;
+                }
                 assert!(output.notice_drawn, "{case}");
                 let band = notice_band(&tree, theme).unwrap_or_else(|| panic!("{case}: no row"));
                 let frame = bounds(image(&tree));
@@ -2470,6 +2485,7 @@ mod tests {
                 assert!(above >= space::X2 - 0.5, "{case}: {above} above the strip");
             }
         }
+        assert!(no_room.is_empty(), "{no_room:#?}");
         let strings = Strings::for_system(Locale::En, System::Windows);
         let (tree, output) = draw_narrow(&ctx, &noticed(&blurred(), LONGEST), &strings);
         assert!(!output.notice_room);
@@ -2558,17 +2574,22 @@ mod tests {
     }
 
     /// The sentence with the longest version stays one whole row beside
-    /// its button, `space::X2` apart, at the preview's width, in English
-    /// and Korean.
+    /// its button, `space::X2` apart, at the preview's width, in every
+    /// shipped language.
     #[test]
-    fn the_notice_row_fits_one_row_in_en_and_ko_with_the_longest_version() {
+    fn the_notice_row_fits_one_row_in_every_language_with_the_longest_version() {
         let ctx = themed();
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let strings = Strings::for_system(locale, System::Windows);
             let sentence = notice_sentence(&strings, LONGEST);
             let (tree, _) = draw(&ctx, Vec::new(), &noticed(&blurred(), LONGEST), &strings);
             let galley = one_galley(&tree, &sentence, &format!("{locale:?}"));
-            assert!(!galley.elided, "{locale:?}: cut");
+            let button = strings.label(NOTICE_SKIP_ID);
+            assert!(
+                !galley.elided,
+                "{locale:?}: cut: {sentence:?} painted {} px wide beside {button:?}",
+                galley.rect.width()
+            );
             assert_eq!(galley.rows.len(), 1, "{locale:?}");
             let text = label_bounds(&tree, &sentence, "row");
             let button = bounds(tree.named(&strings.label(NOTICE_SKIP_ID)).expect("button"));

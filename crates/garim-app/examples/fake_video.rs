@@ -7,7 +7,7 @@
 //! starts with the cat.
 //!
 //! Options may stand beside the style word, in any order, each at
-//! most once. `--language en` or `--language ko` sets the language the
+//! most once. `--language de`, `en` or `ko` sets the language the
 //! window starts in, as Settings' 언어 would; without it the window
 //! follows the system. `--setup <screen>` starts the window on one setup
 //! screen (the screens are macOS's; on other systems the example draws
@@ -230,7 +230,7 @@ const FRAME: Duration = Duration::from_millis(33);
 
 const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | still-missing | restart-mac | move | blocked | failed | finding | unreadable] \
-    [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
+    [--language de | en | ko] [--update idle | checking | uptodate | newer | failed] \
     [--install nothing | not-this-mac | not-applications | camera-off | cannot-change | not-this-copy | offered | downloading | ready | ready-held | installing | failed-again | failed-by-hand | fetch-failed-again | fetch-failed-by-hand] \
     [--background none | blur | image] [--model present | missing] \
     [--screen main | settings | settings-end | picker | story | maker | version | licences | licence-text | help | language | language-row | camera | camera-row] \
@@ -638,7 +638,7 @@ fn long_name() -> String {
 fn short_names(locale: Locale) -> [&'static str; 2] {
     match locale {
         Locale::Ko => ["USB 카메라", "내장 카메라"],
-        Locale::En | Locale::Pseudo => ["USB Camera", "Built-in Camera"],
+        Locale::En | Locale::De | Locale::Pseudo => ["USB Camera", "Built-in Camera"],
     }
 }
 
@@ -823,11 +823,8 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
             }
             "--update" if update.is_none() => update = Some(answer_named(&arguments.next()?)?),
             "--language" if language.is_none() => {
-                language = Some(match arguments.next()?.as_str() {
-                    "en" => LanguageChoice::En,
-                    "ko" => LanguageChoice::Ko,
-                    _ => return None,
-                });
+                let locale = Locale::from_tag(&arguments.next()?)?;
+                language = Some(LanguageChoice::fixed(locale)?);
             }
             "--background" if background.is_none() => {
                 background = Some(match arguments.next()?.as_str() {
@@ -1574,6 +1571,22 @@ mod tests {
         assert_eq!(options.setup, None);
     }
 
+    /// Every shipped language is taken by its tag, and the usage text lists
+    /// those tags, in the Language select's order.
+    #[test]
+    fn the_language_option_takes_each_shipped_tag_and_the_usage_lists_them() {
+        for locale in Locale::SHIPPED {
+            let options = parsed(&["--language", locale.tag()]).unwrap();
+            assert_eq!(
+                options.user.language,
+                LanguageChoice::fixed(locale).unwrap()
+            );
+        }
+        let tags: Vec<&str> = Locale::SHIPPED.iter().map(|l| l.tag()).collect();
+        let listed = format!("[--language {}]", tags.join(" | "));
+        assert!(USAGE.contains(&listed), "{listed}");
+    }
+
     #[test]
     fn a_style_and_options_in_any_order() {
         let orders: [&[&str]; 3] = [
@@ -1800,7 +1813,7 @@ mod tests {
 
     #[test]
     fn an_unknown_option_value_or_a_repeat_is_refused() {
-        let refused: [&[&str]; 41] = [
+        let refused: [&[&str]; 43] = [
             &["--screen", "camera"],
             &["--screen", "camera-row", "--language", "ko"],
             &["--screen", "nope"],
@@ -1825,8 +1838,10 @@ mod tests {
             &["--setup", "nope"],
             &["--colour", "red"],
             &["--setup", "install", "--setup", "failed"],
-            &["--language", "fr"],
+            &["--language", "qaa"],
             &["--language", "system"],
+            &["--language", "en-XA"],
+            &["--language", "EN"],
             &["--setup"],
             &["mask", "emoji"],
             &["bogus"],

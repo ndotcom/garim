@@ -8876,7 +8876,7 @@ mod tests {
         use crate::i18n::{Locale, Strings};
         let megabytes = format!("{}MB", crate::own_cover::MAX_BYTES / (1024 * 1024));
         let side = crate::own_cover::MAX_SIDE.to_string();
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let strings = Strings::new(locale);
             let large = strings.label("state-strip-own-too-large");
             assert!(large.contains(&megabytes), "{locale:?}: {large}");

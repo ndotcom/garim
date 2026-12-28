@@ -181,7 +181,7 @@ fn sections_15_and_16_keep_their_capitals() {
 /// of them are the licence's. In an English window nothing is tagged.
 #[test]
 fn the_full_text_is_tagged_english_in_a_korean_window() {
-    for locale in [Locale::Ko, Locale::En] {
+    for locale in Locale::SHIPPED {
         let (tree, _) = drawn(locale);
         let tag = (locale != Locale::En).then_some("en");
         let mut seen = 0;
@@ -202,7 +202,7 @@ fn the_full_text_is_tagged_english_in_a_korean_window() {
 /// longest line (76 characters) wraps as a paragraph's line would.
 #[test]
 fn the_text_fits_the_windows_width() {
-    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+    for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
         let (tree, _) = drawn(locale);
         for (text, rect) in painted(&tree) {
             assert!(

@@ -390,7 +390,7 @@ fn the_fourth_segment_shows_chosen_while_covering_is_off() {
 /// slot moves.
 #[test]
 fn the_middle_slot_says_faces_are_not_covered_and_keeps_its_height() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let note = strings.label("controls-off-note");
         let start = user(CoverStyle::Emoji);
@@ -442,7 +442,7 @@ fn shown_off(strings: &Strings, user: &UserSettings, replaced: bool) -> (Tree, R
 /// nothing outside the slot moves.
 #[test]
 fn the_middle_slot_says_not_in_effect_while_covering_is_replaced_and_keeps_its_height() {
-    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+    for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
         let strings = Strings::new(locale);
         let note = strings.label(OFF_NOT_IN_EFFECT_ID);
         assert_ne!(note, strings.label(OFF_NOTE_ID), "{locale:?}");
@@ -548,7 +548,7 @@ fn a_mode_change_shows_the_new_middle_control_in_the_same_pass() {
 /// segment's name a second time.
 #[test]
 fn the_emoji_row_paints_no_name_at_its_right() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let expected = [strings.label("controls-emoji")];
         let names = EMOJI_IDS.map(|id| strings.label(id));
@@ -830,7 +830,9 @@ fn segment_texts(tree: &Tree) -> Vec<(String, f32)> {
 
 #[test]
 fn every_segment_label_fits_uncut_in_english_and_korean() {
-    for locale in [Locale::En, Locale::Ko] {
+    // Every failing label is collected, so one run names them all.
+    let mut failures = Vec::new();
+    for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let (tree, _) = shown(&strings, &user(CoverStyle::Mosaic));
         let segments = segment_texts(&tree);
@@ -840,11 +842,18 @@ fn every_segment_label_fits_uncut_in_english_and_korean() {
             let [text] = painted[..] else {
                 panic!("{locale:?} {name}: painted {} times", painted.len());
             };
-            assert!(!text.galley.elided, "{locale:?} {name}: cut");
             let width = text.galley.rect.width();
-            assert!(width <= room, "{locale:?} {name}: {width} > {room}");
+            if text.galley.elided {
+                failures.push(format!(
+                    "{locale:?} {name}: cut (painted {width} of room {room})"
+                ));
+            }
+            if width > room {
+                failures.push(format!("{locale:?} {name}: {width} > {room}"));
+            }
         }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -1154,7 +1163,7 @@ fn enabled_segments_look_as_before() {
 
 #[test]
 fn the_reason_is_drawn_uncut_in_english_and_korean() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let reason = strings.label(BACKGROUND_UNAVAILABLE_ID);
         let (tree, _) = refused(&strings, &UserSettings::default());
@@ -1166,7 +1175,11 @@ fn the_reason_is_drawn_uncut_in_english_and_korean() {
             "{locale:?}: the reason is {} px wide",
             text.galley.rect.width()
         );
-        assert!(!text.galley.elided, "{locale:?}: cut");
+        assert!(
+            !text.galley.elided,
+            "{locale:?}: cut: {BACKGROUND_UNAVAILABLE_ID} {reason:?}, painted {} px",
+            text.galley.rect.width()
+        );
     }
 }
 
@@ -1248,7 +1261,7 @@ fn every_rect(tree: &Tree, whole: Rect) -> Vec<Rect> {
 
 #[test]
 fn the_refusal_changes_no_height() {
-    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+    for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
         let strings = Strings::new(locale);
         for style in OFFERED_STYLES {
             let settings = UserSettings {
@@ -1265,7 +1278,7 @@ fn the_refusal_changes_no_height() {
 
 #[test]
 fn the_disabled_segments_carry_the_reason_as_their_description() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let detail = strings.label(BACKGROUND_UNAVAILABLE_DETAIL_ID);
         let (tree, _) = refused(&strings, &with_background(BackgroundEffect::Blur));
@@ -1283,7 +1296,7 @@ fn the_disabled_segments_carry_the_reason_as_their_description() {
 
 #[test]
 fn with_the_model_there_is_no_reason_and_no_description() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let (tree, _) = shown(&strings, &with_background(BackgroundEffect::Blur));
         let reason = strings.label(BACKGROUND_UNAVAILABLE_ID);
@@ -1448,7 +1461,7 @@ fn the_link_is_a_link_with_a_chevron_and_opens_by_click_and_by_keys() {
 
 #[test]
 fn the_link_always_shows_its_chevron() {
-    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+    for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
         let (tree, _, _) = with_link(&Strings::new(locale));
         let rect = bounds(link(&tree).expect("no link"));
         assert_eq!(chevrons_in(&tree, rect), 1, "{locale:?}");
@@ -1523,7 +1536,7 @@ fn the_link_changes_no_height() {
 
 #[test]
 fn the_link_fits_uncut_in_english_and_korean() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let text = strings.label(BACKGROUND_CHANGE_ID);
         let (tree, _, _) = with_link(&strings);
@@ -2067,7 +2080,7 @@ fn mask_titles<'t>(tree: &'t Tree, strings: &Strings) -> [&'t TextShape; 2] {
 /// painted text, not a node: its group carries it as its name.
 #[test]
 fn the_mask_row_has_a_title_over_each_part() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let names = [MASK_SHAPE_ID, "controls-mask-colour"].map(|id| strings.label(id));
         let mut expected = names.to_vec();
@@ -2137,7 +2150,7 @@ fn the_mask_row_has_a_title_over_each_part() {
 /// there rather than run into the divider or past the slot.
 #[test]
 fn each_mask_title_is_laid_out_to_its_part_of_the_row() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let (tree, whole) = shown(&strings, &user(CoverStyle::Mask));
         let slot = slot_of(&tree, whole);
@@ -2954,7 +2967,7 @@ fn the_add_link_alone_asks_for_a_pick() {
 /// its full name on its node.
 #[test]
 fn the_own_links_fit_the_label_row_in_every_language() {
-    for locale in [Locale::Ko, Locale::En, Locale::Pseudo] {
+    for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
         let strings = Strings::new(locale);
         let user = with_emoji(EmojiChoice::Cat);
         for tile in [None, Some(own_tile(2, 4))] {

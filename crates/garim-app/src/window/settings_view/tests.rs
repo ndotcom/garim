@@ -221,7 +221,7 @@ fn the_camera_select_shows_the_unnamed_word_for_a_camera_with_no_name() {
 /// above every other group, and its field is inset as the language's.
 #[test]
 fn the_camera_group_is_a_label_before_a_combo_box_showing_the_chosen_item() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::for_system(locale, System::Macos);
         let list = listed(&[("a", "Desk"), ("b", "Room")]);
         let items = camera_items(&strings, Some(&list), &chosen("b", "Room"));
@@ -679,7 +679,7 @@ fn the_camera_note_is_drawn_only_when_asked() {
 fn the_face_lost_group_ends_with_its_last_row_while_covering_is_on() {
     let styles = [CoverStyle::Mask, CoverStyle::Mosaic, CoverStyle::Emoji];
     let theme = egui::Theme::Light;
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         for style in styles {
             let user = UserSettings {
                 style,
@@ -912,16 +912,23 @@ fn the_combo_box_shows_the_stored_choice_with_its_language() {
     }
 }
 
-/// Down twice and Enter in the open list choose 한국어: the pass of Enter
+/// Down to 한국어 and Enter in the open list choose it: the pass of Enter
 /// returns the settings with it, and the note that the language changes at
 /// the next start shows in that same pass.
 #[test]
 fn choosing_an_entry_reports_the_setting_and_the_note_follows_in_the_same_pass() {
     let mut screen = Screen::new(Locale::En, UserSettings::default());
     let note = screen.label(LANGUAGE_NOTE_ID);
+    let korean = LANGUAGES
+        .iter()
+        .position(|choice| choice.value == LanguageChoice::Ko)
+        .expect("한국어 is listed");
     screen.open_language();
-    screen.pass(key(Key::ArrowDown));
-    let tree = screen.pass(key(Key::ArrowDown));
+    let mut tree = None;
+    for _ in 0..korean {
+        tree = Some(screen.pass(key(Key::ArrowDown)));
+    }
+    let tree = tree.expect("한국어 is below the first entry");
     assert_eq!(screen.out.chosen, None);
     assert!(!tree.texts().contains(&note), "a note before the choice");
     let tree = screen.pass(key(Key::Enter));
@@ -933,13 +940,19 @@ fn choosing_an_entry_reports_the_setting_and_the_note_follows_in_the_same_pass()
     assert!(tree.texts().contains(&note), "no note in the choosing pass");
 }
 
+/// The list is the follow row, then each shipped language by its own name
+/// in `Locale::SHIPPED`'s order, in every window language.
 #[test]
-fn the_language_group_lists_system_then_each_language_by_its_own_name() {
-    for locale in [Locale::En, Locale::Ko] {
+fn the_language_select_lists_system_then_the_shipped_languages() {
+    const NAMES: [&str; 3] = ["Deutsch", "English", "한국어"];
+    assert_eq!(LANGUAGES.len(), Locale::SHIPPED.len() + 1);
+    for locale in Locale::SHIPPED {
         let mut screen = Screen::new(locale, UserSettings::default());
         let names = language_names(&screen.open_language());
         let follow = screen.label("settings-language-system");
-        assert_eq!(names, [follow.as_str(), "English", "한국어"], "{locale:?}");
+        let mut expected = vec![follow.as_str()];
+        expected.extend(NAMES);
+        assert_eq!(names, expected, "{locale:?}");
     }
     // The follow row is in the window's language; the two names are not.
     let english = Strings::for_system(Locale::En, System::Macos);
@@ -954,20 +967,44 @@ fn the_language_group_lists_system_then_each_language_by_its_own_name() {
     );
 }
 
+/// Each language's entry carries its tag in any window not in that
+/// language; the follow row carries none.
+#[test]
+fn each_language_entry_is_written_in_its_own_language() {
+    for window in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
+        assert_eq!(written_in(LanguageChoice::System, window), None);
+        for locale in Locale::SHIPPED {
+            let choice = LanguageChoice::fixed(locale).unwrap();
+            let expected = (locale != window).then_some(locale.tag());
+            assert_eq!(written_in(choice, window), expected, "{window:?}");
+        }
+    }
+    assert_eq!(
+        written_in(LanguageChoice::Ko, Locale::En),
+        Some("ko"),
+        "Korean in an English window"
+    );
+    assert_eq!(
+        written_in(LanguageChoice::De, Locale::En),
+        Some("de"),
+        "German in an English window"
+    );
+}
+
 /// The options are the stored type's values, which have no pseudo locale,
 /// and the list holds those three only, in every window language.
 #[test]
 fn language_row_lists_no_pseudo_locale() {
-    let values: Vec<LanguageChoice> = LANGUAGES.iter().map(|choice| choice.value).collect();
-    assert_eq!(
-        values,
-        [
-            LanguageChoice::System,
-            LanguageChoice::En,
-            LanguageChoice::Ko
-        ]
-    );
-    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+    let values: Vec<Option<LanguageChoice>> =
+        LANGUAGES.iter().map(|choice| Some(choice.value)).collect();
+    let mut expected = vec![Some(LanguageChoice::System)];
+    expected.extend(Locale::SHIPPED.map(LanguageChoice::fixed));
+    assert_eq!(values, expected);
+    let ids: Vec<&str> = LANGUAGES.iter().map(|choice| choice.label_id).collect();
+    let mut expected = vec!["settings-language-system"];
+    expected.extend(Locale::SHIPPED.map(Locale::endonym_id));
+    assert_eq!(ids, expected);
+    for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
         let mut screen = Screen::new(locale, UserSettings::default());
         let names = language_names(&screen.open_language());
         let expected: Vec<String> = LANGUAGES
@@ -985,12 +1022,7 @@ fn language_row_lists_no_pseudo_locale() {
 /// The open list selects the stored choice, and only it.
 #[test]
 fn the_language_group_shows_the_stored_choice() {
-    let all = [
-        LanguageChoice::System,
-        LanguageChoice::En,
-        LanguageChoice::Ko,
-    ];
-    for (index, stored) in all.into_iter().enumerate() {
+    for (index, stored) in LANGUAGES.iter().map(|choice| choice.value).enumerate() {
         let user = UserSettings {
             language: stored,
             ..UserSettings::default()
@@ -1000,7 +1032,7 @@ fn the_language_group_shows_the_stored_choice() {
             .into_iter()
             .map(|(_, on)| on)
             .collect();
-        let expected: Vec<bool> = (0..3).map(|at| at == index).collect();
+        let expected: Vec<bool> = (0..LANGUAGES.len()).map(|at| at == index).collect();
         assert_eq!(chosen, expected, "{stored:?}");
     }
 }
@@ -1042,7 +1074,7 @@ fn the_language_note_follows_the_system_list_against_the_running_locale() {
         (Locale::Ko, "en-US", LanguageChoice::System, true),
         (Locale::Ko, "en-US", LanguageChoice::Ko, false),
         // An unshipped system language falls back to English.
-        (Locale::En, "fr-FR", LanguageChoice::System, false),
+        (Locale::En, "qaa-QA", LanguageChoice::System, false),
     ];
     for (running, system, stored, shown) in cases {
         let start = StartLanguage {
@@ -1073,7 +1105,7 @@ fn has_group(tree: &Tree, group: &str) -> bool {
 /// check, with 켜기 and 끄기 in that order and the stored one chosen.
 #[test]
 fn the_auto_update_group_is_drawn_only_when_offered() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         for (offered, stored) in [
             (true, AutoUpdate::On),
             (true, AutoUpdate::Off),
@@ -1107,7 +1139,7 @@ fn the_auto_update_group_is_drawn_only_when_offered() {
 /// else changed; 켜기 turns it back on.
 #[test]
 fn choosing_off_writes_the_setting() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let mut screen = Screen::new(locale, UserSettings::default());
         let tree = screen.pass(Vec::new());
         let off = screen.label("settings-auto-update-off");
@@ -1128,7 +1160,7 @@ fn choosing_off_writes_the_setting() {
 /// The group stands after 언어 and its note, before 가림을 만든 이유.
 #[test]
 fn the_auto_update_group_sits_after_the_language_group() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let user = UserSettings {
             language: LanguageChoice::Ko,
             ..UserSettings::default()
@@ -1327,7 +1359,9 @@ fn face_lost_screens(locale: Locale) -> [(Screen, Tree); 2] {
 /// the line as painted in the window takes one or two rows.
 #[test]
 fn every_face_lost_option_has_a_line_of_at_most_two_rows() {
-    for locale in [Locale::Ko, Locale::En] {
+    // Every line over two rows is collected, so one run names them all.
+    let mut failures = Vec::new();
+    for locale in Locale::SHIPPED {
         for (screen, tree) in face_lost_screens(locale) {
             let open = screen.user.face_lost;
             for choice in FACE_LOST {
@@ -1340,17 +1374,23 @@ fn every_face_lost_option_has_a_line_of_at_most_two_rows() {
                     panic!("{locale:?} {open:?}: {id} painted {} times", painted.len());
                 };
                 let rows = galley.galley.rows.len();
-                assert!((1..=2).contains(&rows), "{locale:?} {open:?} {id}: {rows}");
+                if !(1..=2).contains(&rows) {
+                    let wrap = galley.galley.job.wrap.max_width;
+                    failures.push(format!(
+                        "{locale:?} {open:?} {id}: {rows} rows at {wrap} px: {line:?}"
+                    ));
+                }
             }
         }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// Each option's node carries its line as its description; every line
 /// differs from its option's name and from the other options' lines.
 #[test]
 fn every_face_lost_option_reads_its_line_as_its_description() {
-    for locale in [Locale::Ko, Locale::En] {
+    for locale in Locale::SHIPPED {
         let [(screen, tree), _] = face_lost_screens(locale);
         let mut lines = BTreeSet::new();
         for choice in FACE_LOST {
@@ -1474,7 +1514,7 @@ fn face_lost_rects(tree: &Tree, strings: &Strings) -> Vec<(String, Rect)> {
 /// is on the note is not shown.
 #[test]
 fn the_face_lost_rows_say_they_are_unused_while_covering_is_off() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let mut screen = Screen::new(locale, UserSettings::default());
         let note = screen.strings.label("settings-face-lost-off-note");
         let tree = screen.pass(Vec::new());
@@ -1805,7 +1845,7 @@ fn info_rects(tree: &Tree, strings: &Strings) -> [Rect; 4] {
 /// another, after 자동 업데이트.
 #[test]
 fn the_list_ends_with_four_info_rows_in_order() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let (tree, strings) = whole_settings(&themed(), locale, EVERYTHING, Vec::new());
         let rows = info_rects(&tree, &strings);
         let group = group_rect(&tree, &strings, AUTO_UPDATE_ID);
@@ -1844,7 +1884,7 @@ fn the_four_info_rows_are_links_one_tab_stop_each() {
 /// link's description, as 버전 carries its version.
 #[test]
 fn the_licence_row_is_a_link_with_its_identifier_and_a_chevron() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let (tree, strings) = whole_settings(&themed(), locale, EVERYTHING, Vec::new());
         let name = strings.label(info_view::LICENCES_ID);
         let node = tree.named(&name).expect("the licence row");
@@ -1889,7 +1929,7 @@ fn the_version_row_shows_the_version_before_its_chevron() {
 /// labels, a row's padding apart, the copyright last of all.
 #[test]
 fn the_note_and_copyright_follow_the_licence_row_and_the_copyright_is_last() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let ctx = themed();
         let (tree, strings) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
         let row = info_rects(&tree, &strings)[3];
@@ -2074,7 +2114,7 @@ fn a_held_enter_on_an_info_row_opens_once() {
 #[test]
 fn a_divider_stands_between_groups_and_never_first_or_last() {
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let (tree, strings) = whole_settings(&in_theme(theme), locale, EVERYTHING, Vec::new());
             assert_dividers(&tree, &strings, EVERYTHING, theme);
             // Nothing above the first line but the first group, and the
@@ -2098,7 +2138,7 @@ fn the_divider_count_follows_the_shown_groups() {
         Some((false, true)),
         Some((false, false)),
     ];
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         for camera in cameras {
             for auto_update in [true, false] {
                 for (language_note, covering) in [
@@ -2129,7 +2169,7 @@ fn the_divider_count_follows_the_shown_groups() {
 #[test]
 fn the_band_spans_the_lists_full_width() {
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let mut screen = Screen::new(locale, UserSettings::default());
             screen.ctx.set_theme(theme);
             let width = size::WINDOW_WIDTH - 100.0;
@@ -2151,7 +2191,7 @@ fn the_band_spans_the_lists_full_width() {
 fn a_divider_is_no_node_and_takes_no_focus() {
     let cases = [egui::Theme::Light, egui::Theme::Dark]
         .into_iter()
-        .flat_map(|theme| [(theme, Locale::En), (theme, Locale::Ko)]);
+        .flat_map(|theme| Locale::SHIPPED.map(|locale| (theme, locale)));
     for (theme, locale) in cases {
         let ctx = in_theme(theme);
         let (tree, strings) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
@@ -2199,7 +2239,7 @@ fn a_divider_is_no_node_and_takes_no_focus() {
 fn no_divider_stands_inside_a_group() {
     let cases = [egui::Theme::Light, egui::Theme::Dark]
         .into_iter()
-        .flat_map(|theme| [(theme, Locale::En), (theme, Locale::Ko)]);
+        .flat_map(|theme| Locale::SHIPPED.map(|locale| (theme, locale)));
     for (theme, locale) in cases {
         let ctx = in_theme(theme);
         let (tree, strings) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
