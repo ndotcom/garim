@@ -177,10 +177,11 @@ fn sections_15_and_16_keep_their_capitals() {
     }
 }
 
-/// In a Korean window every text node of the screen carries `en`, as all
-/// of them are the licence's. In an English window nothing is tagged.
+/// In a window in any shipped language but English every text node of the
+/// screen carries `en`, as all of them are the licence's. In an English
+/// window nothing is tagged.
 #[test]
-fn the_full_text_is_tagged_english_in_a_korean_window() {
+fn the_full_text_is_tagged_english_in_every_window_not_in_english() {
     for locale in Locale::SHIPPED {
         let (tree, _) = drawn(locale);
         let tag = (locale != Locale::En).then_some("en");

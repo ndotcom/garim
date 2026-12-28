@@ -2910,7 +2910,10 @@ mod tests {
     /// The labels Help quotes are the Settings strings they name, in each
     /// language: 영상에서 얼굴을 못 찾을 때 (the group), 그대로 보여주기
     /// (its option), 마스크 (the style) and 비활성 (covering switched off,
-    /// twice). The Korean quotes with `'`, the English with `"`.
+    /// twice). The Korean quotes with `'`, the English with `"`, each
+    /// sentence exactly one piece, the label; another language may quote
+    /// more (its own practice, as German's „…“), so there the label is
+    /// among the pieces.
     #[test]
     fn the_quoted_settings_labels_in_help_are_the_settings_strings() {
         for locale in Locale::SHIPPED {
@@ -2925,10 +2928,13 @@ mod tests {
                 let text = strings.label(help);
                 let quoted = quoted_pieces(&text, &quotes(locale));
                 let label = strings.label(settings);
-                assert!(
-                    quoted.as_ref().is_ok_and(|pieces| pieces.contains(&label)),
-                    "{locale:?} {help}: {text} {quoted:?}, not {label}"
-                );
+                let holds = match locale {
+                    Locale::En | Locale::Ko => quoted
+                        .as_ref()
+                        .is_ok_and(|pieces| *pieces == [label.clone()]),
+                    _ => quoted.as_ref().is_ok_and(|pieces| pieces.contains(&label)),
+                };
+                assert!(holds, "{locale:?} {help}: {text} {quoted:?}, not {label}");
             }
         }
     }
@@ -3018,11 +3024,17 @@ mod tests {
     /// Each forbidden word or part `texts` hold in `locale`, with its text.
     fn forbidden_problems(locale: Locale, texts: &[String]) -> Vec<String> {
         let forbidden = forbidden(locale);
+        // English's whole words count in every language's Help as well: an
+        // English word left in a translation is as much a claim.
+        let mut all_words: Vec<&str> = forbidden.words.to_vec();
+        if locale != Locale::En {
+            all_words.extend(self::forbidden(Locale::En).words);
+        }
         let mut problems = Vec::new();
         for text in texts {
             let lower = text.to_lowercase();
             let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
-            let found = forbidden.words.iter().filter(|word| words.contains(word));
+            let found = all_words.iter().filter(|word| words.contains(word));
             let found = found.chain(forbidden.parts.iter().filter(|part| lower.contains(*part)));
             problems.extend(found.map(|hit| format!("{hit}: {text}")));
         }
@@ -3046,8 +3058,9 @@ mod tests {
 
     /// Wording rule (`privacy-invariants.md`): Garim "covers" faces and
     /// never claims anonymity, protection or privacy. Help, in every
-    /// language, holds none of that language's forbidden wording, read in
-    /// the messages' formatted values.
+    /// language, holds none of that language's forbidden wording nor any of
+    /// English's forbidden whole words, read in the messages' formatted
+    /// values.
     #[test]
     fn help_has_no_forbidden_wording() {
         let mut problems = Vec::new();
@@ -3072,6 +3085,9 @@ mod tests {
         let english = texts(&["Garim covers your face."]);
         assert!(forbidden_problems(Locale::En, &english).is_empty());
         let korean = texts(&["가림이 얼굴을 보호해요."]);
+        assert_eq!(forbidden_problems(Locale::Ko, &korean).len(), 1);
+        // English's words are forbidden in every language's Help too.
+        let korean = texts(&["가림이 얼굴을 protect 해요."]);
         assert_eq!(forbidden_problems(Locale::Ko, &korean).len(), 1);
         let german = texts(&["Garim schützt Ihr Gesicht."]);
         assert_eq!(forbidden_problems(Locale::De, &german).len(), 1);
@@ -3348,7 +3364,9 @@ mod tests {
 
     /// No language drops a quote English makes: each label English quotes
     /// is quoted in the same message of every other language as that
-    /// language's own text of it.
+    /// language's own text of it. Its limit: when several English messages
+    /// share the quoted value (Off is both a cover style and an update
+    /// setting), that language's text of any of them is accepted.
     #[test]
     fn every_language_quotes_what_english_quotes() {
         let english = quoted_sources(Locale::En);
@@ -3401,9 +3419,10 @@ mod tests {
     }
 
     /// The labels the Windows sentences quote are the Settings strings they
-    /// name, in each language: the expected labels are among the quoted
-    /// pieces as a multiset (a language may quote more; every piece is a
-    /// label, by the test above).
+    /// name, in each language. English and Korean quote exactly these, in
+    /// the sentences' order (Korean's order differs); another language may
+    /// quote more (every piece is a label, by the test above), so there the
+    /// expected labels are among the quoted pieces as a multiset.
     #[test]
     fn the_windows_sentences_quote_the_settings_labels() {
         for locale in Locale::SHIPPED {
@@ -3413,12 +3432,24 @@ mod tests {
                 strings.label("controls-style-off"),
                 strings.label("settings-face-lost-blur"),
             );
+            let windows = match locale {
+                Locale::Ko => vec![&as_is, &off, &off, &as_is, &blur],
+                _ => vec![&as_is, &off, &off, &blur, &as_is],
+            };
             for (id, expected) in [
                 ("confirm-as-is-body-windows", vec![&blur]),
-                ("help-bare-windows", vec![&as_is, &off, &off, &as_is, &blur]),
+                ("help-bare-windows", windows),
             ] {
                 let text = strings.label(id);
                 let mut pieces = quoted_pieces(&text, &marks).unwrap_or_default();
+                if matches!(locale, Locale::En | Locale::Ko) {
+                    assert_eq!(
+                        pieces.iter().collect::<Vec<_>>(),
+                        expected,
+                        "{locale:?} {id}"
+                    );
+                    continue;
+                }
                 for label in expected {
                     let at = pieces.iter().position(|piece| piece == label);
                     let at = at.unwrap_or_else(|| panic!("{locale:?} {id}: {label} in {text}"));
@@ -3516,6 +3547,21 @@ mod tests {
         }
         let tags = system(&["en-GB", "ko"]);
         assert_eq!(resolve(LanguageChoice::System, &tags), Locale::En);
+    }
+
+    /// Between two shipped languages neither of which is English, the one
+    /// the system lists first wins, whatever the order of `SHIPPED`; a tag
+    /// in upper case is read as its language.
+    #[test]
+    fn resolve_keeps_the_systems_order_between_shipped_languages() {
+        let cases = [
+            (system(&["ko", "de"]), Locale::Ko),
+            (system(&["de-AT", "ko-KR"]), Locale::De),
+            (system(&["DE"]), Locale::De),
+        ];
+        for (tags, expected) in cases {
+            assert_eq!(resolve(LanguageChoice::System, &tags), expected, "{tags:?}");
+        }
     }
 
     /// A German system gets German whatever its region or form, and a

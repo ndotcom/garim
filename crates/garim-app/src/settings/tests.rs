@@ -1038,6 +1038,29 @@ fn language_round_trips_and_an_unknown_value_is_system() {
     }
 }
 
+/// A language this version does not know reads as `system`, and the next
+/// [`super::save`] writes `system` back; the one-key writes
+/// ([`save_guide_done`], [`save_update_tried`]) leave the unknown value as
+/// it is, as the module doc says.
+#[test]
+fn an_unknown_language_is_written_back_as_system_by_a_save() {
+    let scratch = Scratch::new("language-unknown");
+    let unknown = "language = \"qaa\"\n";
+    fs::write(scratch.file(), unknown).unwrap();
+    let settings = load(&scratch.file());
+    assert_eq!(settings.language, LanguageChoice::System);
+    save(&scratch.file(), &settings).unwrap();
+    let text = fs::read_to_string(scratch.file()).unwrap();
+    assert!(text.contains("language = \"system\""), "{text}");
+    assert!(!text.contains("qaa"), "{text}");
+    fs::write(scratch.file(), unknown).unwrap();
+    save_guide_done(&scratch.file()).unwrap();
+    let version = crate::updater::Version::parse("0.2.0").unwrap();
+    save_update_tried(&scratch.file(), &version).unwrap();
+    let text = fs::read_to_string(scratch.file()).unwrap();
+    assert!(text.contains("language = \"qaa\""), "{text}");
+}
+
 /// The stored values are `System` and then each shipped language, in the
 /// Language select's order, each stored by its tag.
 #[test]

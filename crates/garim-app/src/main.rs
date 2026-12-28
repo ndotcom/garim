@@ -2839,29 +2839,40 @@ mod tests {
         assert!(!read.contains("hidden_in_test"), "{read}");
     }
 
-    /// The shipped languages are listed once, in `i18n.rs`: no other
-    /// product file spells a language's tag (`"ko"`) or names a language
-    /// other than English (`Locale::Ko`), except the Language select's one
-    /// entry per language in `settings_view.rs`, which takes its label from
-    /// `Locale::endonym_id`. English is left out: its tag is also the
-    /// fallback's and the English licence texts'. Read through
-    /// [`product_text`].
+    /// For each shipped language but English, counted in the product code
+    /// of `src` (read through [`product_text`]): its tag as a string
+    /// literal (`"ko"`) stands only in `i18n.rs`, twice (`Locale::tag` and
+    /// the `files!` line); `Locale::Ko` stands in `i18n.rs` (any number of
+    /// times: the table's own matches) and once in `settings_view.rs` (the
+    /// Language select's entry, labelled through `Locale::endonym_id`);
+    /// `LanguageChoice::Ko` stands twice in `i18n.rs`
+    /// (`LanguageChoice::locale` and `fixed`), once in `settings.rs`
+    /// (`ALL_LANGUAGES`) and once in `settings_view.rs` (`LANGUAGES`). Those
+    /// two hand lists are held to `Locale::SHIPPED` by their own tests
+    /// (`the_languages_are_system_then_the_shipped_ones` and
+    /// `language_row_lists_no_pseudo_locale`). English is left out: its tag
+    /// is also the fallback's and the English licence texts'.
     #[test]
     fn no_second_list_of_languages_stands_in_product_code() {
         use garim_app::i18n::Locale;
         let files = app_product_texts();
+        let at = |file: &str, count: usize| (format!("src/{file}"), count);
         for locale in Locale::SHIPPED.into_iter().filter(|l| *l != Locale::En) {
             let tag = format!("\"{}\"", locale.tag());
-            let found = occurrences(&files, &tag);
-            // One in `Locale::tag`, one in `files!`.
-            assert_eq!(found, [("src/i18n.rs".to_owned(), 2)], "{tag}");
+            assert_eq!(occurrences(&files, &tag), [at("i18n.rs", 2)], "{tag}");
             let named = format!("Locale::{locale:?}");
             let outside: Vec<(String, usize)> = occurrences(&files, &named)
                 .into_iter()
                 .filter(|(name, _)| name != "src/i18n.rs")
                 .collect();
-            let select = ("src/window/settings_view.rs".to_owned(), 1);
-            assert_eq!(outside, [select], "{named}");
+            assert_eq!(outside, [at("window/settings_view.rs", 1)], "{named}");
+            let chosen = format!("LanguageChoice::{locale:?}");
+            let expected = [
+                at("i18n.rs", 2),
+                at("settings.rs", 1),
+                at("window/settings_view.rs", 1),
+            ];
+            assert_eq!(occurrences(&files, &chosen), expected, "{chosen}");
         }
     }
 

@@ -42,7 +42,7 @@
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `background` | `none`, `blur`, `image` |
 //! | `background-picture` | `warm-living`, `cool-living`, `warm-desk`, `blue-desk`, `warm-cafe`, `arch-cafe`, `forest-window`, `misty-lake`, `hanok-day`, `hanok-dusk`, `cream-wall`, `green-wall`, `blush-room`, `lilac-lake`, `flat-coral`, `flat-blue`, `night-amber`, `night-violet`, `pastel-glow`, `layered-waves`, `low-poly-room`, `pixel-room`, `space-window`, `underwater-window` |
-//! | `language` | `system`, `de`, `en`, `ko`; a value this version does not know reads as `system` and is written back as `system` at the next save |
+//! | `language` | `system`, `de`, `en`, `ko`; a value this version does not know reads as `system` and is written back as `system` by the next [`save`] (a choice in Settings); [`save_guide_done`] and [`save_update_tried`] leave it as it is |
 //! | `auto-update` | `on`, `off`; a missing key reads as `on`, any other value (another string, or not a string) as `off`; read and written on every system; shown and in effect on macOS only |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, the id non-empty, the name possibly empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
