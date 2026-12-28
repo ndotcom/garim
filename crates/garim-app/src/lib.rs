@@ -27,6 +27,11 @@ pub mod platform;
 pub mod settings;
 pub mod source;
 pub mod start;
+// The repository's scanner of Rust source text, which the binary's tests
+// include too. A plain comment: the file has its own inner docs.
+#[cfg(test)]
+#[path = "../../garim-core/tests/scan/mod.rs"]
+mod scan;
 #[cfg(test)]
 pub(crate) mod test_log;
 pub mod theme;
