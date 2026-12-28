@@ -1214,6 +1214,17 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
+    # cbindgen is built with the Rust the runner image ships, not with one
+    # updated in place: rustup's in-place update fails now and then on a
+    # rename (issue #165; rust-lang/rustup#2729). RUSTUP_TOOLCHAIN keeps
+    # rustup from reading rust-toolchain.toml, whose rust-analyzer component
+    # the image lacks and rustup would install in place; RUSTUP_AUTO_INSTALL
+    # makes a missing toolchain a plain failure instead of a silent install.
+    # The header depends on cbindgen's version, pinned below, not on the
+    # compiler that built it.
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RUSTUP_AUTO_INSTALL: "0"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -1222,7 +1233,7 @@ jobs:
       - run: python -m pip install clang-format==19.1.5
       # The transport header is generated from garim-vcam (ADR-0021) and
       # checked in; regenerating it must change nothing.
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup show active-toolchain && cargo --version
       - run: cargo install --locked cbindgen@0.29.4
       - run: platform/windows/scripts/generate_header.sh
       - run: git diff --exit-code
