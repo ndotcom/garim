@@ -461,6 +461,16 @@ mod tests {
     /// The chosen camera is read from the same file as the settings and
     /// handed to the window in its parts, the one way it reaches the
     /// keeper's spawn: the window reads no settings file itself.
+    /// `open_window` binds `camera` once by a plain `let` (a second
+    /// `let camera = …` or `let camera: … = …` would shadow the stored
+    /// choice), never as `let mut camera`, and never as the first element
+    /// of a tuple pattern, nor as the last of one that has no type
+    /// annotation. Not caught here: a tuple's middle element, the last
+    /// element of a tuple pattern with a type annotation, a `mut` inside a
+    /// tuple, a destructuring
+    /// (`let P { camera, .. } = …`), a pattern binding (`if let
+    /// Some(camera)`, `match`, `for camera in`) and a closure argument
+    /// `|camera|`.
     #[test]
     fn the_window_opens_with_the_stored_camera() {
         // Both line endings, so a CRLF checkout (Windows) reads the same.
@@ -476,6 +486,12 @@ mod tests {
             );
             assert!(body.contains(expected), "open_window is: {body}");
             assert!(body.contains("camera,save_path,"), "open_window is: {body}");
+            let own = open_windows_body(&file);
+            let bindings = own.matches("letcamera=").count() + own.matches("letcamera:").count();
+            assert_eq!(bindings, 1, "{ending:?}: open_window is: {own}");
+            for other in ["letmutcamera", "let(camera", ",camera)="] {
+                assert!(!own.contains(other), "{ending:?}: `{other}` in: {own}");
+            }
             let window = with_ending(include_str!("window/app.rs"), ending);
             let run = run_of(&window);
             let whole = run.contains("keeper_and_saved(") && run.contains("Box::new(app)");

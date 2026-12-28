@@ -38581,7 +38581,12 @@ fn an_ignored_reopen_clears_nothing() {
 /// In each function through which the user causes a show, the state is
 /// cleared first: before the show and before the demand, except that a
 /// reopen clears only when it is not ignored. The last window's show is
-/// not the user's and clears nothing.
+/// not the user's and clears nothing. In `show_on` and
+/// `drain_opened_again` `open_camera_start` comes before the demand, in
+/// `ask_quit` (which makes no demand) before the show; before the demand
+/// the order has no behaviour of its own, since the two calls share no
+/// state and no install can be in hand while a camera start is unopened,
+/// and it is kept so that it holds if that ever changes.
 #[test]
 fn every_user_show_clears_the_camera_start_before_its_demand() {
     let text = include_str!("../app.rs").replace("\r\n", "\n");
