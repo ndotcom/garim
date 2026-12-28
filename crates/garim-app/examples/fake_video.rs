@@ -7,8 +7,8 @@
 //! starts with the cat.
 //!
 //! Options may stand beside the style word, in any order, each at
-//! most once. `--language de`, `en`, `es`, `fr`, `pt-BR` or `ko` sets the language the
-//! window starts in, as Settings' 언어 would; without it the window
+//! most once. `--language id`, `de`, `en`, `es`, `fr`, `pl`, `pt-BR`, `tr`
+//! or `ko` sets the language the window starts in, as Settings' 언어 would; without it the window
 //! follows the system. `--setup <screen>` starts the window on one setup
 //! screen (the screens are macOS's; on other systems the example draws
 //! them all the same), its seams built from fakes fixed in that state, the
@@ -230,7 +230,7 @@ const FRAME: Duration = Duration::from_millis(33);
 
 const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | still-missing | restart-mac | move | blocked | failed | finding | unreadable] \
-    [--language de | en | es | fr | pt-BR | ko] [--update idle | checking | uptodate | newer | failed] \
+    [--language id | de | en | es | fr | pl | pt-BR | tr | ko] [--update idle | checking | uptodate | newer | failed] \
     [--install nothing | not-this-mac | not-applications | camera-off | cannot-change | not-this-copy | offered | downloading | ready | ready-held | installing | failed-again | failed-by-hand | fetch-failed-again | fetch-failed-by-hand] \
     [--background none | blur | image] [--model present | missing] \
     [--screen main | settings | settings-end | picker | story | maker | version | licences | licence-text | help | language | language-row | camera | camera-row] \
@@ -635,14 +635,21 @@ fn long_name() -> String {
 
 /// `short`'s two names in `locale`: development tool text, not the
 /// product's strings, so not in the translations. Korean has its own
-/// names; every other language (German, French, Spanish and Brazilian
-/// Portuguese included) shows the English ones.
+/// names; every other language (German, French, Spanish, Brazilian
+/// Portuguese, Polish, Turkish and Indonesian included) shows the English
+/// ones.
 fn short_names(locale: Locale) -> [&'static str; 2] {
     match locale {
         Locale::Ko => ["USB 카메라", "내장 카메라"],
-        Locale::En | Locale::De | Locale::Fr | Locale::Es | Locale::PtBr | Locale::Pseudo => {
-            ["USB Camera", "Built-in Camera"]
-        }
+        Locale::En
+        | Locale::De
+        | Locale::Fr
+        | Locale::Es
+        | Locale::PtBr
+        | Locale::Pl
+        | Locale::Tr
+        | Locale::Id
+        | Locale::Pseudo => ["USB Camera", "Built-in Camera"],
     }
 }
 
@@ -1587,7 +1594,8 @@ mod tests {
             );
         }
         let tags: Vec<&str> = Locale::SHIPPED.iter().map(|l| l.tag()).collect();
-        let listed = format!("[--language {}]", tags.join(" | "));
+        // The group stands apart from the next option.
+        let listed = format!("[--language {}] ", tags.join(" | "));
         assert!(USAGE.contains(&listed), "{listed}");
     }
 
@@ -1931,6 +1939,9 @@ mod tests {
             (Locale::Fr, ["USB Camera", "Built-in Camera"]),
             (Locale::Es, ["USB Camera", "Built-in Camera"]),
             (Locale::PtBr, ["USB Camera", "Built-in Camera"]),
+            (Locale::Pl, ["USB Camera", "Built-in Camera"]),
+            (Locale::Tr, ["USB Camera", "Built-in Camera"]),
+            (Locale::Id, ["USB Camera", "Built-in Camera"]),
             (Locale::Pseudo, ["USB Camera", "Built-in Camera"]),
         ];
         for (locale, names) in wanted {

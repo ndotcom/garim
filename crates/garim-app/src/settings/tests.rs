@@ -366,7 +366,10 @@ fn variant_counts() -> [(usize, usize); 13] {
         | LanguageChoice::De
         | LanguageChoice::Fr
         | LanguageChoice::Es
-        | LanguageChoice::PtBr => 7,
+        | LanguageChoice::PtBr
+        | LanguageChoice::Pl
+        | LanguageChoice::Tr
+        | LanguageChoice::Id => 10,
     };
     let guide = |it: Guide| match it {
         Guide::Pending | Guide::Done => 2,
@@ -623,9 +626,12 @@ fn file_names_match_the_module_doc() {
         ("language", "en"),
         ("language", "es"),
         ("language", "fr"),
+        ("language", "id"),
         ("language", "ko"),
+        ("language", "pl"),
         ("language", "pt-BR"),
         ("language", "system"),
+        ("language", "tr"),
         ("margin", "generous"),
         ("margin", "snug"),
         ("margin", "very-generous"),
@@ -1036,6 +1042,7 @@ fn language_round_trips_and_an_unknown_value_is_system() {
         "\"en-XA\"",
         "\"pt-br\"",
         "\"es-MX\"",
+        "\"in\"",
     ] {
         fs::write(
             scratch.file(),

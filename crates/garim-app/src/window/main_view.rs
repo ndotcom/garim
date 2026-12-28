@@ -2636,22 +2636,27 @@ mod tests {
     #[test]
     fn the_notice_row_fits_one_row_in_every_language_with_the_longest_version() {
         let ctx = themed();
+        let mut problems = Vec::new();
         for locale in Locale::SHIPPED {
             let strings = Strings::for_system(locale, System::Windows);
             let sentence = notice_sentence(&strings, LONGEST);
             let (tree, _) = draw(&ctx, Vec::new(), &noticed(&blurred(), LONGEST), &strings);
             let galley = one_galley(&tree, &sentence, &format!("{locale:?}"));
-            assert!(
-                !galley.elided,
-                "{locale:?}: cut: {}",
-                notice_measures(&tree, &galley, &strings, ctx.theme())
-            );
-            assert_eq!(galley.rows.len(), 1, "{locale:?}");
+            if galley.elided {
+                let measures = notice_measures(&tree, &galley, &strings, ctx.theme());
+                problems.push(format!("{locale:?}: cut: {measures}"));
+            }
+            if galley.rows.len() != 1 {
+                problems.push(format!("{locale:?}: {} rows", galley.rows.len()));
+            }
             let text = label_bounds(&tree, &sentence, "row");
             let button = bounds(tree.named(&strings.label(NOTICE_SKIP_ID)).expect("button"));
             let gap = button.left() - text.right();
-            assert!(gap >= space::X2 - 0.5, "{locale:?}: {text:?} {button:?}");
+            if gap.is_nan() || gap < space::X2 - 0.5 {
+                problems.push(format!("{locale:?}: {text:?} {button:?}"));
+            }
         }
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 
     /// A press of the row's button is reported.
