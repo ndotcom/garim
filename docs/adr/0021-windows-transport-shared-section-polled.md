@@ -1035,14 +1035,22 @@ period of a second.
   count begins at the first look, not at the proof, so the allowance is
   never extended. A proof that comes after that allowance has passed, or
   that reaches a run already counting or over, changes nothing; the word
-  and a "starting" header seen on the same tick are preferred.
+  and a "starting" header seen on the same tick are preferred. [2026-12-28:
+  replaced by the amendment of that day, "the placeholder is chosen from
+  the latest sign": a proof leaves its sign, from the first look, beside
+  another count, and the later of the two counts; it still counts once in
+  a run, from the first look, and only inside that allowance.]
 - The proof feeds the placeholder only. It does not mark the run served
   and changes nothing about starting the host.
 - When the filter lets go of the table (the beat stood still past its
   timeout), a run that counts from a proof and has seen no "starting"
   header is back to "Garim is not running", and a proof not yet used is
   dropped: a host whose beat has stopped is not shown as starting on the
-  strength of an older beat.
+  strength of an older beat. [2026-12-28: replaced by the amendment of that
+  day: a let-go no longer touches the run's wait state: the run is not
+  back to "Garim is not running" by it, and a proof not yet used is not
+  dropped (it still counts once, from the first look, inside that
+  allowance only).]
 - **Ticks that deliver nothing.** Between the first look and the proof
   the filter cannot tell a waking host from a dead host's table that
   other readers keep alive. For that stretch, and for at most the
@@ -1060,11 +1068,16 @@ never changes gives no proof: its reader delivers nothing for the limit
 and then "Garim is not running". A program running as the user that
 fakes a table with a moving beat gets a reader to show the neutral frame
 for at most one allowance in a run where it would have said "not
-running"; no picture is involved and nothing is started.
+running"; no picture is involved and nothing is started. [2026-12-28: by the
+amendment of that day, more than one behind a consumer that blocks for
+more than a second in every call, where every changed beat arms a gap
+sign (its limit (g)); still no camera frame and nothing started.]
 
 **Limits, stated.**
 - A beat that flaps (changes, stalls past the timeout, changes again)
-  gets one allowance of the neutral frame and no more.
+  gets one allowance of the neutral frame and no more. [2026-12-28: except
+  behind a consumer that blocks for more than a second in every call
+  (the amendment of that day, limit (g)).]
 - A host that dies and is started again in the middle of a run by
   something else is not shown the neutral frame for its beat once the
   run's one count from a proof is spent or its first look is more than
@@ -1075,11 +1088,16 @@ running"; no picture is involved and nothing is started.
 - A run that counts from another filter's start, uses up a proof
   meanwhile and then finds the word cleared says "Garim is not running"
   for up to one beat period, until the resting host's next beat counts.
+  [2026-12-28: no longer so, by the amendment of that day: the proof left
+  its sign at the first look, and a cleared word ends only the word's own
+  count, so that tick shows the neutral frame inside the first look's
+  allowance.]
 - New: a run whose count from a proof ran out no longer counts from a
   "starting" header that comes later. Since `Frames` appears with that
   header and the host's own neutral frame at once, this shows only for a
   camera that takes longer than the allowance to open, and then for a
-  tick.
+  tick. [2026-12-28: replaced by the amendment of that day: a "starting"
+  header's new appearance is a sign and such a run counts from it.]
 - After Pause and Run the consumer may still show the last host frame of
   the run before. If the host has gone to rest meanwhile, the new run's
   first look delivers nothing for the stretch above, so that frame (the
@@ -1130,7 +1148,8 @@ tick with no fresh frame shows the neutral frame while that time is less than
 the start-up allowance (10 s) ago, and the 'Garim is not running' picture
 otherwise. Each sign is an event: (1) a host frame delivered, or the host
 seen to lap this reader; (2) the header saying 'starting' on a tick after one
-on which a header said otherwise or no section existed under the name; (3) a
+on which a header said otherwise or no section existed under the name, or on
+the run's first header read; (3) a
 resting host's proof, counted from the run's first look at the table, once in
 a run and only while the host has not served it; (4) a start stamped in the
 process's word, from its stamp; (5) a step of the streaming thread more than
@@ -1139,19 +1158,35 @@ suspended process), counted from that step, and given only if since the
 run's last such sign it has seen a sign of kind 1 or 2, the host's beat
 change, or its first look at a held table. Nothing ends a count early: a cleared
 word ends the word's own count and never shortens another sign's. A sample
-filled while the graph is paused is the neutral frame.
+filled while the graph is paused is the neutral frame. Sign (4) does not
+arise in the product today: the filter starts no host, so no stamp is
+written, which is why the picture shows at once with no Garim at a reader's
+open (limit (e)); in the code the word is kept as a second time beside the
+sign, with the same effect. Unsaid until now and harmless: a lap seen while
+the last frame is still fresh delivers nothing and is no sign; a proof seen
+under a 'stopping' header is dropped; a proof counts only when used within
+10 s of the first look.
 This replaces: 'the host can shorten a frame's life and never extend the
 neutral time' (each new sign gives one more allowance of the neutral frame);
 'when the filter lets go of the table, a run that counts from a proof is back
 to Garim is not running' (a let-go no longer changes the placeholder); and
 the limit 'a run whose count from a proof ran out no longer counts from a
-starting header that comes later' (it does). 'Counts from a proof once in a
+starting header that comes later' (it does); 'a proof not yet used is
+dropped' at a let-go (it is not); 'a proof that reaches a run already
+counting or over changes nothing' (it leaves its sign, and the later of the
+two counts); and the limit 'a run that counts from another filter's start,
+uses up a proof meanwhile and then finds the word cleared says Garim is not
+running for up to one beat period' (it shows the neutral frame). 'Counts from a proof once in a
 run' stays. The ticks that deliver nothing are unchanged.
-What bounds it: only a live host can hold a reader on the neutral frame: by
+What bounds it: only a live host (or a program of the same user that fakes
+a table with a moving beat, which could already publish any frame) can hold
+a reader on the neutral frame: by
 publishing, by starting its loop anew, or, behind a consumer that blocks its
 own streaming thread for more than a second in every call, by beating. A
 host whose process is gone gets its last sign's allowance and at most two
-more from gaps; a host frozen while 'starting' gets one in a run. Neither placeholder
+more from gaps; a host frozen while 'starting' gets one from 'starting' in a run, and at
+most two more from gaps (the 'starting' sign arms one, a first look not yet
+made another). Neither placeholder
 holds a camera pixel, and no host frame older than the freshness limit is
 shown under any of this.
 Limits: (a) a Garim that runs and runs no loop (no camera, the chosen camera
