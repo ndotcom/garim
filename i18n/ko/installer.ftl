@@ -61,3 +61,17 @@ installer-runtime-still-missing = 아직 런타임이 설치되지 않았어요.
 installer-runtime-still-missing-manual = 아직 런타임이 설치되지 않았어요. 위 주소에서 직접 설치한 뒤에 설치를 눌러 주세요.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-runtime-missing-page = 가림을 쓰려면 Microsoft Visual C++ 런타임이 필요해요. Microsoft가 만든 무료 구성 요소인데, 이 컴퓨터에는 아직 없거나 오래된 버전이 있어요. 컴퓨터마다 한 번만 설치하면 돼요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-title = 설치 프로그램이 하는 일
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-subtitle = 설치를 시작하기 전에 읽어 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-files = 설치 프로그램은 Program Files 아래의 Garim 폴더에 가림을 설치하고 시작 메뉴에 추가해요. 이 컴퓨터의 모든 사용자에게 적용돼요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-camera = Garim Camera라는 카메라를 이 컴퓨터의 모든 사용자에게 등록해요. 그러면 카메라 목록을 보여 주는 앱에 이 카메라가 나타나요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-remove = 이 모두를 없애려면 Windows의 설정 > 앱에 있는 설치된 앱 목록에서 Garim을 제거해 주세요. 가림 설정이 들어 있는 폴더는 그대로 남아요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-update = 가림은 실행 중에 새 버전이 있는지 GitHub에 물어봐요. 시작할 때 한 번, 그 뒤로는 하루에 한 번쯤이에요. 자동 업데이트가 켜져 있으면(처음에는 켜져 있어요) 새 버전을 스스로 내려받고, 가림 창에서 알린 뒤에 그 버전의 설치 프로그램을 시작해요. 그러면 Windows가 허용할지 물어봐요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-privacy = 이 요청에는 사용자나 이 컴퓨터에 관한 정보가 들어 있지 않아요. 다른 요청과 마찬가지로 GitHub는 네트워크 주소를 볼 수 있어요. 끄려면 가림의 설정에서 자동 업데이트를 꺼 주세요. 개인정보 안내:

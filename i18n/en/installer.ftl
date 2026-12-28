@@ -62,3 +62,17 @@ installer-runtime-still-missing = The runtime is not installed yet. Use the butt
 installer-runtime-still-missing-manual = The runtime is not installed yet. Install it yourself from the address above, then press Install.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-runtime-missing-page = Garim needs the Microsoft Visual C++ runtime, a free component made by Microsoft that this computer does not have yet, or has an older version of. It is installed once per computer.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-title = What Setup does
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-subtitle = Read this before anything is installed.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-files = Setup installs Garim into its own folder under Program Files and adds it to the Start menu, for every user of this computer.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-camera = It registers a camera named Garim Camera for every user of this computer. Apps that list cameras can then show it.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-remove = To remove all of this, uninstall Garim from Windows' list of installed apps, under Settings > Apps. The folder with your Garim settings is kept.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-update = While Garim runs, it asks GitHub whether a newer version exists, when it starts and about once a day. With automatic updates on, which is how it starts out, it downloads a newer version by itself and, after saying so in its window, starts that version's Setup. Windows then asks you to allow it.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-does-privacy = These requests carry nothing about you or this computer; GitHub sees your network address, as with any request. To switch this off, open Settings in Garim and turn Automatic updates off. The privacy statement:
