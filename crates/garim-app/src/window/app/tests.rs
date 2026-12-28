@@ -28630,11 +28630,11 @@ fn newer_shown(install: InstallShown, setup_line: Option<SetupLine>) -> ResultSh
 /// The releases row's name and address in every state that draws the row
 /// (a newer version on macOS and on Windows, Windows' "not installed"
 /// line, the by-hand failure, the last window with a known and an unknown
-/// path), in English and Korean: each is painted once, on one row, uncut.
+/// path), in every shipped language: each is painted once, on one row, uncut.
 /// The widths and the room the row leaves the name are printed, so that a
 /// later wording can be held against the room.
 #[test]
-fn the_releases_row_shows_its_name_and_address_whole_in_english_and_korean() {
+fn the_releases_row_shows_its_name_and_address_whole_in_every_language() {
     let mut failures: Vec<String> = Vec::new();
     for locale in Locale::SHIPPED {
         let mut states: Vec<(&str, Tree, Option<String>)> = Vec::new();

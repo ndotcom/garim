@@ -766,32 +766,32 @@ mod tests {
     }
 
     #[test]
-    fn every_state_id_exists_in_en_and_ko() {
+    fn every_state_id_exists_in_every_language() {
         assert_every_id_exists(STATE_IDS);
     }
 
     #[test]
-    fn every_start_id_exists_in_en_and_ko() {
+    fn every_start_id_exists_in_every_language() {
         assert_every_id_exists(START_IDS);
     }
 
     #[test]
-    fn every_window_id_exists_in_en_and_ko() {
+    fn every_window_id_exists_in_every_language() {
         assert_every_id_exists(WINDOW_IDS);
     }
 
     #[test]
-    fn every_tray_id_exists_in_en_and_ko() {
+    fn every_tray_id_exists_in_every_language() {
         assert_every_id_exists(TRAY_IDS);
     }
 
     #[test]
-    fn every_controls_id_exists_in_en_and_ko() {
+    fn every_controls_id_exists_in_every_language() {
         assert_every_id_exists(CONTROLS_IDS);
     }
 
     #[test]
-    fn every_settings_and_about_id_exists_in_en_and_ko() {
+    fn every_settings_and_about_id_exists_in_every_language() {
         assert_every_id_exists(SETTINGS_IDS);
         for locale in Locale::SHIPPED {
             let ids = ids_in(file_of(locale, "settings"));
@@ -807,12 +807,12 @@ mod tests {
     }
 
     #[test]
-    fn every_setup_id_exists_in_en_and_ko() {
+    fn every_setup_id_exists_in_every_language() {
         assert_every_id_exists(SETUP_IDS);
     }
 
     #[test]
-    fn every_help_id_exists_in_en_and_ko() {
+    fn every_help_id_exists_in_every_language() {
         assert_every_id_exists(HELP_IDS);
     }
 
@@ -869,27 +869,34 @@ mod tests {
             if let Some(key) = variant_key(line) {
                 shape.keys.insert(key.to_owned());
             }
-            let mut chars = line.chars().peekable();
-            while let Some(c) = chars.next() {
-                match c {
-                    '{' => depth += 1,
-                    '}' => depth = depth.saturating_sub(1),
-                    '$' if depth > 0 => {
-                        let mut name = String::new();
-                        while let Some(&next) = chars.peek() {
-                            if !(next.is_ascii_alphanumeric() || next == '-' || next == '_') {
-                                break;
-                            }
-                            name.push(next);
-                            chars.next();
-                        }
-                        shape.variables.insert(name);
-                    }
-                    _ => {}
-                }
-            }
+            add_variables(line, &mut depth, &mut shape.variables);
         }
         shapes
+    }
+
+    /// Adds to `variables` each `$name` of `line` that stands inside braces,
+    /// `depth` being how many braces are open when the line starts; leaves
+    /// `depth` as the line ends it, for the next line of the same message.
+    fn add_variables(line: &str, depth: &mut usize, variables: &mut BTreeSet<String>) {
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '{' => *depth += 1,
+                '}' => *depth = depth.saturating_sub(1),
+                '$' if *depth > 0 => {
+                    let mut name = String::new();
+                    while let Some(&next) = chars.peek() {
+                        if !(next.is_ascii_alphanumeric() || next == '-' || next == '_') {
+                            break;
+                        }
+                        name.push(next);
+                        chars.next();
+                    }
+                    variables.insert(name);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The key of a variant line (`[macos] …` or `*[linux] …`).
@@ -1644,7 +1651,9 @@ mod tests {
     }
 
     /// A Korean file added under `i18n/ko` without a place in
-    /// [`KO_SOURCES`] would escape the word guard below.
+    /// [`KO_SOURCES`] would escape the word guard below. Which files the
+    /// directory holds is held by `the_i18n_directories_are_the_shipped_languages`;
+    /// this test keeps the guard's own list in step with them.
     #[test]
     fn ko_sources_name_every_korean_file() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../i18n/ko");
@@ -2565,9 +2574,9 @@ mod tests {
     }
 
     /// The author's name and nickname are the maintainer's own, one form in
-    /// both languages, and `GitHub` is the same name in both.
+    /// every language, and `GitHub` is the same name in all of them.
     #[test]
-    fn the_authors_name_is_the_maintainers_in_both_languages() {
+    fn the_authors_name_is_the_maintainers_in_every_language() {
         for locale in Locale::SHIPPED {
             let strings = Strings::new(locale);
             let name = strings.label("about-author-name");
@@ -3608,11 +3617,11 @@ mod tests {
     ];
 
     /// Each language is named in its own language whatever the window's
-    /// language, so the two files hold the same text for each name. The
+    /// language, so every language's file holds the same text for each name. The
     /// pseudo locale is left out on purpose: it is `en` through a
     /// transform, so its names are accented like every other string.
     #[test]
-    fn language_names_are_the_same_in_en_and_ko() {
+    fn language_names_are_the_same_in_every_language() {
         for (id, name) in LANGUAGE_NAMES {
             let in_files: Vec<(&str, &str)> = Locale::SHIPPED
                 .iter()

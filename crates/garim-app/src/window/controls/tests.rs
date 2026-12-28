@@ -842,7 +842,7 @@ fn whole_width(shape: &egui::epaint::TextShape) -> f32 {
 }
 
 #[test]
-fn every_segment_label_fits_uncut_in_english_and_korean() {
+fn every_segment_label_fits_uncut_in_every_language() {
     // Every failing label is collected, so one run names them all; the
     // measures of every label go with the failure message.
     let mut failures = Vec::new();
@@ -1182,7 +1182,7 @@ fn enabled_segments_look_as_before() {
 }
 
 #[test]
-fn the_reason_is_drawn_uncut_in_english_and_korean() {
+fn the_reason_is_drawn_uncut_in_every_language() {
     for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let reason = strings.label(BACKGROUND_UNAVAILABLE_ID);
@@ -1557,7 +1557,7 @@ fn the_link_changes_no_height() {
 }
 
 #[test]
-fn the_link_fits_uncut_in_english_and_korean() {
+fn the_link_fits_uncut_in_every_language() {
     for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let text = strings.label(BACKGROUND_CHANGE_ID);

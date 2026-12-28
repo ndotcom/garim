@@ -662,7 +662,7 @@ fn the_notice_shows_its_two_strings_and_the_copyright_line() {
 /// name) and a licence line in words carry none. In English nothing is
 /// tagged.
 #[test]
-fn the_english_and_korean_text_nodes_carry_their_language() {
+fn the_english_and_korean_text_nodes_carry_their_language_in_every_window() {
     for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
         let (tree, strings) = drawn(System::Windows, locale);
         let tag = (locale != Locale::En).then_some("en");
