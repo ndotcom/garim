@@ -120,6 +120,15 @@ face is found:
 - **Show as is**. Garim asks before switching to it, and its window says so
   while it happens.
 
+**Languages.** Garim's window follows your system language, and Settings
+can fix another. English and Korean are written by the maintainer. The
+other languages (German so far) are machine-made translations that no
+native speaker has read: corrections are welcome as
+[issues](https://github.com/ndotcom/garim/issues) or pull requests. The
+macOS camera prompt and the Windows Setup may still be in English where the
+window already speaks your language.
+<!-- pending: the list of languages, at each language slice -->
+
 ## 가림을 만든 이야기
 
 소개팅에서 만난 분이 있는데, 저에게는 꼭 잘되고 싶은 소중한 분입니다. 얼마 전 하루에 일곱 시간씩 화상 수업을 들으면서 마스크를 계속 쓰고 있어야 해서 피부가 자꾸 상한다는 얘기를 들었어요.
