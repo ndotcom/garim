@@ -10,6 +10,22 @@ It is free software under GPL-3.0-or-later. 0.1.0, the first release, is for
 **macOS 14 or later on Apple silicon** and for **Windows 10 (21H2) or later on
 x64**. Linux is not released.
 
+## 가림을 만든 이야기
+
+소개팅에서 만난 분이 있는데, 저에게는 꼭 잘되고 싶은 소중한 분입니다. 얼마 전 하루에 일곱 시간씩 화상 수업을 들으면서 마스크를 계속 쓰고 있어야 해서 피부가 자꾸 상한다는 얘기를 들었어요.
+
+해줄 수 있는 게 뭐가 있을까 고민하다가, 제가 할 줄 아는 건 결국 코드 짜는 일뿐이라 직접 만들게 되었습니다. 마스크를 쓰지 않아도 화면에서는 쓴 것처럼 보이면 조금이나마 편하시지 않을까 싶었거든요.
+
+비슷한 고민을 하시는 분들도 많을 것 같아 누구나 무료로 쓰실 수 있게 열어두었습니다. 이용료 대신, 이 프로그램이 조금이라도 도움이 되셨다면 제가 그분과 예쁘게 잘될 수 있도록 잠시만 빌어주세요. 편하게 써 주시면 좋겠습니다.
+
+## The Story Behind Garim
+
+I recently went on a blind date with someone special—someone I really hope things work out with. Not long ago, she mentioned that wearing a mask through seven hours of video classes every day was really taking a toll on her skin.
+
+I kept wondering what I could do to help. Since writing code is pretty much the only thing I’m good at, I decided to build this myself. I figured it might make things a little easier if it looked like you were wearing a mask on screen without actually having to put one on.
+
+Knowing there are probably others dealing with the same problem, I decided to make it free for everyone. Instead of paying a fee, if this tool helps you out even a little, please take a moment to wish us luck. Enjoy!
+
 ## Install on macOS
 
 1. Download `Garim-0.1.0-macos-arm64.dmg` and its checksum file
@@ -113,7 +129,8 @@ What to know on Windows:
   design.
 - **Mosaic**: the face pixelated; fine, medium or coarse.
 - **Emoji**: the face covered by one of six emoji, or by **My picture**, a
-  PNG or JPEG you choose.
+  PNG or JPEG you choose. What the emoji or picture does not reach, lags
+  behind or leaves transparent stays visible.
 - **Off**: faces are not covered. Garim does not ask before this choice
   and does not keep it: it ends when you choose another style or start
   Garim again.
@@ -169,16 +186,16 @@ camera starts, a face is blurred until its first mask is drawn. From then
 on Garim draws no blur box: a face that has no mask at that moment is sent
 as the camera sees it. That is a third person (Garim masks at most two
 faces), a face turned too far, a face that has just appeared, or a face
-that comes back after being out of sight. When your own mask cannot be trusted, the
-picture first stands still on an earlier frame for up to 11 seconds (1
+that comes back after being out of sight. When a face's mask can no longer
+be trusted, the picture may first stand still on an earlier frame for up to 11 seconds (1
 second when another face is masked); after that the face shows without its
 mask until Garim can place it again. Once such a face has shown for about a
 second in all, Garim's
 window says "A face isn't masked right now, so it is showing", and only
 while the window shows the picture; nothing says it while the window is
 closed, and the rest of the window and the tray go on saying faces are
-covered. With Mosaic or Emoji, a third face and a face whose mask could not
-be placed are covered too; a face that has just appeared can still show for
+covered. With Mosaic or Emoji, a third face and a face turned far aside
+are covered too; a face that has just appeared can still show for
 a moment under every style.
 
 **Menu bar and tray**: Garim's icon shows its state. Its menu opens the
@@ -219,8 +236,8 @@ window.
 - On Windows, when you open Garim's window and no app is using Garim
   Camera, a row over the preview says "Installing 0.1.1 in a moment." (with
   the new version's number) for eight seconds, with **Skip this version**;
-  then Setup starts and Windows asks for administrator rights. Setup closes
-  Garim and starts it again afterwards. Each version is tried by itself
+  then Setup starts and Windows asks for administrator rights. Garim closes
+  for Setup, which starts it again afterwards. Each version is tried by itself
   once; if it was not installed and Garim still runs, the strip under the
   picture says "The update was not installed. Settings, then Version, says
   what to do", and the Version screen offers **Install now**. This was measured
@@ -236,12 +253,14 @@ window.
 
 - **No face recognition.** Garim finds where faces are. It never works out
   who someone is, and it has no "only my face" mode.
-- **No network**, except the update check above. There is no telemetry.
-- **No camera picture is recorded, saved or sent.** Two files Garim does
-  write: a copy of the picture you chose for **My picture**, in its settings
-  folder; and, on macOS when a background effect is used, a compiled copy of
-  a bundled model (about 32 MB) in the system's cache folder, which stays
-  when Garim is moved to the Trash.
+- **No network**, except checking for and downloading updates (above).
+  There is no telemetry.
+- **No camera picture is recorded, saved or sent.** Besides its settings
+  and the updates it downloads, Garim writes a copy of the picture you
+  chose for **My picture**, in its settings folder; and, on macOS when a
+  background effect is used, a compiled copy of a bundled model (about
+  32 MB) in your cache folder, which stays when Garim is moved to the
+  Trash.
 - **It is not an anonymity tool.** Garim covers faces for how you look in a
   call; under Mask the eyes stay visible, and your voice and name are
   untouched.
@@ -250,9 +269,15 @@ window.
 
 The mask
 
-- The eyes are not covered. On a small share of frames the mask's upper edge
-  covers part of an eye, more often with the chin raised, and the very tip
-  of the chin can show.
+- The eyes are not covered. The mask's upper edge can cover the inner
+  corners of the eyes (on up to about a fifth of masked frames in some
+  recordings), more often with the chin raised, and the very tip of the
+  chin can show. On a small face the lower lip's lower edge can show below
+  the mask; with the head about 10 cm from the camera, a few pixels at the
+  second shape's side edge can be bare.
+- A mask kept on a face turned far aside can leave the nose uncovered. Such
+  a frame can stand for up to 11 seconds (1 second beside other masked
+  faces), or be the frame held by **Freeze on the last scene**.
 - On a deeply bowed head the mask can sit off the face for a few frames.
 - A face about 16 cm from the camera makes the picture stutter; so can two
   masked faces on a busy computer.
