@@ -328,9 +328,13 @@ make_repo() {
     printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "%s"\n' "$2" >"$repo/Cargo.toml"
     printf '%s\n' "$manifest_text" >"$repo/models/MANIFEST.toml"
     printf '/target/\n/platform/macos/build/\n' >"$repo/.gitignore"
-    # The extension's usage text, as the fixture bundle carries it.
-    mkdir -p "$repo/i18n/en"
+    # The extension's usage text, as the fixture bundle carries it, and the
+    # two languages of its en.lproj and ko.lproj (the check's --i18n
+    # requires exactly the directories that hold a macos.ftl).
+    mkdir -p "$repo/i18n/en" "$repo/i18n/ko"
     echo 'extension-usage-description = Fixture extension text.' >"$repo/i18n/en/macos-extension.ftl"
+    echo 'camera-usage-description = Fixture camera text.' >"$repo/i18n/en/macos.ftl"
+    echo 'camera-usage-description = Fixture camera text, Korean.' >"$repo/i18n/ko/macos.ftl"
     echo '# fixture' >"$repo/scripts/fetch_onnxruntime.py"
     cp "$scripts/release.sh" "$scripts/notarize.sh" "$scripts/make-dmg.sh" "$scripts/lib-identity.sh" \
         "$scripts/lib-update-entry.sh" "$scripts/workspace-version.sh" "$scripts/fetch-licence-page.sh" \
@@ -352,7 +356,7 @@ bundle=$1
 [[ -z $STUB_LINK ]] || ln -s Info.plist "$1/Contents/fixture-link"' \
         "$macos/sign.sh"
     if [[ $4 == real ]]; then
-        cp "$scripts/check-bundle.sh" "$scripts/usage-string.sh" "$macos/"
+        cp "$scripts/check-bundle.sh" "$scripts/usage-string.sh" "$scripts/languages.sh" "$macos/"
     else
         # Fails, or terminates release.sh (its parent), on a bundle path
         # holding the given text.

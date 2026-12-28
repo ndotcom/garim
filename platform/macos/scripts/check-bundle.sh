@@ -63,7 +63,9 @@
 #                 business (ADR-0019, amendment of 2026-12-16).
 #   usage         the host's plist's only *UsageDescription key is
 #                 NSCameraUsageDescription, not empty; Contents/Resources
-#                 holds exactly en.lproj and ko.lproj and no InfoPlist.*;
+#                 holds one <tag>.lproj per directory of the repository's
+#                 i18n when --i18n is given (languages.sh lists them; without
+#                 --i18n, a note), always en.lproj, and no InfoPlist.*;
 #                 each .lproj holds only InfoPlist.strings, a regular file
 #                 that lints and is the one line bundle-host.sh writes, its
 #                 value not empty; the plist's value is the en one; the
@@ -119,8 +121,8 @@
 # The script only reads: it runs nothing of the bundle and changes nothing.
 # Tools: plutil, lipo, otool, od, shasum, find, awk, grep, xattr (macOS and its
 # command-line tools); with --workspace-manifest also workspace-version.sh,
-# with --extension-version extension-version.sh, and with --i18n usage-string.sh (iconv, tr, head, wc), both beside this
-# script. Tests: scripts/tests/check-bundle-test.sh. Written for the bash
+# with --extension-version extension-version.sh, and with --i18n usage-string.sh (iconv, tr, head, wc) and
+# languages.sh (sort), all beside this script. Tests: scripts/tests/check-bundle-test.sh. Written for the bash
 # 3.2 that macOS ships.
 
 set -euo pipefail
@@ -604,12 +606,15 @@ rule_version_of_the_extensions() {
 
 # The camera usage description macOS shows when Garim asks for the camera:
 # the plist's value, and one InfoPlist.strings per language bundle-host.sh
-# writes from i18n/<language>/macos.ftl. That these texts equal the fluent
-# files' is a test of the assembly (check-bundle-test.sh), not of this
-# check; the extension's text is compared with its fluent file when --i18n
-# names the repository's i18n directory (usage_of_extension).
+# writes from i18n/<language>/macos.ftl. With --i18n the set of .lproj
+# folders is exactly the languages languages.sh lists (a refusal of that
+# reader is a violation with its own message, and the set is not compared).
+# That these texts equal the fluent files' is a test of the assembly
+# (check-bundle-test.sh), not of this check; the extension's text is
+# compared with its fluent file when --i18n names the repository's i18n
+# directory (usage_of_extension).
 rule_usage() {
-    local keys english entries=() entry language
+    local keys english entries=() entry file files listed
     keys=$(plutil -convert xml1 -o - "$host_plist" 2>/dev/null | grep -o '<key>[^<]*UsageDescription</key>' || true)
     [[ $keys == '<key>NSCameraUsageDescription</key>' ]] ||
         fail usage "the host's plist's *UsageDescription keys are not exactly NSCameraUsageDescription"
@@ -617,23 +622,56 @@ rule_usage() {
     [[ -n $english ]] || fail usage "the host's plist has no NSCameraUsageDescription text"
     while IFS= read -r -d '' entry; do entries+=("$(basename "$entry")"); done < <(find "$contents/Resources" \
         -mindepth 1 -maxdepth 1 -iname '*.lproj' -print0 2>/dev/null)
-    if [[ ${#entries[@]} -ne 2 || " ${entries[*]} " != *" en.lproj "* || " ${entries[*]} " != *" ko.lproj "* ]]; then
-        fail usage "Contents/Resources must hold exactly en.lproj and ko.lproj; it holds ${#entries[@]} *.lproj"
+    if [[ -z $i18n ]]; then
+        note "usage: the localisations are not compared with the i18n directories (no --i18n)"
+    elif listed=$("$scripts/languages.sh" "$i18n" 2>&1); then
+        usage_languages "$listed" ${entries[@]+"${entries[@]}"}
+    else
+        fail usage "$listed"
     fi
+    is_one_of en.lproj ${entries[@]+"${entries[@]}"} || fail usage "Contents/Resources must hold en.lproj"
     # Nothing else macOS could read the plist's localised text from.
     while IFS= read -r -d '' entry; do
         fail usage "$(rel "$entry"): Contents/Resources holds no InfoPlist.* beside the .lproj directories"
     done < <(find "$contents/Resources" -mindepth 1 -maxdepth 1 -iname 'InfoPlist.*' -print0 2>/dev/null)
-    for language in en ko; do
-        entries=()
-        while IFS= read -r -d '' entry; do entries+=("$(basename "$entry")"); done < <(find \
-            "$contents/Resources/$language.lproj" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
-        if [[ ${#entries[@]} -ne 1 || ${entries[0]} != InfoPlist.strings ]]; then
-            fail usage "$language.lproj must hold only InfoPlist.strings; it holds ${#entries[@]} entries"
+    # Every folder found is held to the one form, an extra one too.
+    for entry in ${entries[@]+"${entries[@]}"}; do
+        files=()
+        while IFS= read -r -d '' file; do files+=("$(basename "$file")"); done < <(find \
+            "$contents/Resources/$entry" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+        if [[ ${#files[@]} -ne 1 || ${files[0]} != InfoPlist.strings ]]; then
+            fail usage "$(rel "$contents/Resources/$entry") must hold only InfoPlist.strings; it holds ${#files[@]} entries"
         fi
-        usage_strings "$language" "$english"
+        usage_strings "$entry" "$english"
     done
     usage_of_extension
+}
+
+# is_one_of <name> [name...]: whether the first name is among the others,
+# compared byte for byte.
+is_one_of() {
+    local name=$1 other
+    shift
+    for other; do [[ $other != "$name" ]] || return 0; done
+    return 1
+}
+
+# usage_languages <the listed tags, one per line> [the .lproj names found...]:
+# each listed tag has its <tag>.lproj, and each name found is a listed tag's.
+# Names are compared whole, so a newline in a folder's name separates
+# nothing.
+usage_languages() {
+    local listed=$1 tag entry tags=()
+    shift
+    while IFS= read -r tag; do tags+=("$tag"); done <<<"$listed"
+    for tag in "${tags[@]}"; do
+        is_one_of "$tag.lproj" "$@" || fail usage "Contents/Resources lacks $tag.lproj, which i18n/$tag calls for"
+    done
+    for entry; do
+        if [[ $entry != *.lproj ]] || ! is_one_of "${entry%.lproj}" "${tags[@]}"; then
+            fail usage "$(rel "$contents/Resources/$entry") is a folder no directory of i18n names"
+        fi
+    done
 }
 
 # The extension's usage text, what System Settings shows where it lists
@@ -659,9 +697,9 @@ usage_of_extension() {
     done
 }
 
-# usage_strings <language> <the plist's value>
+# usage_strings <the .lproj folder's name> <the plist's value>
 usage_strings() {
-    local strings=$contents/Resources/$1.lproj/InfoPlist.strings lines matching value
+    local strings=$contents/Resources/$1/InfoPlist.strings lines matching value
     if [[ ! -f $strings || -L $strings ]]; then
         fail usage "$(rel "$strings") is missing or not a regular file"
         return
@@ -681,7 +719,7 @@ usage_strings() {
     fi
     value=$(plist_value "$strings" NSCameraUsageDescription)
     [[ -n $value ]] || fail usage "$(rel "$strings") has no NSCameraUsageDescription text"
-    if [[ $1 == en && $value != "$2" ]]; then
+    if [[ $1 == en.lproj && $value != "$2" ]]; then
         fail usage "the host's plist's NSCameraUsageDescription differs from $(rel "$strings")"
     fi
 }
