@@ -102,7 +102,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io;
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -481,6 +481,70 @@ pub struct Parts {
     /// the window of a run started for a camera reader
     /// ([`platform::clear_update_leftovers`]); never called otherwise.
     pub clear_leftovers: fn() -> SweepHandle,
+    /// A picture of the window to hand on once ([`Shot`]). The product
+    /// passes `None`; the development example sets it to save the window's
+    /// picture.
+    pub shot: Option<Shot>,
+}
+
+/// One picture of the window's own drawing, for a development tool that
+/// makes pictures of the window. The product passes `None`
+/// ([`Parts::shot`]): the window's picture holds the preview, which there
+/// is the camera's picture, and nothing may persist that. The window hands
+/// the pixels to [`Shot::take`] and itself writes and encodes nothing.
+///
+/// The picture is asked of eframe at the [`Shot::after`]-th drawn frame of
+/// a shown window, and eframe pictures the frame after it: physical
+/// pixels, premultiplied alpha. `take` is called once, on the window's
+/// thread, and not at all when the window drew nothing or was reported
+/// unseen at the pictured frame (hidden to the tray, launching, minimised,
+/// wholly covered or on another Space): such a picture would be blank or
+/// stale, so it is dropped, though eframe itself would deliver it. Once
+/// the picture is delivered, handed on or dropped, the window quits as
+/// "Quit anyway" at a quit question does, whatever it shows.
+///
+/// Nothing guarantees that it fires: a window that is not on screen draws
+/// no frames to count, so the run then does not end by itself.
+pub struct Shot {
+    /// The drawn frame, counted from the first, at which the picture is
+    /// asked.
+    pub after: NonZeroU32,
+    /// Given the picture of the frame after [`Shot::after`].
+    pub take: Box<dyn FnOnce(Arc<egui::ColorImage>) + Send>,
+}
+
+/// Where the window is with its [`Shot`].
+enum ShotState {
+    /// No picture is wanted, or it was delivered and the quit begun.
+    None,
+    /// `left` drawn frames remain until the picture is asked, counting the
+    /// one that asks; `last_frame` is the last frame counted, so a frame
+    /// whose `ui` egui runs twice counts once.
+    Waiting {
+        left: NonZeroU32,
+        last_frame: Option<u64>,
+        take: Box<dyn FnOnce(Arc<egui::ColorImage>) + Send>,
+    },
+    /// The picture is asked: eframe sets `delivered` when it calls back,
+    /// and the window sets `spoiled` when a pass after the ask is hidden,
+    /// launching, the last window's, or reported unseen.
+    Asked {
+        delivered: Arc<AtomicBool>,
+        spoiled: Arc<AtomicBool>,
+    },
+}
+
+impl From<Option<Shot>> for ShotState {
+    fn from(shot: Option<Shot>) -> ShotState {
+        match shot {
+            Some(shot) => ShotState::Waiting {
+                left: shot.after,
+                last_frame: None,
+                take: shot.take,
+            },
+            None => ShotState::None,
+        }
+    }
 }
 
 /// The screen the window opens on. The product opens on the main screen;
@@ -1044,6 +1108,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // before the hide decision.
             app.unopened_camera_start = parts.camera_start;
             app.clear_leftovers = parts.clear_leftovers;
+            app.shot = ShotState::from(parts.shot);
             // The check's state is read once in every logic pass: its wake
             // only asks for one.
             app.take_updates(parts.updates, Arc::from(waker(&cc.egui_ctx)));
@@ -2240,6 +2305,9 @@ struct App {
     /// The sweep of the update directory that the first show of a run
     /// started for a camera reader takes ([`Parts::clear_leftovers`]).
     clear_leftovers: fn() -> SweepHandle,
+    /// The picture of the window a development tool asked for
+    /// ([`Parts::shot`]); [`ShotState::None`] until [`run`] gives it.
+    shot: ShotState,
     /// The run's download of the found version's file.
     download: Download,
     /// A download was stopped in this run with no verdict taken: nothing is
@@ -2565,6 +2633,7 @@ impl App {
             camera_idle: CameraIdle::default(),
             camera_turns: 0,
             clear_leftovers: SweepHandle::none,
+            shot: ShotState::None,
             download: Download::None,
             download_stopped: false,
             refused: Vec::new(),
@@ -3975,6 +4044,9 @@ impl App {
             self.tell_tray_unseen(now, reported);
         }
         self.ui_ran = false;
+        // Before the close: the shot's own quit is then the one a close
+        // request in this pass finds under way.
+        self.shot_end(ctx);
         if close_requested {
             self.on_close_request(ctx, now);
         }
@@ -4685,6 +4757,7 @@ impl App {
     fn on_ui(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) {
         // No screen is drawn once no app is left at the path.
         if let Some(at_path) = self.installing.last_window {
+            self.shot_unseen();
             self.draw_last_window(ui, at_path);
             return;
         }
@@ -4692,6 +4765,7 @@ impl App {
         // While launching the window is out of sight and the lock is
         // released: no preview's pass may ask for the camera.
         if self.hidden || self.launching() {
+            self.shot_unseen();
             self.preview.idle(&self.keeper, Some(false));
             self.tell_tray_unseen(now.0, reported);
         } else {
@@ -4775,6 +4849,12 @@ impl App {
             chrome::edge(ui, window, self.system);
             self.ui_ran = true;
             self.focused_at_end = ui.ctx().memory(|memory| memory.focused());
+            // After the screen is drawn. Unseen first: a frame that asks
+            // is not the one pictured, so only a later unseen pass spoils.
+            if reported == Some(false) {
+                self.shot_unseen();
+            }
+            self.shot_pass(ui.ctx());
         }
     }
 
@@ -5905,6 +5985,65 @@ impl App {
         self.quitting = true;
         ctx.send_viewport_cmd(ViewportCommand::Close);
         ctx.request_repaint();
+    }
+
+    /// A drawn frame of a shown window counts toward the [`Shot`]: at its
+    /// last the picture is asked of eframe. A second run of `ui` in the
+    /// same frame does not count again. Each counted frame asks for the
+    /// next at once, so a still screen does not wait for the tray's poll.
+    fn shot_pass(&mut self, ctx: &egui::Context) {
+        let ShotState::Waiting {
+            left, last_frame, ..
+        } = &mut self.shot
+        else {
+            return;
+        };
+        let frame = ctx.cumulative_frame_nr();
+        if *last_frame == Some(frame) {
+            return;
+        }
+        *last_frame = Some(frame);
+        ctx.request_repaint();
+        if let Some(fewer) = NonZeroU32::new(left.get() - 1) {
+            *left = fewer;
+            return;
+        }
+        let ShotState::Waiting { take, .. } = std::mem::replace(&mut self.shot, ShotState::None)
+        else {
+            return;
+        };
+        let delivered = Arc::new(AtomicBool::new(false));
+        let spoiled = Arc::new(AtomicBool::new(false));
+        let (done, unseen, wake) = (Arc::clone(&delivered), Arc::clone(&spoiled), ctx.clone());
+        // eframe calls it after painting the next frame, on this thread.
+        let callback = egui::ScreenshotCallback::new(move |image| {
+            if !unseen.load(Ordering::Acquire) {
+                take(image);
+            }
+            done.store(true, Ordering::Release);
+            wake.request_repaint();
+        });
+        ctx.send_viewport_cmd(ViewportCommand::Screenshot(callback));
+        self.shot = ShotState::Asked { delivered, spoiled };
+    }
+
+    /// A pass after the ask that shows nothing current: the picture of
+    /// it is not handed on.
+    fn shot_unseen(&self) {
+        if let ShotState::Asked { spoiled, .. } = &self.shot {
+            spoiled.store(true, Ordering::Release);
+        }
+    }
+
+    /// Once eframe has delivered the picture the window quits, from
+    /// `logic`, which eframe runs whether the window is shown or not.
+    fn shot_end(&mut self, ctx: &egui::Context) {
+        if let ShotState::Asked { delivered, .. } = &self.shot
+            && delivered.load(Ordering::Acquire)
+        {
+            self.shot = ShotState::None;
+            self.quit_now(ctx);
+        }
     }
 
     /// "Quit anyway" at `now`: the question is taken and the quit goes on

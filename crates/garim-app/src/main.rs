@@ -283,6 +283,9 @@ fn open_window(
         sweep,
         camera_start: marker.camera,
         clear_leftovers: garim_app::platform::clear_update_leftovers,
+        // The window's picture holds the camera's: the product never asks
+        // for it.
+        shot: None,
     };
     // Resolved before `run` takes the strings, in the language the window
     // would have used: the message that says it could not be opened.
@@ -2583,5 +2586,115 @@ mod tests {
             "take_instance_lock,&mutstd::io::stderr())"
         );
         assert!(call.contains(reads_lock_messages), "main is: {main_only}");
+    }
+
+    /// The window's picture holds the preview, which in the product is the
+    /// camera's picture: `main` passes no `Shot`, and `run` hands the
+    /// parts' one to the app by one line. Read through
+    /// [`compact_outside_tests`].
+    #[test]
+    fn the_product_never_asks_for_the_windows_picture() {
+        let main = compact_outside_tests(include_str!("main.rs"));
+        assert_eq!(main.matches("shot:").count(), 1, "shot: in main");
+        assert_eq!(main.matches("shot:None,").count(), 1, "shot:None, in main");
+        let app = compact_outside_tests(include_str!("window/app.rs"));
+        let start = app.find("pubfnrun(").expect("run");
+        let end = start + app[start..].find("Box::new(app)").expect("the app");
+        let handed = "app.shot=ShotState::from(parts.shot);";
+        assert_eq!(
+            app[start..end].matches(handed).count(),
+            1,
+            "{handed} in run"
+        );
+    }
+
+    /// Each file of `files` (paths under the crate) in which `needle`
+    /// occurs, with how often, sorted by path.
+    fn occurrences(files: &[(std::path::PathBuf, String)], needle: &str) -> Vec<(String, usize)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut found: Vec<(String, usize)> = files
+            .iter()
+            .filter_map(|(path, text)| {
+                let count = text.matches(needle).count();
+                let shown = path.strip_prefix(root).unwrap_or(path);
+                let shown = shown.to_string_lossy().replace('\\', "/");
+                (count > 0).then_some((shown, count))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The names of the manifests among `manifests` (name, text) that
+    /// mention `feature`.
+    fn manifests_naming(manifests: &[(String, String)], feature: &str) -> Vec<String> {
+        manifests
+            .iter()
+            .filter(|(_, text)| text.contains(feature))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The workspace's root `Cargo.toml` and every `crates/*/Cargo.toml`,
+    /// as a name and the text.
+    fn workspace_manifests() -> Vec<(String, String)> {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = crates.join("../Cargo.toml");
+        let mut manifests = vec![(
+            "Cargo.toml".to_owned(),
+            std::fs::read_to_string(root).unwrap(),
+        )];
+        for entry in std::fs::read_dir(&crates).unwrap() {
+            let manifest = entry.unwrap().path().join("Cargo.toml");
+            if manifest.is_file() {
+                let name = manifest.strip_prefix(&crates).unwrap().to_string_lossy();
+                let name = format!("crates/{}", name.replace('\\', "/"));
+                manifests.push((name, std::fs::read_to_string(&manifest).unwrap()));
+            }
+        }
+        manifests
+    }
+
+    /// The picture of the window leaves it one way: the one screenshot
+    /// request in `window/app.rs`, whose callback is the `Shot`'s. No other
+    /// product code asks for pixels, builds or names a `Shot` beside its
+    /// declaration, and only the development example sets one. eframe's
+    /// `__screenshot` feature (a picture saved to a path from the
+    /// environment) is named in no manifest. Product files through
+    /// [`compact_sources_outside_tests`].
+    #[test]
+    fn the_windows_picture_has_one_way_out() {
+        let src = compact_sources_outside_tests(&["src"]);
+        let app = vec![("src/window/app.rs".to_owned(), 1)];
+        assert_eq!(occurrences(&src, "ViewportCommand::Screenshot"), app);
+        assert_eq!(occurrences(&src, "ScreenshotCallback"), app);
+        assert_eq!(occurrences(&src, "Shot{"), app);
+        assert_eq!(occurrences(&src, "pubstructShot{"), app);
+        let none = ["Shot::", "shot:Some", "request_screenshot", "read_pixels"];
+        for needle in none.into_iter().chain(["read_screen_rgb", "copy_image"]) {
+            assert_eq!(occurrences(&src, needle), Vec::new(), "{needle}");
+        }
+        let others = compact_sources_outside_tests(&["examples", "tests"]);
+        for needle in ["Shot{", "Shot::", "shot:Some"] {
+            for (path, _) in occurrences(&others, needle) {
+                assert_eq!(path, "examples/fake_video.rs", "{needle}");
+            }
+        }
+        let manifests = workspace_manifests();
+        assert!(
+            manifests
+                .iter()
+                .any(|(name, _)| name == "crates/garim-app/Cargo.toml")
+        );
+        assert_eq!(
+            manifests_naming(&manifests, "__screenshot"),
+            Vec::<String>::new()
+        );
+        // The helper sees a feature where one is named.
+        let named = [(
+            "x".to_owned(),
+            r#"eframe = { features = ["__screenshot"] }"#.to_owned(),
+        )];
+        assert_eq!(manifests_naming(&named, "__screenshot"), ["x"]);
     }
 }
