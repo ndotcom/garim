@@ -53,7 +53,11 @@
 //! the main screen's link 이미지 바꾸기 shows with `--background image
 //! --model present`. A picture picked
 //! is stored for the run and shown as chosen, but the demo's synthetic
-//! preview does not draw it.
+//! preview does not draw it, except with `--face picture` (below).
+//! `--colour white | beige | pink | blue | sky | black` sets the stored
+//! mask colour, and `--picture <name>` the stored background picture by
+//! the bundled picture's own name (`warm-living` to `underwater-window`),
+//! beside every face.
 //!
 //! `--screen main | settings | picker | story | maker | version | licences
 //! | licence-text | help` opens the window on that screen, entered as the
@@ -72,22 +76,27 @@
 //! camera group's list open, and `camera-row` with the group's heading and
 //! field shown, its list closed and nothing focused (both are refused
 //! without `--cameras`, under which no group shows). `--cameras long |
-//! absent` makes the fake list cameras with invented names, for pictures of
+//! absent | short` makes the fake list cameras with invented names, for pictures of
 //! that group: `long` lists four (a short name, two of one name, one of 64
 //! characters of Hangul and spaces) and
 //! stores the 64-character one; `absent` lists two and stores a camera it
-//! does not hold, which the group shows as not connected. The harness's
+//! does not hold, which the group shows as not connected; `short` lists
+//! two with short names that read like real devices and name no maker, in
+//! the window's starting language ("USB Camera" and "Built-in Camera", or
+//! "USB 카메라" and "내장 카메라"), and stores the first (a change of
+//! language in Settings while it runs does not rename them). The harness's
 //! feed starts the loop whatever is chosen. `--screen picker` needs
 //! `--background image --model present`, where the main screen draws the
 //! link; a `--screen` other than `main` is refused beside `--setup`, whose
 //! screen stands in place of the main screen and the picker. `--theme
 //! light | dark` draws the window in that theme whatever the system's is;
-//! the tray keeps the system's look. `--face square | generated` chooses
-//! what the detector reports (below). `--mask-shape first | second` sets
+//! the tray keeps the system's look. `--face square | generated |
+//! picture <file.png>` chooses what the detector sees (below). `--mask-shape first | second` sets
 //! the stored mask shape, the first or the second of the window's two
 //! (default `first`). `--own held | little | missing | refused`, beside
 //! `emoji`, stores the user's own picture as the chosen cover and gives the
-//! window a synthetic picture made here (no file is read): `held` one that
+//! window a synthetic picture made here (no file is read, as everywhere
+//! except with `--face picture`): `held` one that
 //! covers, `little` one drawn only at its centre (the strip says it covers
 //! little), `missing` none (the strip says it cannot be found), `refused`
 //! one held and the note of a pick refused as too large. `--shot
@@ -107,7 +116,33 @@
 //! one usage line to standard error and exits with 2 before anything is
 //! started.
 //!
-//! It opens no camera and loads no model. The frame loop is the pipeline
+//! It opens no camera, and loads no model except with `--face picture`.
+//! With `--face picture <file.png>` the camera's frames are that one still
+//! (an 8-bit RGB or RGBA PNG of exactly 1280 x 720, read and checked before
+//! the window opens) and the loop is the product's own, with the product's
+//! limits: the real face detector, landmark model and mask gate, the
+//! landscape segmenter for `--background blur | image` and the real cover.
+//! The landscape model is what the product runs on Windows and Linux, and
+//! on macOS when the multiclass model is absent; on macOS the product
+//! otherwise uses the multiclass model, so a background composite made
+//! here can differ from the one a Mac user sees. The multiclass model is
+//! not used here because preparing it writes a cache. Only the capture and the virtual
+//! camera are fakes, and a feeder thread delivers the still about 30
+//! times a second to each loop the keeper starts. It needs
+//! `--onnxruntime <absolute path>`; `--detector`, `--landmarks` and
+//! `--segmenter` default to the bundled models of this source tree, and
+//! each is built once before the window opens, so a missing or wrong
+//! file is refused there. It sets no environment variable:
+//! `ORT_DISABLE_TELEMETRY=1` and `ORT_RUNNING_UNIT_TESTS=1` must be set
+//! (`cargo run` sets both; a binary started directly needs them
+//! exported). It is refused beside `--cameras`, `--model missing`,
+//! `--setup` and `--own`. Under `mask`, once the mask hold has drawn its
+//! first mask, a face whose mask is not drawn is left as the frame is
+//! (ADR-0004), so a frame of the still can show the face bare: every
+//! picture taken with `--shot` is looked at for a covered face before it
+//! leaves scratch; nothing here prevents a bare one.
+//!
+//! Otherwise the frame loop is the pipeline
 //! tests' harness (`tests/pipeline/support.rs`): the fake capture camera,
 //! a scripted detector, the real cover drawn over its faces, and the fake
 //! virtual camera. With `--face square` (the default) the detector
@@ -134,8 +169,8 @@
 //!
 //! Not product code: start-up failures end it with `expect` and a message
 //! (the harness itself uses `unwrap`). It sets no environment
-//! variable, so the ONNX Runtime switches of `main` do not matter here: no
-//! runtime is loaded. Where the system reports no theme and none is
+//! variable; without `--face picture` no runtime is loaded, so the ONNX
+//! Runtime switches of `main` do not matter there. Where the system reports no theme and none is
 //! forced, the window is light. It is the real window, so on macOS and
 //! Windows a click on an address in 만든이 hands it to the system's browser
 //! or mail client.
@@ -154,6 +189,9 @@ mod support;
 #[expect(dead_code, reason = "the example uses only the directory checks")]
 mod export;
 
+#[path = "fake_video/picture.rs"]
+mod picture;
+
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::num::NonZeroU32;
@@ -162,14 +200,14 @@ use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use garim_app::artwork::{Backgrounds, OwnCovers, OwnPicture};
-use garim_app::i18n::{self, LanguageChoice, Strings};
+use garim_app::artwork::{BackgroundPicture, Backgrounds, Installed, OwnCovers, OwnPicture};
+use garim_app::i18n::{self, LanguageChoice, Locale, Strings};
 use garim_app::keeper::{CameraChoice, Listing, LoopSource, RetryHandle, Started};
 use garim_app::own_cover::{Refused, Square};
 use garim_app::pipeline::Settings;
 use garim_app::pipeline::{MaskGate as _, MaskReady};
 use garim_app::platform::{self, StartEnvironment};
-use garim_app::settings::{ALL_MASK_SHAPES, UserSettings};
+use garim_app::settings::{ALL_MASK_SHAPES, Swatch, UserSettings};
 use garim_app::source::Source;
 use garim_app::updater::{
     FailureKind, InstallNotHere, InstallRetry, InstallShown, UpdateState, Version,
@@ -177,8 +215,8 @@ use garim_app::updater::{
 use garim_app::view_model::OwnFailure;
 use garim_app::window::{CameraAccess, DriverSetupSeam, Shot, StartScreen, UpdateSeam};
 use garim_capture::fake::FakeCapture;
-use garim_capture::{Access, Device, DeviceId};
-use garim_core::{CaptureErrorKind, CoverStyle, FaceTrack, StageError};
+use garim_capture::{Access, Device, DeviceId, capture_now};
+use garim_core::{CaptureErrorKind, CoverStyle, FaceTrack, FrameSize, StageError};
 use garim_render::{BackgroundEffect, EmojiChoice, OwnPick};
 use garim_vcam::{DriverSetup, ReaderCount, SetupFailure};
 use garim_vision::hooks::{FaceSpec, plausible_face};
@@ -196,12 +234,20 @@ const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--install nothing | not-this-mac | not-applications | camera-off | cannot-change | not-this-copy | offered | downloading | ready | ready-held | installing | failed-again | failed-by-hand | fetch-failed-again | fetch-failed-by-hand] \
     [--background none | blur | image] [--model present | missing] \
     [--screen main | settings | settings-end | picker | story | maker | version | licences | licence-text | help | language | language-row | camera | camera-row] \
-    [--theme light | dark] [--face square | generated] [--mask-shape first | second] \
-    [--cameras long | absent] [--own held | little | missing | refused] \
+    [--theme light | dark] [--face square | generated | picture <file.png>] \
+    [--onnxruntime <absolute library path>] [--detector <file>] [--landmarks <file>] \
+    [--segmenter <file>] [--mask-shape first | second] \
+    [--colour white | beige | pink | blue | sky | black] [--picture <bundled picture name>] \
+    [--cameras long | absent | short] [--own held | little | missing | refused] \
     [--shot <file.png> [--shot-after <frames, 1 to 600>]] \
     (--shot: the window must be on screen, not covered, not on another Space; \
     the file's presence is the result; its directory must exist and be outside \
-    any git work tree; the file is never overwritten)";
+    any git work tree; the file is never overwritten) \
+    (--face picture: a 1280 x 720 8-bit RGB or RGBA PNG, with --onnxruntime; \
+    the models default to the bundled files of this source tree, so a binary \
+    moved elsewhere names them; ORT_DISABLE_TELEMETRY=1 and \
+    ORT_RUNNING_UNIT_TESTS=1 must be exported, as cargo run does; not beside \
+    --cameras, --model missing, --setup or --own)";
 
 /// The drawn frame at which `--shot` asks for the picture without
 /// `--shot-after`. Each counted frame asks for the next at once, so frames
@@ -221,6 +267,102 @@ enum Face {
     Square,
     /// A generated face's detection and points, following the square.
     Generated,
+    /// A still picture as the camera's frames, with the real models
+    /// ([`picture`]).
+    Picture,
+}
+
+/// `--face picture`'s file and its runtime and models, as given; `main`
+/// checks them before any window opens.
+#[derive(Debug, PartialEq)]
+struct Still {
+    /// The PNG file, unchecked.
+    file: String,
+    /// `--onnxruntime`: the ONNX Runtime library (absolute).
+    runtime: PathBuf,
+    /// `--detector`, `--landmarks`, `--segmenter`: the model files, by
+    /// default the bundled ones.
+    detector: PathBuf,
+    landmarks: PathBuf,
+    segmenter: PathBuf,
+}
+
+/// `--face picture`'s file and the four options that go with it, as
+/// [`parse`] collects them.
+#[derive(Default)]
+struct StillArguments {
+    file: Option<String>,
+    runtime: Option<String>,
+    detector: Option<String>,
+    landmarks: Option<String>,
+    segmenter: Option<String>,
+}
+
+impl StillArguments {
+    /// The value `option` sets.
+    fn named(&mut self, option: &str) -> Option<&mut Option<String>> {
+        Some(match option {
+            "--onnxruntime" => &mut self.runtime,
+            "--detector" => &mut self.detector,
+            "--landmarks" => &mut self.landmarks,
+            "--segmenter" => &mut self.segmenter,
+            _ => return None,
+        })
+    }
+
+    /// With `picture`, the still: the file and the runtime are required,
+    /// the models default to the bundled files. Without it, none of these
+    /// options may be given: they would be silently unused. `None` when
+    /// refused.
+    fn checked(self, picture: bool) -> Option<Option<Still>> {
+        if !picture {
+            let given = [self.runtime, self.detector, self.landmarks, self.segmenter];
+            return given.iter().all(Option::is_none).then_some(None);
+        }
+        let path = |given: Option<String>, dir: &str, file: &str| {
+            given.map_or_else(|| picture::bundled(dir, file), PathBuf::from)
+        };
+        Some(Some(Still {
+            file: self.file?,
+            runtime: PathBuf::from(self.runtime?),
+            detector: path(self.detector, "yunet", garim_app::install::YUNET_FILE),
+            landmarks: path(
+                self.landmarks,
+                "face_landmarks_detector",
+                garim_app::install::LANDMARKS_FILE,
+            ),
+            segmenter: path(
+                self.segmenter,
+                "selfie_segmenter_landscape",
+                garim_app::install::SEGMENTER_FILE,
+            ),
+        }))
+    }
+}
+
+/// `--colour`'s words, the settings file's names for the six swatches
+/// (`swatch_name` in `settings.rs` is private).
+const SWATCHES: [(&str, Swatch); 6] = [
+    ("white", Swatch::White),
+    ("beige", Swatch::Beige),
+    ("pink", Swatch::Pink),
+    ("blue", Swatch::Blue),
+    ("sky", Swatch::Sky),
+    ("black", Swatch::Black),
+];
+
+/// The swatch `--colour` names.
+fn swatch_named(word: &str) -> Option<Swatch> {
+    SWATCHES
+        .into_iter()
+        .find_map(|(name, swatch)| (name == word).then_some(swatch))
+}
+
+/// The bundled background picture `--picture` names, by its own name.
+fn picture_named(word: &str) -> Option<BackgroundPicture> {
+    BackgroundPicture::ALL
+        .into_iter()
+        .find(|picture| picture.name() == word)
 }
 
 /// The generated face's centre takes one position per whole pixel from
@@ -336,6 +478,8 @@ fn loop_setups(face: Face, model: Model) -> Option<Arc<dyn Fn(u64) -> Setup + Se
             }
             Some(Arc::new(move |_| generated_setup(&faces, model)))
         }
+        // The still runs the product's loop, not the harness's.
+        Face::Picture => None,
     }
 }
 
@@ -479,6 +623,9 @@ enum Cameras {
     Long,
     /// Two cameras, and a stored one the listing does not hold.
     Absent,
+    /// Two cameras with short names that read like real devices and name
+    /// no maker, in the window's language; the first is stored.
+    Short,
 }
 
 /// A name of 64 characters, the most a label keeps, in Hangul and spaces.
@@ -486,9 +633,18 @@ fn long_name() -> String {
     format!("{}회의실 카메라들", "회의실 카메라 ".repeat(7))
 }
 
+/// `short`'s two names in `locale`: development tool text, not the
+/// product's strings, so not in the translations.
+fn short_names(locale: Locale) -> [&'static str; 2] {
+    match locale {
+        Locale::Ko => ["USB 카메라", "내장 카메라"],
+        Locale::En | Locale::Pseudo => ["USB Camera", "Built-in Camera"],
+    }
+}
+
 /// The listing for `cameras`, its first camera the default, and the stored
-/// choice beside it.
-fn demo_cameras(cameras: Cameras) -> (Listing, CameraChoice) {
+/// choice beside it; `short`'s names in `locale`.
+fn demo_cameras(cameras: Cameras, locale: Locale) -> (Listing, CameraChoice) {
     let device = |id: &str, name: &str| Device {
         id: DeviceId(id.to_owned()),
         name: name.to_owned(),
@@ -515,6 +671,13 @@ fn demo_cameras(cameras: Cameras) -> (Listing, CameraChoice) {
             ],
             chosen("demo-gone", "Hallway Camera"),
         ),
+        Cameras::Short => {
+            let [usb, built_in] = short_names(locale);
+            (
+                vec![device("demo-usb", usb), device("demo-built-in", built_in)],
+                chosen("demo-usb", usb),
+            )
+        }
     };
     let default = entries.first().map(|device| device.id.clone());
     (Listing { entries, default }, stored)
@@ -523,14 +686,21 @@ fn demo_cameras(cameras: Cameras) -> (Listing, CameraChoice) {
 /// The harness's source, listing `cameras`; everything else passes through.
 /// The harness's feed opens whatever is chosen, so a stored camera the
 /// listing does not hold still starts the demo's loop.
+/// The names are those of the window's starting language: a change of
+/// language in Settings while it runs does not rename them.
 struct ListedSource {
     inner: FeedSource,
     cameras: Cameras,
+    locale: Locale,
 }
 
 impl ListedSource {
-    fn new(inner: FeedSource, cameras: Cameras) -> ListedSource {
-        ListedSource { inner, cameras }
+    fn new(inner: FeedSource, cameras: Cameras, locale: Locale) -> ListedSource {
+        ListedSource {
+            inner,
+            cameras,
+            locale,
+        }
     }
 }
 
@@ -556,7 +726,7 @@ impl LoopSource for ListedSource {
     }
 
     fn cameras(&self) -> Option<Listing> {
-        Some(demo_cameras(self.cameras).0)
+        Some(demo_cameras(self.cameras, self.locale).0)
     }
 }
 
@@ -578,6 +748,9 @@ struct Options {
     /// The theme the window is drawn in; `None` follows the system.
     theme: Option<egui::Theme>,
     face: Face,
+    /// `--face picture`'s file, runtime and models; `None` for the other
+    /// faces.
+    still: Option<Still>,
     /// What the window shows of the own picture; `None` leaves it alone.
     own: Option<OwnMode>,
     /// `--shot`'s file as given, unchecked ([`shot_target`] checks it),
@@ -592,9 +765,21 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     let (mut background, mut model) = (None, None);
     let (mut start, mut theme, mut face, mut mask_shape) = (None, None, None, None);
     let (mut cameras, mut own, mut install) = (None, None, None);
-    let (mut shot, mut shot_after) = (None, None);
+    let (mut shot, mut shot_after, mut colour, mut picture) = (None, None, None, None);
+    let mut still = StillArguments::default();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--onnxruntime" | "--detector" | "--landmarks" | "--segmenter" => {
+                let given = still.named(&argument)?;
+                if given.is_some() {
+                    return None;
+                }
+                *given = Some(arguments.next()?);
+            }
+            "--colour" if colour.is_none() => colour = Some(swatch_named(&arguments.next()?)?),
+            "--picture" if picture.is_none() => {
+                picture = Some(picture_named(&arguments.next()?)?);
+            }
             "--shot" if shot.is_none() => shot = Some(arguments.next()?),
             "--shot-after" if shot_after.is_none() => {
                 shot_after = Some(shot_after_named(&arguments.next()?)?);
@@ -615,6 +800,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
                 cameras = Some(match arguments.next()?.as_str() {
                     "long" => Cameras::Long,
                     "absent" => Cameras::Absent,
+                    "short" => Cameras::Short,
                     _ => return None,
                 });
             }
@@ -628,7 +814,13 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
             "--setup" if setup.is_none() => setup = Some(screen_named(&arguments.next()?)?),
             "--screen" if start.is_none() => start = Some(start_named(&arguments.next()?)?),
             "--theme" if theme.is_none() => theme = Some(theme_named(&arguments.next()?)?),
-            "--face" if face.is_none() => face = Some(face_named(&arguments.next()?)?),
+            "--face" if face.is_none() => {
+                let named = face_named(&arguments.next()?)?;
+                if named == Face::Picture {
+                    still.file = Some(arguments.next()?);
+                }
+                face = Some(named);
+            }
             "--update" if update.is_none() => update = Some(answer_named(&arguments.next()?)?),
             "--language" if language.is_none() => {
                 language = Some(match arguments.next()?.as_str() {
@@ -654,7 +846,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
             }
             "--setup" | "--language" | "--update" | "--background" | "--model" | "--screen"
             | "--theme" | "--face" | "--mask-shape" | "--cameras" | "--own" | "--install"
-            | "--shot" | "--shot-after" => {
+            | "--shot" | "--shot-after" | "--colour" | "--picture" => {
                 return None;
             }
             _ if style.is_none() => style = Some(argument),
@@ -665,10 +857,20 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     // and judged by `starting_settings`, the one judge of it; a second such
     // word was refused in the loop above.
     let user = starting_settings(style.as_deref())?;
-    let (background, model) = (
-        background.unwrap_or_default(),
-        model.unwrap_or(Model::Missing),
-    );
+    let still = still.checked(face == Some(Face::Picture))?;
+    // The still's loop runs without the harness: the camera-list wrapper
+    // holds the harness's source, no loop runs behind a setup screen, the
+    // own picture here is a scripted one, and the real segmenter is what a
+    // present model means.
+    let scripted_only = cameras.is_some() || setup.is_some() || own.is_some();
+    if still.is_some() && (scripted_only || model == Some(Model::Missing)) {
+        return None;
+    }
+    let model = match &still {
+        Some(_) => Model::Present,
+        None => model.unwrap_or(Model::Missing),
+    };
+    let background = background.unwrap_or_default();
     let start = start.unwrap_or(StartScreen::Main);
     // A setup step draws its own screen in place of the main screen and
     // the picker, so another start screen would be lost under it.
@@ -713,6 +915,8 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
             background,
             mask_shape: mask_shape.unwrap_or(user.mask_shape),
             emoji,
+            colour: colour.unwrap_or(user.colour),
+            background_picture: picture.unwrap_or(user.background_picture),
             ..user
         },
         setup,
@@ -722,6 +926,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
         start,
         theme,
         face: face.unwrap_or(Face::Square),
+        still,
         own,
         shot: shot.map(|file| (file, shot_after)),
     })
@@ -892,6 +1097,7 @@ fn face_named(name: &str) -> Option<Face> {
     Some(match name {
         "square" => Face::Square,
         "generated" => Face::Generated,
+        "picture" => Face::Picture,
         _ => return None,
     })
 }
@@ -1032,6 +1238,129 @@ fn seams(setup: Option<Screen>) -> (CameraAccess, DriverSetupSeam) {
     (access, DriverSetupSeam::of(handle))
 }
 
+/// What the window's loop runs on, once checked.
+enum LoopFace {
+    /// The harness's scripted faces.
+    Scripted(Arc<dyn Fn(u64) -> Setup + Send + Sync>),
+    /// The still, with its picture read.
+    Still((Still, Vec<u8>)),
+}
+
+/// The window's loop and what the window is told of it.
+struct DemoLoop {
+    source: Box<dyn LoopSource>,
+    camera: CameraChoice,
+    backgrounds: Option<Backgrounds>,
+    whole_frame_picture: bool,
+    has_segmenter: bool,
+}
+
+/// The still's picture, after ONNX Runtime's switches: fixed words when
+/// either is refused.
+fn still_read(still: &Still) -> Result<Vec<u8>, String> {
+    let telemetry = std::env::var_os("ORT_DISABLE_TELEMETRY");
+    let unit_tests = std::env::var_os("ORT_RUNNING_UNIT_TESTS");
+    if !picture::ort_switches_ok(telemetry.as_deref(), unit_tests.as_deref()) {
+        return Err(
+            "ORT_DISABLE_TELEMETRY=1 and ORT_RUNNING_UNIT_TESTS=1 must both be exported".to_owned(),
+        );
+    }
+    picture::read_still(Path::new(&still.file))
+}
+
+/// The harness's loop for the scripted faces, its feeder thread started.
+fn scripted_loop(
+    setups: Arc<dyn Fn(u64) -> Setup + Send + Sync>,
+    model: Model,
+    cameras: Option<Cameras>,
+    locale: Locale,
+) -> DemoLoop {
+    let (feeds, received) = mpsc::channel();
+    let source = FeedSource {
+        setups,
+        feeds,
+        started: 0,
+    };
+    // Without `--cameras` the fake lists no camera and the default is
+    // stored, so Settings shows no camera group.
+    let (source, camera): (Box<dyn LoopSource>, CameraChoice) = match cameras {
+        Some(cameras) => (
+            Box::new(ListedSource::new(source, cameras, locale)),
+            demo_cameras(cameras, locale).1,
+        ),
+        None => (Box::new(source), CameraChoice::Automatic),
+    };
+    std::thread::Builder::new()
+        .name("fake-video-feeder".to_owned())
+        .spawn(move || feed(&received))
+        .expect("the feeder thread starts");
+    DemoLoop {
+        source,
+        camera,
+        // The scripted covers (`pipeline/support.rs`) hold no picture.
+        whole_frame_picture: false,
+        // Offered so the link, Settings' line and the picker show; a pick
+        // is installed here, which the scripted covers never read.
+        backgrounds: demo_backgrounds(),
+        // `--model` decides whether the window offers the background
+        // effects or refuses them.
+        has_segmenter: has_segmenter(model),
+    }
+}
+
+/// The still's loop over the real models and covers: each model is built
+/// once here, so a missing or wrong file is refused before the window
+/// opens; the artwork is decoded once, and `chosen`, when it is not the
+/// default, installed before the first cover factory (once a factory has
+/// recorded a size, an install without a fit is refused). The window
+/// shares the artwork's background slot, so a pick there reaches the
+/// loop's covers.
+fn still_loop(
+    still: &Still,
+    frame: Vec<u8>,
+    chosen: BackgroundPicture,
+) -> Result<DemoLoop, String> {
+    let models = picture::Models::new(
+        &still.runtime,
+        still.detector.clone(),
+        still.landmarks.clone(),
+        still.segmenter.clone(),
+    );
+    models.check()?;
+    let artwork = garim_app::artwork::load()
+        .map_err(|error| format!("the bundled artwork did not decode ({error})"))?;
+    if chosen != BackgroundPicture::default() {
+        let refused = || "the chosen background picture did not decode".to_owned();
+        let (decoded, _) =
+            garim_app::artwork::decode_for_pick(chosen, None).map_err(|_| refused())?;
+        if artwork.backgrounds.install(chosen.id(), decoded, None) != Installed::Fitted {
+            return Err(refused());
+        }
+    }
+    let backgrounds = artwork.backgrounds.clone();
+    let size = FrameSize::new(picture::WIDTH, picture::HEIGHT)
+        .map_err(|_| "the frame size was refused".to_owned())?;
+    let source = picture::PictureSource::new(
+        Arc::new(frame),
+        size,
+        models,
+        artwork,
+        picture::LIMITS,
+        Arc::new(capture_now),
+        // One sent frame kept: the window reads the preview, not the
+        // fake camera's ring, and each slot is a whole 1280 x 720 frame.
+        1,
+        picture::Pace::Paced(FRAME),
+    );
+    Ok(DemoLoop {
+        source: Box::new(source),
+        camera: CameraChoice::Automatic,
+        backgrounds: Some(backgrounds),
+        whole_frame_picture: true,
+        has_segmenter: true,
+    })
+}
+
 fn main() -> ExitCode {
     let parsed = parse(std::env::args().skip(1))
         .and_then(|options| Some((update_seam(options.update)?, options)));
@@ -1044,6 +1373,7 @@ fn main() -> ExitCode {
             start,
             theme,
             face,
+            still,
             cameras,
             own,
             install,
@@ -1068,12 +1398,24 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let Some(setups) = loop_setups(face, model) else {
-        let _ = writeln!(
-            std::io::stderr(),
-            "fake_video: no generated face passes the mask gate; {USAGE}"
-        );
-        return ExitCode::from(2);
+    // The still and its runtime switches are checked before anything
+    // starts; reading the file starts no thread.
+    let face = match still.map(|still| still_read(&still).map(|frame| (still, frame))) {
+        Some(Ok(read)) => LoopFace::Still(read),
+        Some(Err(words)) => {
+            let _ = writeln!(std::io::stderr(), "fake_video: --face picture: {words}");
+            return ExitCode::from(2);
+        }
+        None => match loop_setups(face, model) {
+            Some(setups) => LoopFace::Scripted(setups),
+            None => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "fake_video: no generated face passes the mask gate; {USAGE}"
+                );
+                return ExitCode::from(2);
+            }
+        },
     };
     // The logger starts no thread, so the settling below still runs before
     // any thread exists, as ADR-0010 needs on Linux.
@@ -1085,57 +1427,47 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (feeds, received) = mpsc::channel();
-    let source = FeedSource {
-        setups,
-        feeds,
-        started: 0,
-    };
-    // Without `--cameras` the fake lists no camera and the default is
-    // stored, so Settings shows no camera group.
-    let (source, camera): (Box<dyn LoopSource>, CameraChoice) = match cameras {
-        Some(cameras) => (
-            Box::new(ListedSource::new(source, cameras)),
-            demo_cameras(cameras).1,
-        ),
-        None => (Box::new(source), CameraChoice::Automatic),
-    };
-    std::thread::Builder::new()
-        .name("fake-video-feeder".to_owned())
-        .spawn(move || feed(&received))
-        .expect("the feeder thread starts");
     let system_languages = i18n::system_languages();
-    // As `main` resolves it, so Settings' language row agrees with the text.
+    // As `main` resolves it, so Settings' language row agrees with the text
+    // and `--cameras short` names its cameras in that language.
     let locale = i18n::resolve(user.language, &system_languages);
+    let demo = match face {
+        LoopFace::Scripted(setups) => scripted_loop(setups, model, cameras, locale),
+        // The models load after the settling (ONNX Runtime may start
+        // threads) and before the window opens.
+        LoopFace::Still((still, frame)) => match still_loop(&still, frame, user.background_picture)
+        {
+            Ok(demo) => demo,
+            Err(words) => {
+                let _ = writeln!(std::io::stderr(), "fake_video: --face picture: {words}");
+                return ExitCode::from(2);
+            }
+        },
+    };
     let (access, driver) = seams(setup);
     let (own, own_refused) = demo_own(own);
     let parts = garim_app::window::Parts {
         strings: Strings::new(locale),
         system_languages,
-        source,
+        source: demo.source,
         user,
         // Nothing is read from a file: the stored camera is the default,
         // or `--cameras`' choice.
-        camera,
+        camera: demo.camera,
         // The example writes nothing: its choices last for the run.
         save_path: None,
         fallback_theme: egui::Theme::Light,
         forced_theme: theme,
         start,
-        // The scripted covers (`pipeline/support.rs`) hold no picture.
-        whole_frame_picture: false,
-        // Offered so the link, Settings' line and the picker show; a pick
-        // is installed here, which the scripted covers never read.
-        backgrounds: demo_backgrounds(),
+        whole_frame_picture: demo.whole_frame_picture,
+        backgrounds: demo.backgrounds,
         // `--own`'s slot and note, for pictures of the row and the strip;
         // the scripted covers never read the slot. A pick in the window
         // is read and kept as in the product but, with no save path, is
         // refused as not kept.
         own,
         own_refused,
-        // `--model` decides whether the window offers the background
-        // effects or refuses them.
-        has_segmenter: has_segmenter(model),
+        has_segmenter: demo.has_segmenter,
         // A development window shows no first-run sentence.
         guide: garim_app::settings::Guide::Done,
         access,
@@ -1448,6 +1780,20 @@ mod tests {
     }
 
     #[test]
+    fn the_usage_line_names_the_picture_face_and_its_exports() {
+        for words in [
+            "[--face square | generated | picture <file.png>]",
+            "[--onnxruntime <absolute library path>]",
+            "[--colour white | beige | pink | blue | sky | black]",
+            "[--picture <bundled picture name>]",
+            "[--cameras long | absent | short]",
+            "ORT_DISABLE_TELEMETRY=1 and ORT_RUNNING_UNIT_TESTS=1 must be exported",
+        ] {
+            assert!(USAGE.contains(words), "{words}");
+        }
+    }
+
+    #[test]
     fn the_usage_line_names_the_own_option() {
         assert!(USAGE.contains("[--own held | little | missing | refused]"));
     }
@@ -1528,7 +1874,7 @@ mod tests {
     /// one stored and listed.
     #[test]
     fn the_long_listing_holds_a_64_character_name_twins_and_a_short_one() {
-        let (listing, stored) = demo_cameras(Cameras::Long);
+        let (listing, stored) = demo_cameras(Cameras::Long, Locale::En);
         let names: Vec<&str> = listing.entries.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names.len(), 4, "{names:?}");
         let long = names
@@ -1548,12 +1894,172 @@ mod tests {
     /// `absent`: two cameras listed, the stored one not among them.
     #[test]
     fn the_absent_listing_stores_a_camera_it_does_not_hold() {
-        let (listing, stored) = demo_cameras(Cameras::Absent);
+        let (listing, stored) = demo_cameras(Cameras::Absent, Locale::En);
         assert_eq!(listing.entries.len(), 2);
         let CameraChoice::Chosen { id, .. } = stored else {
             panic!("the default is stored");
         };
         assert!(listing.entries.iter().all(|d| d.id != id));
+    }
+
+    /// `short`: two short names in the window's language, the first
+    /// stored, so Settings shows it as present and chosen.
+    #[test]
+    fn the_short_listing_names_two_cameras_in_the_windows_language() {
+        let wanted = [
+            (Locale::En, ["USB Camera", "Built-in Camera"]),
+            (Locale::Ko, ["USB 카메라", "내장 카메라"]),
+            (Locale::Pseudo, ["USB Camera", "Built-in Camera"]),
+        ];
+        for (locale, names) in wanted {
+            let (listing, stored) = demo_cameras(Cameras::Short, locale);
+            let listed: Vec<&str> = listing.entries.iter().map(|d| d.name.as_str()).collect();
+            assert_eq!(listed, names, "{locale:?}");
+            let first = &listing.entries[0];
+            let chosen = CameraChoice::Chosen {
+                id: first.id.clone(),
+                name: first.name.clone(),
+            };
+            assert_eq!(stored, chosen, "{locale:?}");
+            assert_eq!(listing.default, Some(first.id.clone()), "{locale:?}");
+        }
+        let options = parsed(&["--cameras", "short", "--screen", "settings"]).unwrap();
+        assert_eq!(options.cameras, Some(Cameras::Short));
+    }
+
+    /// `--face picture` with only the file and the runtime: the three
+    /// models are the bundled ones; each given path replaces its own.
+    #[test]
+    fn the_picture_face_takes_a_file_and_the_runtime() {
+        let options = parsed(&["--face", "picture", "a.png", "--onnxruntime", "/r.dylib"]).unwrap();
+        assert_eq!(options.face, Face::Picture);
+        let bundled = Still {
+            file: "a.png".to_owned(),
+            runtime: PathBuf::from("/r.dylib"),
+            detector: picture::bundled("yunet", garim_app::install::YUNET_FILE),
+            landmarks: picture::bundled(
+                "face_landmarks_detector",
+                garim_app::install::LANDMARKS_FILE,
+            ),
+            segmenter: picture::bundled(
+                "selfie_segmenter_landscape",
+                garim_app::install::SEGMENTER_FILE,
+            ),
+        };
+        // Compared, never printed: a failure's log holds no path.
+        assert!(options.still.as_ref() == Some(&bundled));
+        // Covering on, the strong blur when lost: no flag reaches "show as
+        // is" or 비활성 at start.
+        assert_eq!(options.user.face_lost, garim_app::settings::FaceLost::Blur);
+        let given = parsed(&[
+            "--segmenter",
+            "/s.onnx",
+            "--face",
+            "picture",
+            "b.png",
+            "--detector",
+            "/d.onnx",
+            "--onnxruntime",
+            "/r.dylib",
+            "--landmarks",
+            "/l.onnx",
+            "--mask-shape",
+            "second",
+            "--background",
+            "image",
+        ])
+        .unwrap();
+        let still = given.still.unwrap();
+        assert_eq!(still.file, "b.png");
+        assert!(still.detector == Path::new("/d.onnx"));
+        assert!(still.landmarks == Path::new("/l.onnx"));
+        assert!(still.segmenter == Path::new("/s.onnx"));
+        assert_eq!(given.user.mask_shape, MaskKind::ThreePanel);
+        assert_eq!(given.user.background, BackgroundEffect::Picture);
+        // The real segmenter is what "present" means here.
+        assert_eq!(given.model, Model::Present);
+        assert!(parsed(&[]).unwrap().still.is_none());
+    }
+
+    #[test]
+    fn the_picture_face_refuses_what_it_cannot_run() {
+        const STILL: [&str; 5] = ["--face", "picture", "a.png", "--onnxruntime", "/r"];
+        let with = |more: &[&'static str]| {
+            let mut arguments = STILL.to_vec();
+            arguments.extend(more);
+            arguments
+        };
+        let refused: [Vec<&str>; 13] = [
+            vec!["--face", "picture"],
+            vec!["--face", "picture", "a.png"],
+            with(&["--cameras", "long"]),
+            with(&["--cameras", "short"]),
+            with(&["--model", "missing"]),
+            with(&["--setup", "access"]),
+            with(&["emoji", "--own", "held"]),
+            with(&["--onnxruntime", "/again"]),
+            with(&["--detector"]),
+            vec!["--onnxruntime", "/r"],
+            vec!["--detector", "/d.onnx"],
+            vec!["--landmarks", "/l.onnx", "--face", "square"],
+            vec!["--segmenter", "/s.onnx", "--face", "generated"],
+        ];
+        // `is_none`: an accepted line's options hold the bundled models'
+        // paths, which a failure would otherwise print.
+        for arguments in refused {
+            assert!(parsed(&arguments).is_none(), "{arguments:?}");
+        }
+        assert!(parsed(&with(&["--model", "present"])).is_some());
+    }
+
+    #[test]
+    fn the_colour_and_picture_options_take_one_known_word() {
+        assert_eq!(parsed(&[]).unwrap().user.colour, Swatch::White);
+        let options = parsed(&["--colour", "sky", "--picture", "underwater-window"]).unwrap();
+        assert_eq!(options.user.colour, Swatch::Sky);
+        let underwater = BackgroundPicture::ALL[23];
+        assert_eq!(options.user.background_picture, underwater);
+        let refused: [&[&str]; 6] = [
+            &["--colour", "white", "--colour", "black"],
+            &["--colour", "White"],
+            &["--colour"],
+            &["--picture", "warm-living", "--picture", "warm-living"],
+            &["--picture", "beach"],
+            &["--picture"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    /// Held to `Swatch` by an exhaustive match: a new swatch fails to
+    /// build here until it has its word.
+    #[test]
+    fn every_swatch_has_its_colour_word() {
+        let word_of = |swatch| match swatch {
+            Swatch::White => "white",
+            Swatch::Beige => "beige",
+            Swatch::Pink => "pink",
+            Swatch::Blue => "blue",
+            Swatch::Sky => "sky",
+            Swatch::Black => "black",
+        };
+        let mut seen = Vec::new();
+        for (word, swatch) in SWATCHES {
+            assert_eq!(word_of(swatch), word);
+            assert_eq!(swatch_named(word), Some(swatch), "{word}");
+            assert!(!seen.contains(&swatch), "{word} repeats");
+            seen.push(swatch);
+        }
+        assert_eq!(seen.len(), 6);
+    }
+
+    #[test]
+    fn every_bundled_picture_is_named() {
+        for picture in BackgroundPicture::ALL {
+            assert_eq!(picture_named(picture.name()), Some(picture), "{picture:?}");
+        }
+        assert_eq!(picture_named(""), None);
     }
 
     /// The wrapper lists the demo's cameras and passes the rest through.
@@ -1565,7 +2071,7 @@ mod tests {
             feeds,
             started: 0,
         };
-        let source = ListedSource::new(inner, Cameras::Long);
+        let source = ListedSource::new(inner, Cameras::Long, Locale::En);
         let listing = source.cameras().expect("no listing");
         assert_eq!(listing.entries.len(), 4);
         assert_eq!(listing.default, Some(listing.entries[0].id.clone()));
