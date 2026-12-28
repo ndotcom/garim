@@ -155,7 +155,7 @@ Exit codes:
 | Code | Meaning |
 | --- | --- |
 | 0 | Installed. |
-| 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Inno Setup refuses such a machine before Garim's code runs, with one message for both causes; each Setup puts in its place Garim's sentence naming the processor and the Windows it needs (`installer-needs-x64`, `installer-needs-arm64`), shown in a box or, with `/SUPPRESSMSGBOXES`, written to the log that `/LOG` names. `-Only Compile` runs the other architecture's Setup in both languages and checks that sentence in its log. Also a second Setup started while one is running, in a silent run (below). |
+| 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Inno Setup refuses such a machine before Garim's code runs, with one message for both causes; each Setup puts in its place Garim's sentence naming the processor and the Windows it needs (`installer-needs-x64`, `installer-needs-arm64`), shown in a box or, with `/SUPPRESSMSGBOXES`, written to the log that `/LOG` names. `-Only Compile` runs the other architecture's Setup in each of Setup's languages and checks that sentence in its log. Also a second Setup started while one is running, in a silent run (below). |
 | 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`, which turns closing on), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs; a silent run never downloads it, below), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). In an update started by Garim (below) also `update-arguments`, `host-not-asked` and `host-stayed`; there a refusal that comes after Garim's event was set (`host-stayed`, or `in-use` from the last probe) comes after Garim was asked to close, which is the one change such a refusal makes, and Setup then starts Garim again with `failed` or `in-use`. Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
 | 2 | In a run with a window, the user left the page that says what Setup does (below) with Cancel, also after Back from a refused Preparing page, or the runtime page (below), before a press, after a failed press or after a successful one: Inno Setup's code for "The user clicked Cancel in the wizard before the actual installation started" (its help, "Setup Exit Codes"). Nothing of Garim's was installed; Microsoft's runtime, if the button installed it, stays. Cancel on the Preparing page of a refusal gives 7, above. |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. In an update started by Garim this comes after Garim was asked to close, and Garim is started again with `failed`. |
@@ -225,7 +225,7 @@ runtime page behaved so already. A silent run has no Back and is not
 affected.
 
 Run by hand on a test machine with the runtime present, before a
-release: the page in English and in Korean (first page, button Install,
+release: the page in English, Korean and German (first page, button Install,
 no Back, the text wrapped, nothing selected and nothing cut, at 100 % and
 150 % scaling, and again with Windows in dark mode, the text readable on
 its background), and Install installing; with the runtime missing, the
@@ -235,6 +235,63 @@ download and Microsoft's installer; a refusal (Garim Camera held by a
 browser) showing its sentence and Back, then Back, the browser closed and
 Install installing; a windowed upgrade over an installed Garim showing
 the page again; `/SILENT` and `/VERYSILENT` showing no page.
+
+## Languages
+
+Setup speaks a language when two things hold: `i18n/` has a directory for
+it with an `installer.ftl`, and the installed Inno Setup ships its own
+official file for it, so that Setup's buttons and its own messages are in
+the same language as Garim's sentences. `scripts/installer_messages.ps1`
+generates Setup's `[Languages]` entries from the directories, and
+`garim.iss` names no language itself. The generator holds two tables. The
+first, `$InstallerLanguages`, maps each tag Setup offers to the name Setup
+knows it by and Inno Setup's file: `en` (`Default.isl`, always first), `ko`,
+`de`, `fr`, `es`, `pt-BR` (named `ptBR`, since a name may not hold a
+hyphen), `pl`, `tr`, `ru`, `uk` and `ja`. The second, `$EnglishInSetup`,
+holds the tags the app speaks but Inno Setup 6.7 ships no official file
+for: `id`, `vi`, `hi`, `zh-Hans` and `zh-Hant`. Setup is English for those
+(the files that exist for them are unofficial ones, which Inno Setup's own
+installer does not install). Their `installer.ftl` is still read and held
+to every rule, though nothing of it reaches Setup.
+
+Which language a run takes is Inno Setup's rule: a `/LANG=<name>` that
+names an entry (`/LANG=ptBR`, not `pt-BR`); else the entry whose language
+is exactly Windows' display language; else the first entry of the same
+primary language (German for de-AT, French for fr-CA, Spanish for es-MX,
+and Brazilian Portuguese for pt-PT, as the app does); else English.
+`UsePreviousLanguage=no`: Setup shows no language dialog, so the language
+Inno Setup stores at an install is an older detection, not the user's
+choice, and every run, an update started by Garim included, follows
+Windows' language as it is then. The full device run holds this with an
+install under `/LANG=ko` followed by a run without `/LANG=`.
+
+The build stops, naming what to do, in three cases. A directory under
+`i18n/` in neither table: add its tag to one of them (to
+`$InstallerLanguages` only when the installed Inno Setup ships its file).
+An offered language whose file the installed Inno Setup lacks: the
+directory the generator was given must be the one that holds `ISCC.exe`
+and `Default.isl`, and that Inno Setup must ship the file. A file for a language of `$EnglishInSetup` in Inno Setup's
+`Languages` folder: if Inno Setup now ships it, move the tag to
+`$InstallerLanguages` and have the buttons quoted in that language's
+`installer.ftl` and in `crates/garim-app/src/i18n.rs` corrected, since they
+quote the English Setup; if the file is a copy someone put there, remove
+it. `package.ps1 -NoCompile`, which needs no Inno Setup, only checks the
+sentences.
+
+Two messages of Inno Setup's own are changed per language in the
+generated `[Messages]` lines. `WindowsVersionNotSupported` is replaced
+whole by `installer-needs-x64` or `installer-needs-arm64` (above, "Running
+Setup without a window", exit code 1). The box shown when a filter's
+registration fails has two paragraphs: Inno Setup's own
+`ErrorRegSvr32Failed` text in that language, with the exit code, read by
+the generator from the installed Inno Setup's file, then a blank line and
+`installer-registration-failed`. Each keeps its own punctuation, and
+nothing of Inno Setup's translations is copied into the repository.
+
+Every language Setup newly offers (a directory arriving under `i18n/`
+whose tag is in `$InstallerLanguages`) gets a run by hand in the Windows
+test machine, reported with the change that adds it: the page in that
+language (nothing cut; it fits or scrolls), the buttons, and one refusal.
 
 ## Microsoft's C++ runtime: the button
 

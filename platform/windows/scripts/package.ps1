@@ -31,10 +31,13 @@
 # 3. the runtime version the installer requires: the linker version of
 #    onnxruntime.dll (Get-RuntimeMin), passed to ISCC as RuntimeMinMajor and
 #    RuntimeMinMinor; a version that is not 14.40 or later stops packaging;
-# 4. turn the fluent sentences into <OutDir>\stage\messages.iss.inc; copy
-#    into <OutDir>\stage\Garim; write the list of installed files beside the
-#    installer's name (<name>.files.txt); compile installer\garim.iss with
-#    ISCC.exe. -NoCompile stops before the compile.
+# 4. turn the fluent sentences and the installed Inno Setup's language files
+#    into <OutDir>\stage\messages.iss.inc (installer_messages.ps1; with
+#    -NoCompile, which needs no Inno Setup, the sentences are only checked
+#    and no include is written); copy into <OutDir>\stage\Garim; write the
+#    list of installed files beside the installer's name (<name>.files.txt);
+#    compile installer\garim.iss with ISCC.exe. -NoCompile stops before the
+#    compile.
 #
 # -TestHooks builds the test variant: its version ends in -test and its name
 # in -setup-testhooks, so it can never be taken for a release. The defines
@@ -770,7 +773,14 @@ function Invoke-Package {
     $stageRoot = Join-Path $out 'stage'
     New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
     $messages = Join-Path $stageRoot 'messages.iss.inc'
-    & (Join-Path $PSScriptRoot 'installer_messages.ps1') -I18nDir (Join-Path $repository 'i18n') -Out $messages
+    $generator = Join-Path $PSScriptRoot 'installer_messages.ps1'
+    # Without Inno Setup the sentences are only checked: the include needs
+    # the installed Inno Setup's language files, and nothing compiles it.
+    if ($NoCompile) {
+        & $generator -I18nDir (Join-Path $repository 'i18n')
+    } else {
+        & $generator -I18nDir (Join-Path $repository 'i18n') -InnoDir (Split-Path -Parent $iscc) -Out $messages
+    }
 
     $stage = Join-Path $stageRoot 'Garim'
     Copy-Stage $stage $stageList (Get-SourceNotice $SourceUrl $names.Tag $TestHooks.IsPresent)

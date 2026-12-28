@@ -1,22 +1,56 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Turns the installer's sentences, i18n/en/installer.ftl and
-# i18n/ko/installer.ftl, into an Inno Setup include file of
-# [CustomMessages] lines (`en.<Name>=<text>`, `ko.<Name>=<text>`), written
-# in UTF-8 without a byte-order mark. Inno Setup's help, topic "Unicode Inno
-# Setup" (ISHelp/isetup.xml at tag is-6_7_1): "Starting with Inno Setup 6.3,
-# a BOM is no longer required". Called by package.ps1; by hand (relative
-# paths are taken from PowerShell's current location):
+# Turns the installer's sentences, i18n/<tag>/installer.ftl, into the Inno
+# Setup include file that carries Setup's languages, written in UTF-8
+# without a byte-order mark. Inno Setup's help, topic "Unicode Inno Setup"
+# (ISHelp/isetup.xml at tag is-6_7_1): "Starting with Inno Setup 6.3, a BOM
+# is no longer required". Called by package.ps1; by hand (relative paths are
+# taken from PowerShell's current location):
 #
-#   scripts/installer_messages.ps1 -I18nDir <repository>\i18n -Out <file>
+#   scripts/installer_messages.ps1 -I18nDir <repository>\i18n
+#   scripts/installer_messages.ps1 -I18nDir <repository>\i18n -InnoDir <dir> -Out <file>
+#
+# The first form reads and checks every installer.ftl and writes nothing.
+# The second also checks the Inno Setup installation in -InnoDir (the
+# directory that holds ISCC.exe, Default.isl and Languages\) and writes the
+# include to -Out.
+#
+# Setup's languages are the directories under i18n/ whose tag is in
+# $InstallerLanguages: Setup offers a language only where Inno Setup ships
+# its own file for it, so that its buttons and its own messages are in the
+# same language as Garim's sentences. A tag in $EnglishInSetup has
+# sentences for the app, but Inno Setup ships no file for it, so Setup is
+# English there. The build stops when a directory is in neither table, when
+# an offered language's file is missing from the installed Inno Setup, and
+# when a file for a language of $EnglishInSetup appears in it.
+#
+# The include holds, per offered language, in table order (English first,
+# which is what a system language without an entry gets):
+#   [Languages]        Name: "<name>"; MessagesFile: "compiler:<file>"
+#   [CustomMessages]   <name>.<Name>=<text>, one per key of the table
+#   [Messages]         <name>.ErrorRegSvr32Failed=<Inno Setup's own text>%n%n<installer-registration-failed>
+#                      <name>.WindowsVersionNotSupported=<installer-needs-x64 or -arm64>, by Arch
+# [Messages] takes no {cm:...} constant, so the two messages of Inno Setup's
+# own are written whole here. ErrorRegSvr32Failed keeps Inno Setup's text,
+# read from the installed file (it carries the exit code in the language's
+# own words), and Garim's sentence follows as a paragraph of its own, which
+# is how Inno Setup's own messages separate sentences (%n%n). Inno Setup
+# shows one message, WindowsVersionNotSupported, both for a processor
+# ArchitecturesAllowed does not allow and for a Windows below MinVersion,
+# before any [Code] runs (Setup.MainFunc.pas L3662-3673 at tag is-6_7_1).
+# Its own text speaks of the version only, so each Setup replaces it with
+# Garim's sentence naming both what it needs. Arch is the compiler's define
+# (/DArch=, passed by package.ps1), which garim.iss requires and checks
+# before it includes this file.
 #
 # Only the simplest Fluent is accepted, so that nothing is half-translated:
 # comment lines, blank lines and one-line `key = text` messages. A placeable
 # ({ or }), an attribute, a continuation line, a control character (a tab,
 # a lone carriage return), a percent sign (Inno Setup reads %1 and %n in a
-# message), an unknown or repeated key, or a key that one language has and
-# the other lacks is an error naming the file and line. A sentence that
-# needs more is rewritten, not supported here.
+# message), an unknown or repeated key, or a missing key is an error naming
+# the file and line. A sentence that needs more is rewritten, not supported
+# here. Every directory is held to this, also one of $EnglishInSetup, though
+# nothing of it is written.
 #
 # One exception: each key of $PlaceableKeys must hold the placeable
 # { $names } exactly once, and no other; it is written as %1, which
@@ -24,20 +58,11 @@
 # not read the names it puts in). The placeable in any other key is still
 # an error.
 #
-# Both files must hold exactly the keys of $InstallerMessageNames, which maps
+# Every file must hold exactly the keys of $InstallerMessageNames, which maps
 # each to the name garim.iss uses.
-#
-# The keys of $PreprocessorKeys are also written as preprocessor strings,
-# `#define <Name>_en "<text>"` and `#define <Name>_ko "<text>"`: garim.iss
-# appends them to, or replaces with them, a message of Inno Setup's own in
-# [Messages], whose values take no {cm:...} constant and are read only as
-# written in the script (the preprocessor's file functions read text as
-# ANSI, so they cannot take the sentence from the include's UTF-8 lines
-# instead). Their text may not hold a double quote, which would end the
-# string. They are also written as [CustomMessages] lines, which nothing
-# reads.
 param(
     [string]$I18nDir,
+    [string]$InnoDir,
     [string]$Out
 )
 $ErrorActionPreference = 'Stop'
@@ -79,7 +104,35 @@ $InstallerMessageNames = [ordered]@{
     'installer-does-privacy'             = 'DoesPrivacy'
 }
 
-$PreprocessorKeys = @('installer-registration-failed', 'installer-needs-x64', 'installer-needs-arm64')
+# Tag -> the name Setup knows the language by (/LANG=, ActiveLanguage; never a
+# hyphen) and Inno Setup's own file for it, relative to the compiler's
+# directory. The order is the order of [Languages]: English first, which is
+# what a system language without an entry gets.
+$InstallerLanguages = [ordered]@{
+    'en'    = @{ Name = 'en';   File = 'Default.isl' }
+    'ko'    = @{ Name = 'ko';   File = 'Languages\Korean.isl' }
+    'de'    = @{ Name = 'de';   File = 'Languages\German.isl' }
+    'fr'    = @{ Name = 'fr';   File = 'Languages\French.isl' }
+    'es'    = @{ Name = 'es';   File = 'Languages\Spanish.isl' }
+    'pt-BR' = @{ Name = 'ptBR'; File = 'Languages\BrazilianPortuguese.isl' }
+    'pl'    = @{ Name = 'pl';   File = 'Languages\Polish.isl' }
+    'tr'    = @{ Name = 'tr';   File = 'Languages\Turkish.isl' }
+    'ru'    = @{ Name = 'ru';   File = 'Languages\Russian.isl' }
+    'uk'    = @{ Name = 'uk';   File = 'Languages\Ukrainian.isl' }
+    'ja'    = @{ Name = 'ja';   File = 'Languages\Japanese.isl' }
+}
+
+# Tag -> the files whose arrival in the compiler's directory would mean Inno
+# Setup ships the language. Setup is English for these. At tag is-6_7_1 they
+# lie under Files\Languages\Unofficial\, which Inno Setup's own installer
+# does not install (setup.iss L109); Hindi's is named .islu there.
+$EnglishInSetup = [ordered]@{
+    'id'      = @('Languages\Indonesian.isl')
+    'vi'      = @('Languages\Vietnamese.isl')
+    'hi'      = @('Languages\Hindi.isl', 'Languages\Hindi.islu')
+    'zh-Hans' = @('Languages\ChineseSimplified.isl')
+    'zh-Hant' = @('Languages\ChineseTraditional.isl')
+}
 
 # The keys whose text names the programs that hold Garim's files.
 $PlaceableKeys = @('installer-in-use-named', 'installer-in-use-named-more')
@@ -121,55 +174,143 @@ function Read-InstallerMessages([string[]]$Lines, [string]$File) {
         $text = ConvertFrom-Placeable $key $Matches[2].TrimEnd(' ') $where
         if (-not $InstallerMessageNames.Contains($key)) { throw "${where}: unknown key $key" }
         if ($messages.Contains($key)) { throw "${where}: key $key appears twice" }
-        if ($PreprocessorKeys -contains $key -and $text.Contains('"')) {
-            throw "${where}: a double quote is not allowed in $key (it becomes a preprocessor string)"
-        }
         $messages[$key] = $text
     }
     return $messages
 }
 
-# The include file's text from the two languages' messages; both must hold
-# every key of the table.
-function ConvertTo-InnoMessages($English, $Korean, [string]$EnglishFile, [string]$KoreanFile) {
-    foreach ($pair in @(@($EnglishFile, $English), @($KoreanFile, $Korean))) {
-        foreach ($key in $InstallerMessageNames.Keys) {
-            if (-not $pair[1].Contains($key)) { throw "$($pair[0]): key $key is missing" }
+# Throws, naming $File, unless $Messages holds every key of the table.
+function Assert-EveryMessage($Messages, [string]$File) {
+    foreach ($key in $InstallerMessageNames.Keys) {
+        if (-not $Messages.Contains($key)) { throw "${File}: key $key is missing" }
+    }
+}
+
+# Every language Setup offers that has a directory under $Directory, in
+# table order, as (Tag, Name, File, Messages). Every directory is read and
+# checked, also one of $EnglishInSetup. Tags are compared case-sensitively.
+# Returned as ONE object, the array.
+function Get-InstallerLanguages([string]$Directory) {
+    $read = @{}
+    foreach ($child in @(Get-ChildItem -LiteralPath $Directory -Directory)) {
+        $tag = $child.Name
+        if (-not (@($InstallerLanguages.Keys) -ccontains $tag) -and -not (@($EnglishInSetup.Keys) -ccontains $tag)) {
+            throw "$($child.FullName): Setup does not know the language $tag; add it to `$InstallerLanguages or `$EnglishInSetup in installer_messages.ps1"
+        }
+        $file = Join-Path $child.FullName 'installer.ftl'
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "$file is missing: every language directory needs it" }
+        $messages = Read-InstallerMessages (Read-SourceLines $file) $file
+        Assert-EveryMessage $messages $file
+        $read[$tag] = $messages
+    }
+    $languages = New-Object Collections.Generic.List[object]
+    foreach ($tag in $InstallerLanguages.Keys) {
+        if (-not $read.ContainsKey($tag)) { continue }
+        $entry = $InstallerLanguages[$tag]
+        $languages.Add([pscustomobject]@{ Tag = $tag; Name = $entry.Name; File = $entry.File; Messages = $read[$tag] })
+    }
+    if ($languages.Count -eq 0 -or $languages[0].Tag -cne 'en') {
+        throw "${Directory}: no en directory; English is Setup's first language, the one a system language without an entry gets"
+    }
+    return , $languages.ToArray()
+}
+
+# The text after "$Name=" in the [Messages] section of Inno Setup's language
+# file $Path, as it stands: it is written back into a [Messages] line, where
+# Inno Setup reads it as it read it from the file. Exactly one such line with
+# a text is required.
+function Read-InnoMessage([string]$Path, [string]$Name) {
+    $section = ''
+    $found = @()
+    foreach ($line in (Read-SourceLines $Path)) {
+        if ($line -match '^\s*\[([^\]]*)\]\s*$') { $section = $Matches[1]; continue }
+        if ($section -eq 'Messages' -and $line.StartsWith("$Name=", [StringComparison]::Ordinal)) {
+            $found += $line.Substring($Name.Length + 1)
         }
     }
+    if ($found.Count -ne 1) { throw "${Path}: $($found.Count) lines $Name= in [Messages], not one" }
+    if ($found[0] -eq '') { throw "${Path}: $Name= in [Messages] has no text" }
+    return $found[0]
+}
+
+# Throws unless the Inno Setup in $InnoDir ships a file for every language of
+# $Languages and none for a language of $EnglishInSetup.
+function Assert-InnoLanguages($Languages, [string]$InnoDir) {
+    foreach ($language in $Languages) {
+        $path = Join-Path $InnoDir $language.File
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "$path is missing: this Inno Setup does not ship $($language.Tag) (looked in $InnoDir, which must be the directory that holds ISCC.exe and Default.isl)"
+        }
+    }
+    foreach ($tag in $EnglishInSetup.Keys) {
+        foreach ($file in $EnglishInSetup[$tag]) {
+            $path = Join-Path $InnoDir $file
+            if (Test-Path -LiteralPath $path) {
+                throw ("${path}: Inno Setup, or you, added a file for $tag to its Languages folder. If Inno Setup now ships it: " +
+                    "move $tag to `$InstallerLanguages in installer_messages.ps1, and have the buttons quoted in i18n/$tag/installer.ftl " +
+                    "and in crates/garim-app/src/i18n.rs corrected (they quote the English Setup). If the file is your own copy, remove it.")
+            }
+        }
+    }
+}
+
+# The include file's text for $Languages (Get-InstallerLanguages), with Inno
+# Setup's own ErrorRegSvr32Failed read from each language's file under
+# $InnoDir.
+function ConvertTo-InnoMessages($Languages, [string]$InnoDir) {
     $lines = New-Object Collections.Generic.List[string]
     $lines.Add('; Generated by platform/windows/scripts/installer_messages.ps1 from i18n/*/installer.ftl; do not edit.')
+    $lines.Add('[Languages]')
+    foreach ($language in $Languages) {
+        $lines.Add("Name: `"$($language.Name)`"; MessagesFile: `"compiler:$($language.File)`"")
+    }
     $lines.Add('[CustomMessages]')
-    foreach ($language in @(@('en', $English), @('ko', $Korean))) {
+    foreach ($language in $Languages) {
         foreach ($key in $InstallerMessageNames.Keys) {
-            $lines.Add("$($language[0]).$($InstallerMessageNames[$key])=$($language[1][$key])")
+            $lines.Add("$($language.Name).$($InstallerMessageNames[$key])=$($language.Messages[$key])")
         }
     }
-    foreach ($language in @(@('en', $English), @('ko', $Korean))) {
-        foreach ($key in $PreprocessorKeys) {
-            $lines.Add("#define $($InstallerMessageNames[$key])_$($language[0]) `"$($language[1][$key])`"")
+    $lines.Add('[Messages]')
+    foreach ($language in $Languages) {
+        $path = Join-Path $InnoDir $language.File
+        $inno = Read-InnoMessage $path 'ErrorRegSvr32Failed'
+        if ([regex]::Matches($inno, '%1').Count -ne 1) { throw "${path}: ErrorRegSvr32Failed does not hold %1 exactly once: $inno" }
+        $lines.Add("$($language.Name).ErrorRegSvr32Failed=$inno%n%n$($language.Messages['installer-registration-failed'])")
+    }
+    foreach ($branch in @(@('#if Arch == "x64"', 'installer-needs-x64'), @('#elif Arch == "arm64"', 'installer-needs-arm64'))) {
+        $lines.Add($branch[0])
+        foreach ($language in $Languages) {
+            $lines.Add("$($language.Name).WindowsVersionNotSupported=$($language.Messages[$branch[1]])")
         }
     }
+    $lines.Add('#endif')
     return ($lines -join "`r`n") + "`r`n"
 }
 
-# Reads both files under $Directory and returns the include file's text.
-function Get-InstallerMessagesInclude([string]$Directory) {
-    $english = Join-Path (Join-Path $Directory 'en') 'installer.ftl'
-    $korean = Join-Path (Join-Path $Directory 'ko') 'installer.ftl'
-    $englishMessages = Read-InstallerMessages (Read-SourceLines $english) $english
-    $koreanMessages = Read-InstallerMessages (Read-SourceLines $korean) $korean
-    return ConvertTo-InnoMessages $englishMessages $koreanMessages $english $korean
+# Reads every file under $Directory, checks the Inno Setup in $InnoDir, and
+# returns the include file's text.
+function Get-InstallerMessagesInclude([string]$Directory, [string]$InnoDir) {
+    $languages = Get-InstallerLanguages $Directory
+    Assert-InnoLanguages $languages $InnoDir
+    return ConvertTo-InnoMessages $languages $InnoDir
 }
 
 # Dot-sourced (by package.ps1 or the tests): define the functions only.
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-if (-not $I18nDir -or -not $Out) { throw 'usage: installer_messages.ps1 -I18nDir <dir> -Out <file>' }
+if (-not $I18nDir -or ([bool]$InnoDir -ne [bool]$Out)) {
+    throw 'usage: installer_messages.ps1 -I18nDir <dir> [-InnoDir <dir> -Out <file>]'
+}
 # Made absolute against PowerShell's current location once, here: [IO.File]
 # would otherwise read a relative path against the process's own directory.
 $directory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($I18nDir)
+if (-not $Out) {
+    $languages = Get-InstallerLanguages $directory
+    Write-Output "installer_messages: checked $directory; Setup's languages: $(@($languages | ForEach-Object { $_.Tag }) -join ', ')"
+    return
+}
+$inno = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InnoDir)
 $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
-$include = Get-InstallerMessagesInclude $directory
+$include = Get-InstallerMessagesInclude $directory $inno
 [IO.File]::WriteAllText($target, $include, (New-Object Text.UTF8Encoding($false)))
 Write-Output "installer_messages: wrote $target"

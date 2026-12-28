@@ -102,11 +102,27 @@ icon=$repository/assets/icon/Garim.icns
 # and a previous bundle at --out stays as it was.
 extension_text=$("$(dirname "$0")/usage-string.sh" --message extension-usage-description \
     "$repository/i18n/en/macos-extension.ftl")
+# The languages the bundle carries: one per directory of i18n/, as
+# languages.sh lists them, each with its macos.ftl. Each text is read once
+# here, before anything is written, so that a refused one leaves a previous
+# bundle as it was. This read discards what it prints (it goes to
+# /dev/null) and does not run plutil -lint; the writing read below does, so
+# a text only that check refuses (a code point above U+10FFFF) still fails
+# after the old bundle is gone.
+language_list=$("$(dirname "$0")/languages.sh" "$repository/i18n")
+languages=() usage_files=()
+while IFS= read -r language; do
+    languages+=("$language")
+    usage_files+=("$repository/i18n/$language/macos.ftl")
+done <<<"$language_list"
+for f in "${usage_files[@]}"; do
+    "$(dirname "$0")/usage-string.sh" "$f" >/dev/null
+done
 
 # Each input with its SHA-256, so a stale path (an old CMake cache value)
 # shows in the build log.
 for f in "$host" "$plist" "$agent" "$runtime_dir/libonnxruntime.dylib" "$extension"/Contents/MacOS/* \
-    "${model_files[@]}" "$icon" "$repository"/i18n/{en,ko}/macos.ftl "$repository/i18n/en/macos-extension.ftl" \
+    "${model_files[@]}" "$icon" "${usage_files[@]}" "$repository/i18n/en/macos-extension.ftl" \
     ${page:+"$page"}; do
     echo "bundle-host: $(shasum -a 256 "$f")"
 done
@@ -170,10 +186,11 @@ mkdir -p "$contents/Library/LaunchAgents"
 cp "$agent" "$contents/Library/LaunchAgents/me.netwalk.garim.camera-start.plist"
 
 # The camera usage description, from the fluent files: one InfoPlist.strings
-# per language, and the English text in the plist. usage-string.sh refuses
-# a text it cannot carry safely, and that fails the assembly. plutil sets
-# the plist's value, so the text is never pasted into XML.
-for language in en ko; do
+# per language (one per directory of i18n/, as languages.sh lists them), and
+# the English text in the plist. usage-string.sh refuses a text it cannot
+# carry safely, and that fails the assembly. plutil sets the plist's value,
+# so the text is never pasted into XML.
+for language in "${languages[@]}"; do
     mkdir -p "$contents/Resources/$language.lproj"
     "$(dirname "$0")/usage-string.sh" "$repository/i18n/$language/macos.ftl" \
         "$contents/Resources/$language.lproj/InfoPlist.strings"

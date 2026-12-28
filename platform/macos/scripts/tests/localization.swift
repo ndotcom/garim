@@ -13,7 +13,7 @@
 import CoreFoundation
 import Foundation
 
-let preferences = ["ko-KR", "ko", "en-US", "de-DE"]
+let preferences = ["ko-KR", "ko", "en-US", "de-DE", "de-AT", "qaa"]
 
 func failure(_ message: String) -> Never {
     FileHandle.standardError.write(Data("localization.swift: \(message)\n".utf8))
