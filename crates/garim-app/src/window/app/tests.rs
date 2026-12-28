@@ -4022,7 +4022,7 @@ fn the_confirmation_s_sentence_is_the_windows_one_where_show_as_is_needs_the_win
         (System::Windows, settings_view::CONFIRM_BODY_NOT_SHOWN_ID),
         (System::Macos, settings_view::CONFIRM_BODY_ID),
     ] {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let (ctx, mut app) = on_settings_settled(system);
             app.strings = Strings::for_system(locale, system);
             let tree = open_confirmation(&ctx, &mut app);
@@ -4118,7 +4118,7 @@ fn the_confirmations_keep_button_is_painted_legibly_in_both_themes() {
 #[test]
 fn the_strips_close_button_is_not_named_like_the_windows() {
     for system in [System::Windows, System::Linux] {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let mut app = app(system);
             app.strings = Strings::for_system(locale, system);
             let feeder = output_of(
@@ -9534,7 +9534,7 @@ fn the_story_is_the_readmes_three_paragraphs() {
 #[test]
 fn the_maker_screen_shows_the_name_the_nickname_the_line_and_three_addresses() {
     for system in SYSTEMS {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let case = format!("{system:?} {locale:?}");
             let (ctx, mut app) = on_maker(system, locale);
             let tree = pass_of(&ctx, &mut app);
@@ -9684,7 +9684,7 @@ fn every_listed_about_message_is_drawn_on_an_info_screen_or_in_settings() {
         "about-update-not-automatic",
     ];
     for system in SYSTEMS {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let trees = every_info_tree(system, locale);
             let drawn = |text: &str| trees.iter().any(|tree| showing(tree, text).is_some());
             let strings = Strings::for_system(locale, system);
@@ -9866,7 +9866,7 @@ fn wheel_until_shown_inside(ctx: &egui::Context, app: &mut App, text: &str) {
 #[test]
 fn settings_has_a_licence_link_and_no_diagnostics_row() {
     for system in SYSTEMS {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
             let asked = opener_on(&mut app);
             let tree = pass_of(&ctx, &mut app);
@@ -9906,7 +9906,7 @@ fn settings_has_a_licence_link_and_no_diagnostics_row() {
 
 #[test]
 fn the_licences_row_is_the_same_on_every_system() {
-    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+    for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
         let shown: Vec<Vec<(Role, f32, f32)>> = SYSTEMS
             .iter()
             .map(|&system| {
@@ -9946,7 +9946,7 @@ fn the_licences_row_is_the_same_on_every_system() {
 #[test]
 fn the_copyright_line_is_the_maintainers_and_follows_the_sentence() {
     for system in SYSTEMS {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
             let case = format!("{system:?} {locale:?}");
             let copyright = app.strings.label("about-copyright");
@@ -9990,7 +9990,7 @@ fn the_copyright_line_is_the_maintainers_and_follows_the_sentence() {
 #[test]
 fn the_licence_value_is_one_line_in_every_language_and_the_pseudo_locale() {
     for system in SYSTEMS {
-        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
             let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
             // A text paints only while it is inside the window.
             wheel_until_shown_inside(&ctx, &mut app, LICENCE);
@@ -10519,10 +10519,10 @@ fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
 /// window, so the scrolling is proved there.
 #[test]
 fn each_info_screen_fits_and_scrolls_to_its_last_line() {
-    for (screen, locale) in INFO_SCREENS
-        .into_iter()
-        .flat_map(|screen| [Locale::En, Locale::Ko, Locale::Pseudo].map(|locale| (screen, locale)))
-    {
+    for (screen, locale) in INFO_SCREENS.into_iter().flat_map(|screen| {
+        let locales = Locale::SHIPPED.into_iter().chain([Locale::Pseudo]);
+        locales.map(move |locale| (screen, locale))
+    }) {
         let (ctx, mut app) = on_screen(screen, System::Windows, locale);
         let last = match screen {
             Screen::Story => app.strings.label("about-readme-3"),
@@ -17180,7 +17180,7 @@ fn accessibility_click(ctx: &egui::Context, app: &mut App, target: NodeId) {
 #[test]
 fn the_version_screen_is_todays_version_part() {
     for system in SYSTEMS {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let (ctx, mut app) = on_screen(Screen::Version, system, locale);
             let tree = pass_of(&ctx, &mut app);
             for id in UPDATE_IDS {
@@ -17218,7 +17218,7 @@ fn roles_and_texts(tree: &Tree) -> Vec<(Role, Option<String>, Option<String>)> {
 #[test]
 fn version_over_the_products_keys_shows_the_idle_update_row() {
     for system in SYSTEMS {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let (ctx, mut app) = on_screen(Screen::Version, system, locale);
             app.updates = UpdateSeam::of(UpdateHandle::new(
                 false,
@@ -17386,7 +17386,7 @@ fn label_bounds(tree: &Tree, text: &str) -> Rect {
 #[test]
 fn the_version_rows_label_shares_its_values_centre() {
     for system in SYSTEMS {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let case = format!("{system:?} {locale:?}");
             let (ctx, mut app, _) = version_updating(system, locale, UpdateState::Idle);
             let tree = pass_of(&ctx, &mut app);
@@ -17427,7 +17427,7 @@ fn the_version_rows_label_shares_its_values_centre() {
 #[test]
 fn the_check_button_is_described_by_what_a_press_reveals() {
     for system in SYSTEMS {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let (ctx, mut app, _) = version_updating(system, locale, UpdateState::Idle);
             let tree = pass_of(&ctx, &mut app);
             let sentence = shown_sentence(&app);
@@ -17607,7 +17607,7 @@ fn a_disabled_check_button_keeps_the_focus_and_an_accessibility_click_asks_nothi
 
 #[test]
 fn each_result_shows_its_line() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         for system in SYSTEMS {
             let (ctx, mut app, script) = version_updating(system, locale, UpdateState::Idle);
             click_check(&ctx, &mut app);
@@ -17645,7 +17645,7 @@ fn unreadable(kind: FailureKind) -> bool {
 /// sentence; every other failure says "could not check".
 #[test]
 fn only_a_verified_unreadable_file_gets_the_cannot_read_look() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         for system in SYSTEMS {
             for kind in FAILURE_KINDS {
                 let state = UpdateState::Failed(kind);
@@ -17704,7 +17704,7 @@ fn the_releases_row_stands_under_the_cannot_read_line_and_under_no_other_failure
 /// row as for `Offered`, and not the cannot-read sentence.
 #[test]
 fn an_install_state_keeps_its_own_line_over_the_cannot_read_look() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let offered = InstallShown::Offered(newer_version());
         let unreadable = UpdateState::Failed(FailureKind::TooOldToRead);
         let (ctx, mut app, _) = version_under(locale, unreadable, offered, UpdateNote::Pressed);
@@ -17881,7 +17881,7 @@ fn the_version_line_stands_while_checking_after_a_failed_check_and_with_the_sett
 /// and no button offers an install.
 #[test]
 fn with_a_newer_version_the_slot_says_this_copy_cannot_install_and_the_remedy_stands_above() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let (ctx, mut app, script) = version_placed(elsewhere());
         app.strings = Strings::for_system(locale, System::Macos);
         script.find(found("0.2.0", true));
@@ -18533,8 +18533,9 @@ fn every_note() -> [(AutoUpdate, SelfVerdict); 3] {
 fn every_update_state_fits_in_every_language() {
     let width = tokens::size::WINDOW_WIDTH + 0.5;
     for system in SYSTEMS {
-        for (locale, (setting, verdict)) in [Locale::En, Locale::Ko, Locale::Pseudo]
+        for (locale, (setting, verdict)) in Locale::SHIPPED
             .into_iter()
+            .chain([Locale::Pseudo])
             .flat_map(|locale| every_note().map(|note| (locale, note)))
         {
             let (ctx, mut app, script) = version_updating(system, locale, UpdateState::Idle);
@@ -18629,7 +18630,7 @@ fn the_sentence_follows_the_setting_the_system_and_the_verdict() {
         .into_iter()
         .chain([(System::Windows, Some(false))]);
     for (system, unasked) in seams {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             for setting in [AutoUpdate::On, AutoUpdate::Off] {
                 for verdict in &verdicts {
                     let case = format!("{system:?} {unasked:?} {locale:?} {setting:?} {verdict:?}");
@@ -18673,7 +18674,7 @@ fn painted_text<'t>(tree: &'t Tree, text: &str) -> &'t TextShape {
 /// same font and colour), with nothing else painted for it.
 #[test]
 fn the_not_automatic_line_is_plain() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let (ctx, mut app, script) = version_updating(System::Macos, locale, UpdateState::Idle);
         script.set_verdict(SelfVerdict::Off(SelfOff::NoTeamEntry));
         let line = app.strings.label("about-update-not-automatic");
@@ -19406,7 +19407,7 @@ fn the_windows_note_is_drawn_under_the_auto_update_group_and_nowhere_else() {
         (System::Linux, Some(false)),
     ];
     for (system, unasked) in cases {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let case = format!("{system:?} {unasked:?} {locale:?}");
             let ctx = themed();
             let mut app = app(system);
@@ -19777,7 +19778,7 @@ fn the_help_title_is_still_the_only_live_node() {
 fn help_opens_with_every_row_closed_and_no_answer_in_the_tree() {
     let cases = SYSTEMS
         .into_iter()
-        .flat_map(|system| [Locale::En, Locale::Ko].map(|locale| (system, locale)));
+        .flat_map(|system| Locale::SHIPPED.map(|locale| (system, locale)));
     for (system, locale) in cases {
         let (ctx, mut app) = on_help(system, locale);
         let tree = pass_of(&ctx, &mut app);
@@ -20155,7 +20156,7 @@ fn every_help_id_is_placed_once_in_the_sections() {
 fn help_shows_its_sections_in_order_in_each_language() {
     let cases = SYSTEMS
         .into_iter()
-        .flat_map(|system| [Locale::En, Locale::Ko].map(|locale| (system, locale)));
+        .flat_map(|system| Locale::SHIPPED.map(|locale| (system, locale)));
     for (system, locale) in cases {
         let (ctx, mut app) = on_help(system, locale);
         let case = (system, locale);
@@ -20353,7 +20354,7 @@ fn help_asks_no_address_and_has_no_link_or_button_below_the_bar() {
 /// area, the wheel reaches the last section.
 #[test]
 fn help_fits_in_every_language_and_scrolls_in_the_pseudo_locale() {
-    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+    for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
         let (ctx, mut app) = on_help(System::Windows, locale);
         let mut tree = open_every_row(&ctx, &mut app);
         for node in &tree.nodes {
@@ -28558,7 +28559,7 @@ fn at_the_minimum_window_size_the_block_of_a_copy_that_cannot_update_is_in_view(
 /// the block (the automatic note's sentence, the longest, and 지금 설치).
 #[test]
 fn at_the_minimum_window_size_the_ready_at_opening_line_is_in_view() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::for_system(locale, System::Windows);
         let shown = ResultShown {
             look: UpdateLook::Newer {
@@ -28629,13 +28630,13 @@ fn newer_shown(install: InstallShown, setup_line: Option<SetupLine>) -> ResultSh
 /// The releases row's name and address in every state that draws the row
 /// (a newer version on macOS and on Windows, Windows' "not installed"
 /// line, the by-hand failure, the last window with a known and an unknown
-/// path), in English and Korean: each is painted once, on one row, uncut.
+/// path), in every shipped language: each is painted once, on one row, uncut.
 /// The widths and the room the row leaves the name are printed, so that a
 /// later wording can be held against the room.
 #[test]
-fn the_releases_row_shows_its_name_and_address_whole_in_english_and_korean() {
+fn the_releases_row_shows_its_name_and_address_whole_in_every_language() {
     let mut failures: Vec<String> = Vec::new();
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let mut states: Vec<(&str, Tree, Option<String>)> = Vec::new();
         let screens = [
             ("S1", System::Macos, InstallShown::Nothing, None, None),
@@ -28944,7 +28945,7 @@ fn only_title_and(tree: &Tree, app: &App, line: &str) {
 /// it.
 #[test]
 fn each_install_state_draws_its_line_button_and_rows() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         for note in NOTES {
             for state in install_states() {
                 let case = format!("{locale:?} {note:?} {state:?}");
@@ -29216,7 +29217,7 @@ fn every_state_has_its_line_button_and_releases_row_under_each_note() {
 #[test]
 fn every_state_names_its_version_after_a_colon() {
     let version = newer_version();
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::for_system(locale, System::Macos);
         for id in info_view::INSTALL_LINE_IDS {
             let text = strings.install_line(id, &version);
@@ -29490,7 +29491,7 @@ fn focus_on_install_moves_to_check_when_the_button_goes() {
 #[test]
 fn every_install_state_fits_in_every_language() {
     let width = tokens::size::WINDOW_WIDTH + 0.5;
-    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+    for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
         for note in NOTES {
             for state in install_states() {
                 let (ctx, mut app, _) = version_under(locale, newer(), state, note);

@@ -320,10 +320,13 @@ mod tests {
             .chain(HELP_IDS)
             .copied()
             .collect();
-        let locales = [Locale::En, Locale::Ko, Locale::Pseudo];
+        let locales: Vec<Locale> = Locale::SHIPPED
+            .into_iter()
+            .chain([Locale::Pseudo])
+            .collect();
         let pairs = systems
             .iter()
-            .flat_map(|&s| locales.map(|locale| (locale, s)));
+            .flat_map(|&s| locales.iter().map(move |&locale| (locale, s)));
         for (locale, system) in pairs {
             let texts = every_text(&Strings::for_system(locale, system));
             let seen: BTreeSet<_> = texts.iter().map(|(id, _)| *id).collect();

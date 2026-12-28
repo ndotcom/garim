@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use proptest::prelude::*;
 
 use super::*;
-use crate::i18n::LanguageChoice;
+use crate::i18n::{LanguageChoice, Locale};
 use crate::test_log::warnings_during;
 use garim_capture::DeviceId;
 
@@ -360,7 +360,7 @@ fn variant_counts() -> [(usize, usize); 13] {
         | BackgroundPicture::UnderwaterWindow => 24,
     };
     let language = |it: LanguageChoice| match it {
-        LanguageChoice::System | LanguageChoice::En | LanguageChoice::Ko => 3,
+        LanguageChoice::System | LanguageChoice::En | LanguageChoice::Ko | LanguageChoice::De => 4,
     };
     let guide = |it: Guide| match it {
         Guide::Pending | Guide::Done => 2,
@@ -471,9 +471,12 @@ fn every_combination() -> Vec<UserSettings> {
 #[test]
 fn every_value_round_trips() {
     // Every combination through the file's text form, in memory: a save
-    // syncs to disk, which for all 81648 takes minutes on macOS.
+    // syncs to disk, which for all of them takes minutes on macOS.
     let all = every_combination();
-    assert_eq!(all.len(), 3 * 6 * 3 * 7 * 4 * 3 * 3 * 3 * 2);
+    assert_eq!(
+        all.len(),
+        3 * 6 * 3 * 7 * 4 * 3 * 3 * ALL_LANGUAGES.len() * 2
+    );
     for settings in all {
         assert_eq!(settings_from(&text_form(&settings)), settings);
     }
@@ -610,6 +613,7 @@ fn file_names_match_the_module_doc() {
         ("face-lost", "blur"),
         ("face-lost", "cover"),
         ("face-lost", "freeze"),
+        ("language", "de"),
         ("language", "en"),
         ("language", "ko"),
         ("language", "system"),
@@ -1006,11 +1010,7 @@ fn the_hold_is_on_exactly_under_the_mask_style() {
 #[test]
 fn language_round_trips_and_an_unknown_value_is_system() {
     let scratch = Scratch::new("language");
-    for language in [
-        LanguageChoice::System,
-        LanguageChoice::En,
-        LanguageChoice::Ko,
-    ] {
+    for language in ALL_LANGUAGES {
         let settings = UserSettings {
             language,
             ..UserSettings::default()
@@ -1018,7 +1018,14 @@ fn language_round_trips_and_an_unknown_value_is_system() {
         save(&scratch.file(), &settings).unwrap();
         assert_eq!(load(&scratch.file()), settings, "{language:?}");
     }
-    for unknown in ["\"fr\"", "\"pseudo\"", "\"EN\"", "3"] {
+    for unknown in [
+        "\"qaa\"",
+        "\"pseudo\"",
+        "\"EN\"",
+        "3",
+        "\"de-DE\"",
+        "\"en-XA\"",
+    ] {
         fs::write(
             scratch.file(),
             format!("language = {unknown}\nmargin = \"snug\"\n"),
@@ -1031,17 +1038,52 @@ fn language_round_trips_and_an_unknown_value_is_system() {
     }
 }
 
+/// A language this version does not know reads as `system`, and the next
+/// [`super::save`] writes `system` back; the one-key writes
+/// ([`save_guide_done`], [`save_update_tried`]) leave the unknown value as
+/// it is, as the module doc says.
+#[test]
+fn an_unknown_language_is_written_back_as_system_by_a_save() {
+    let scratch = Scratch::new("language-unknown");
+    let unknown = "language = \"qaa\"\n";
+    fs::write(scratch.file(), unknown).unwrap();
+    let settings = load(&scratch.file());
+    assert_eq!(settings.language, LanguageChoice::System);
+    save(&scratch.file(), &settings).unwrap();
+    let text = fs::read_to_string(scratch.file()).unwrap();
+    assert!(text.contains("language = \"system\""), "{text}");
+    assert!(!text.contains("qaa"), "{text}");
+    fs::write(scratch.file(), unknown).unwrap();
+    save_guide_done(&scratch.file()).unwrap();
+    let version = crate::updater::Version::parse("0.2.0").unwrap();
+    save_update_tried(&scratch.file(), &version).unwrap();
+    let text = fs::read_to_string(scratch.file()).unwrap();
+    assert!(text.contains("language = \"qaa\""), "{text}");
+}
+
+/// The stored values are `System` and then each shipped language, in the
+/// Language select's order, each stored by its tag.
+#[test]
+fn the_languages_are_system_then_the_shipped_ones() {
+    let shipped = Locale::SHIPPED.map(LanguageChoice::fixed);
+    let mut expected = vec![Some(LanguageChoice::System)];
+    expected.extend(shipped);
+    let all: Vec<Option<LanguageChoice>> = ALL_LANGUAGES.into_iter().map(Some).collect();
+    assert_eq!(all, expected);
+    assert_eq!(language_name(LanguageChoice::System), "system");
+    for locale in Locale::SHIPPED {
+        let choice = LanguageChoice::fixed(locale).unwrap();
+        assert_eq!(language_name(choice), locale.tag());
+    }
+}
+
 /// The language takes effect at the next start only: the running loop's
 /// settings do not depend on it.
 #[test]
 fn the_language_is_not_a_pipeline_setting() {
     for picture in [true, false] {
         let base = all_changed().pipeline(picture);
-        for language in [
-            LanguageChoice::System,
-            LanguageChoice::En,
-            LanguageChoice::Ko,
-        ] {
+        for language in ALL_LANGUAGES {
             let settings = UserSettings {
                 language,
                 ..all_changed()

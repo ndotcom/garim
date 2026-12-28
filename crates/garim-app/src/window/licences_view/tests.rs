@@ -471,7 +471,7 @@ fn the_translated_licence_lines_name_their_identifiers() {
         ("fluent-pseudo", &["Apache-2.0", "MIT"]),
         ("backgrounds", &["GPL-3.0-or-later"]),
     ];
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         for (key, identifiers) in named {
             let line = licence_text(entry(key), &strings);
@@ -602,7 +602,7 @@ fn licence_text(entry: &Entry, strings: &Strings) -> String {
 #[test]
 fn each_entry_shows_its_name_licence_and_attribution() {
     for system in [System::Macos, System::Windows, System::Linux] {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let (tree, strings) = drawn(system, locale);
             let case = format!("{system:?} {locale:?}");
             let mut above = f32::NEG_INFINITY;
@@ -633,7 +633,7 @@ fn each_entry_shows_its_name_licence_and_attribution() {
 /// the copyright line, all above the list's heading.
 #[test]
 fn the_notice_shows_its_two_strings_and_the_copyright_line() {
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let (tree, strings) = drawn(System::Macos, locale);
         let texts = [
             strings.label("licences-notice-terms"),
@@ -662,8 +662,8 @@ fn the_notice_shows_its_two_strings_and_the_copyright_line() {
 /// name) and a licence line in words carry none. In English nothing is
 /// tagged.
 #[test]
-fn the_english_and_korean_text_nodes_carry_their_language() {
-    for locale in [Locale::Ko, Locale::Pseudo, Locale::En] {
+fn the_english_and_korean_text_nodes_carry_their_language_in_every_window() {
+    for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
         let (tree, strings) = drawn(System::Windows, locale);
         let tag = (locale != Locale::En).then_some("en");
         for entry in entries(System::Windows) {
@@ -693,7 +693,7 @@ fn the_english_and_korean_text_nodes_carry_their_language() {
 #[test]
 fn the_licence_screen_has_a_link_to_the_full_text_under_the_notice() {
     use crate::window::icons::{self, Icon};
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let (tree, strings) = drawn(System::Macos, locale);
         let name = strings.label("licences-full-text-link");
         let links: Vec<&Node> = tree

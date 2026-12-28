@@ -103,6 +103,7 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     LANGUAGES[0].label_id,
     LANGUAGES[1].label_id,
     LANGUAGES[2].label_id,
+    LANGUAGES[3].label_id,
     LANGUAGE_NOTE_ID,
     AUTO_UPDATE_ID,
     AUTO_UPDATES[0].label_id,
@@ -220,14 +221,20 @@ const LANGUAGES: &[Choice<LanguageChoice>] = &[
         detail_id: None,
     },
     Choice {
+        value: LanguageChoice::De,
+        label_id: Locale::De.endonym_id(),
+        asks_first: false,
+        detail_id: None,
+    },
+    Choice {
         value: LanguageChoice::En,
-        label_id: "language-name-en",
+        label_id: Locale::En.endonym_id(),
         asks_first: false,
         detail_id: None,
     },
     Choice {
         value: LanguageChoice::Ko,
-        label_id: "language-name-ko",
+        label_id: Locale::Ko.endonym_id(),
         asks_first: false,
         detail_id: None,
     },
@@ -719,11 +726,10 @@ fn language_rows(
 /// the window's: each language is named in itself, and 시스템 언어 따르기
 /// is in the window's language.
 fn written_in(choice: LanguageChoice, window: Locale) -> Option<&'static str> {
-    match choice {
-        LanguageChoice::System => None,
-        LanguageChoice::En => (window != Locale::En).then_some("en"),
-        LanguageChoice::Ko => (window != Locale::Ko).then_some("ko"),
-    }
+    choice
+        .locale()
+        .filter(|locale| *locale != window)
+        .map(Locale::tag)
 }
 
 /// The language group's heading (`.list-header`'s padding and style): the

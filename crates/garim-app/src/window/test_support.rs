@@ -20,6 +20,20 @@ pub(crate) fn themed() -> egui::Context {
     ctx
 }
 
+/// The width `galley`'s text takes laid out whole on one row, in its own
+/// font and size, uncut: for failure messages that say by how much a text
+/// misses its place (what a translator needs to shorten it). Not for a
+/// test's condition.
+pub(crate) fn whole_width(galley: &egui::Galley) -> f32 {
+    let ctx = themed();
+    // One pass makes the fonts; its textures are not needed.
+    let mut output = ctx.run_ui(RawInput::default(), |_| {});
+    output.textures_delta.clear();
+    let mut job = (*galley.job).clone();
+    job.wrap = egui::text::TextWrapping::default();
+    ctx.fonts_mut(|fonts| fonts.layout_job(job)).rect.width()
+}
+
 /// What one pass produced.
 pub(crate) struct Tree {
     pub(crate) nodes: Vec<Node>,

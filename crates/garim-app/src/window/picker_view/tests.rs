@@ -414,7 +414,7 @@ fn no_default_backgrounds_stem_name_or_licence_line_says_how_it_was_made() {
         .iter()
         .map(|picture| picture.name().to_owned())
         .collect();
-    for locale in [Locale::En, Locale::Ko] {
+    for locale in Locale::SHIPPED {
         let strings = Strings::new(locale);
         let ids = PICTURE_IDS
             .iter()

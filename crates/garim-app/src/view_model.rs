@@ -8870,16 +8870,21 @@ mod tests {
     }
 
     /// The byte and side limits the refusal sentences name are the
-    /// reader's own (`MAX_BYTES` as MB, `MAX_SIDE`), in both languages.
+    /// reader's own (`MAX_BYTES` as MB, `MAX_SIDE`), in every shipped
+    /// language. The size is compared on the sentence with its whitespace
+    /// removed, so a language may write a space or a no-break space between
+    /// the number and the unit (German writes „15 MB“, English "15MB").
     #[test]
     fn the_refusal_sentences_name_the_readers_limits() {
         use crate::i18n::{Locale, Strings};
         let megabytes = format!("{}MB", crate::own_cover::MAX_BYTES / (1024 * 1024));
         let side = crate::own_cover::MAX_SIDE.to_string();
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let strings = Strings::new(locale);
             let large = strings.label("state-strip-own-too-large");
-            assert!(large.contains(&megabytes), "{locale:?}: {large}");
+            // `char::is_whitespace` covers U+00A0 and U+202F too.
+            let packed: String = large.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(packed.contains(&megabytes), "{locale:?}: {large}");
             let wide = strings.label("state-strip-own-too-wide");
             assert!(wide.contains(&side), "{locale:?}: {wide}");
         }
