@@ -22,7 +22,9 @@ public enum SleepCheck {
 /// compared with the one before. The baseline is taken once, when the sink
 /// is created, and is never reset when a session begins: a session that
 /// begins after wake may otherwise take a frame queued before sleep as
-/// fresh. After a long idle the first sample may be dropped once.
+/// fresh. After a sleep since the last completed request, the first
+/// delivered sample is dropped, and any further one before the next empty
+/// answer.
 public struct SleepWatch {
     private var last: UInt64
 

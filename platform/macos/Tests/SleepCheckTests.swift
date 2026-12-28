@@ -72,6 +72,15 @@ final class SleepCheckTests: XCTestCase {
             "queued after wake")
     }
 
+    func test_a_later_empty_answer_ends_a_drain_begun_by_an_empty_answer() {
+        var gate = AfterSleepGate(offset: 1_000_000_000)
+        XCTAssertFalse(gate.drops(at: 6_000_000_000, frameInterval: interval, delivered: false))
+        XCTAssertFalse(gate.drops(at: 6_000_000_010, frameInterval: interval, delivered: false))
+        XCTAssertFalse(
+            gate.drops(at: 6_000_000_020, frameInterval: interval, delivered: true),
+            "queued after wake")
+    }
+
     func test_a_second_sleep_on_an_empty_answer_keeps_the_drain() {
         var gate = AfterSleepGate(offset: 1_000_000_000)
         XCTAssertTrue(gate.drops(at: 6_000_000_000, frameInterval: interval, delivered: true))
