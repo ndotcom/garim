@@ -432,14 +432,14 @@ Test-Case 'a_relative_out_lands_under_the_current_location' {
     Assert-True (Test-Path -LiteralPath (Join-Path $here 'relative out.iss.inc')) 'the include file under the current location'
 }
 
-Test-Case 'the_real_fluent_files_produce_twenty_six_messages_each' {
+Test-Case 'the_real_fluent_files_produce_every_message' {
     $include = Get-InstallerMessagesInclude (Join-Path $repository 'i18n')
     $lines = @($include -split '\r?\n')
     Assert-True ($lines -contains '[CustomMessages]') 'a [CustomMessages] section'
     foreach ($language in 'en', 'ko') {
         # Names may hold digits (NeedsX64).
         $own = @($lines | Where-Object { $_ -match "^$language\.[A-Za-z0-9]+=\S" })
-        Assert-Equal 26 $own.Count "$language messages"
+        Assert-Equal $InstallerMessageNames.Count $own.Count "$language messages"
         foreach ($name in 'InUseNamed', 'InUseNamedMore') {
             Assert-True (@($own | Where-Object { $_ -match "^$language\.$name=[^%]*%1[^%]*$" }).Count -eq 1) "$language.$name holds one %1"
         }
@@ -1762,7 +1762,10 @@ Test-Case 'setup_contacts_one_address_only' {
     # uninstall entry (URLInfoAbout), which Windows' lists of installed
     # programs read, and never opens it itself
     # (setup_names_its_publisher_and_copyright_holder holds its value).
-    $addresses = @($lines | Where-Object { $_ -cne 'AppPublisherURL=https://netwalk.me' } | ForEach-Object { [regex]::Matches($_, '(?i)https?://[^''"\s]*') } | ForEach-Object { $_.Value } | Sort-Object -Unique)
+    # PrivacyAddress is no request either: the page shows it as text, and
+    # nothing opens it (the_page_says_garims_sentences_in_order holds where
+    # it points).
+    $addresses = @($lines | Where-Object { $_ -cne 'AppPublisherURL=https://netwalk.me' -and -not $_.StartsWith('#define PrivacyAddress "') } | ForEach-Object { [regex]::Matches($_, '(?i)https?://[^''"\s]*') } | ForEach-Object { $_.Value } | Sort-Object -Unique)
     Assert-Equal 'https://aka.ms/vc14/vc_redist.arm64.exe|https://aka.ms/vc14/vc_redist.x64.exe' ($addresses -join '|') 'addresses'
     Assert-Equal 1 @($lines | Where-Object { $_.Contains('CreateDownloadPage') }).Count 'CreateDownloadPage'
     $adds = @($lines | Where-Object { $_ -match '\.Add\(' })
@@ -2007,8 +2010,8 @@ Test-Case 'the_press_always_leaves_the_page_usable' {
 Test-Case 'the_runtime_page_is_offered_only_in_a_window' {
     $lines = Get-IssLines
     $wizard = Get-IssFunction $lines 'procedure InitializeWizard;'
-    Assert-Equal 'if WizardSilent then|Exit;|if RuntimePageWanted then|CreateRuntimePage;|end;' `
-        ($wizard[($wizard.Count - 5)..($wizard.Count - 1)] -join '|') 'InitializeWizard ends with the silent short-cut, then the page'
+    Assert-Equal 'if WizardSilent then|Exit;|CreateDoesPage;|if RuntimePageWanted then|CreateRuntimePage;|end;' `
+        ($wizard[($wizard.Count - 6)..($wizard.Count - 1)] -join '|') 'InitializeWizard ends with the silent short-cut, then the pages'
     # Offered only when the runtime is the one reason among the refusals
     # that do not wait.
     $wanted = Get-IssFunction $lines 'function RuntimePageWanted: Boolean;'
@@ -2017,6 +2020,80 @@ Test-Case 'the_runtime_page_is_offered_only_in_a_window' {
     Assert-Equal 'InitializeWizard' ((Get-FunctionsWith $lines '\bCreateRuntimePage;') -join ',') 'the page is made only there'
     Assert-True (@($lines | Where-Object { $_.Trim() -ceq 'if IsDowngrade(Installed) then begin' }).Count -eq 1) 'Refusal asks the same downgrade check'
     Assert-True (@($lines | Where-Object { $_.Trim() -ceq 'Result := Refusal(RefusalToken, False);' }).Count -eq 1) 'PrepareToInstall checks everything, loudly'
+}
+
+Test-Case 'the_page_says_garims_sentences_in_order' {
+    $lines = Get-IssLines
+    $text = Get-IssFunction $lines 'function DoesText(const NewLine: String): String;'
+    $names = @($text | ForEach-Object { [regex]::Matches($_, "CustomMessage\('([A-Za-z]+)'\)") } | ForEach-Object { $_.Groups[1].Value })
+    Assert-Equal 'DoesFiles|DoesCamera|DoesRemove|DoesUpdate|DoesPrivacy' ($names -join '|') 'the sentences of DoesText'
+    Assert-Equal "'{#PrivacyAddress}';|end;" ($text[($text.Count - 2)..($text.Count - 1)] -join '|') 'DoesText ends with the address'
+    $defines = @($lines | ForEach-Object { [regex]::Match($_.Trim(), '^#define PrivacyAddress "([^"]+)"$') } | Where-Object { $_.Success })
+    Assert-Equal 1 $defines.Count 'one PrivacyAddress'
+    Assert-Equal 'https://github.com/ndotcom/garim/blob/main/docs/privacy.md' $defines[0].Groups[1].Value 'PrivacyAddress'
+    Assert-True (Test-Path -LiteralPath (Join-Path $repository 'docs\privacy.md') -PathType Leaf) 'docs/privacy.md exists'
+}
+
+Test-Case 'the_privacy_address_is_shown_and_never_opened' {
+    # The address reaches the script's code in one place, the page's text;
+    # no other line can hand it to anything that opens it.
+    $lines = Get-IssLines
+    $uses = @($lines | Where-Object { $_.Contains('{#PrivacyAddress}') } | ForEach-Object { $_.Trim() })
+    Assert-Equal "'{#PrivacyAddress}';" ($uses -join '|') 'the lines that use PrivacyAddress'
+    $text = Get-IssFunction $lines 'function DoesText(const NewLine: String): String;'
+    Assert-True ($text -ccontains $uses[0]) 'the one use is a line of DoesText'
+}
+
+Test-Case 'the_page_wraps_and_scrolls' {
+    $page = Get-IssFunction (Get-IssLines) 'procedure CreateDoesPage;'
+    foreach ($needed in 'Memo.WordWrap := True;', 'Memo.ScrollBars := ssVertical;', 'Memo.ReadOnly := True;') {
+        Assert-True ($page -ccontains $needed) "CreateDoesPage lacks: $needed"
+    }
+    Assert-Equal 1 @($page | Where-Object { $_.StartsWith('DoesPage := CreateCustomPage(wpWelcome,') }).Count 'the page follows wpWelcome'
+}
+
+Test-Case 'the_page_text_can_take_the_focus' {
+    # Inno Setup's own licence and memo pages keep their memos focusable,
+    # so a keyboard scrolls the text and a screen reader reads it.
+    $page = Get-IssFunction (Get-IssLines) 'procedure CreateDoesPage;'
+    Assert-Equal 0 @($page | Where-Object { $_ -match 'TabStop' }).Count 'a TabStop line in CreateDoesPage'
+}
+
+Test-Case 'the_runtime_page_follows_the_page' {
+    $page = Get-IssFunction (Get-IssLines) 'procedure CreateRuntimePage;'
+    Assert-Equal 1 @($page | Where-Object { $_.Contains('CreateCustomPage(DoesPage.ID,') }).Count 'the runtime page after DoesPage'
+    Assert-Equal 0 @($page | Where-Object { $_.Contains('CreateCustomPage(wpWelcome') }).Count 'the runtime page after wpWelcome'
+}
+
+Test-Case 'install_is_captioned_only_on_the_last_page' {
+    $changed = Get-IssFunction (Get-IssLines) 'procedure CurPageChanged(CurPageID: Integer);'
+    $silent = [Array]::IndexOf($changed, 'if WizardSilent then')
+    $condition = @(for ($i = 0; $i -lt $changed.Count; $i++) {
+        if ($changed[$i] -ceq 'if (DoesPage <> nil) and (CurPageID = DoesPage.ID) and (RuntimePage = nil) then') { $i }
+    })
+    Assert-Equal 1 $condition.Count 'the condition line once'
+    Assert-True ($silent -gt 0 -and $condition[0] -gt $silent) 'the condition after the silent short-cut'
+    Assert-Equal 'WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);' $changed[$condition[0] + 1] 'the caption under the condition'
+}
+
+Test-Case 'back_is_set_only_by_the_runtime_page' {
+    # Back is off while the runtime page is busy and on otherwise; no other
+    # page touches it, so Inno Setup's own handling holds there.
+    $lines = Get-IssLines
+    $sets = @($lines | Where-Object { $_.Contains('BackButton.Enabled') } | ForEach-Object { $_.Trim() })
+    Assert-Equal 'WizardForm.BackButton.Enabled := not RuntimeBusy;' ($sets -join '|') 'the lines that set Back'
+    $apply = Get-IssFunction $lines 'procedure ApplyRuntimePageState;'
+    Assert-True ($apply -ccontains $sets[0]) 'the one line is in ApplyRuntimePageState'
+}
+
+Test-Case 'the_ready_page_stays_off' {
+    # With the Ready page off, Next on the last page starts the installation,
+    # which the captioning above relies on.
+    $section = Get-IssSection (Get-IssLines) '[Setup]'
+    $setup = @($section | Where-Object { $_.Depth -eq 0 } | ForEach-Object { $_.Text })
+    foreach ($line in 'DisableReadyPage=yes', 'DisableWelcomePage=yes', 'DisableDirPage=yes', 'DisableProgramGroupPage=yes') {
+        Assert-Equal 1 @($setup | Where-Object { $_ -ceq $line }).Count $line
+    }
 }
 
 Test-Case 'the_command_line_is_read_only_where_it_must_be' {
@@ -2398,11 +2475,13 @@ Test-Case 'the_gating_tests_fetch_nothing_from_the_internet' {
     $fetchers = @(('Invoke-' + 'WebRequest'), ('Invoke-' + 'RestMethod'), ('Start-' + 'BitsTransfer'), ('cu' + 'rl'), ('Web' + 'Client'))
     # The loopback listener; the two permalinks, named for comparison; a
     # reserved name that never resolves (RFC 2606), given to package.ps1 as
-    # the source address; the usage text's placeholder; and the publisher's
+    # the source address; the usage text's placeholder; the publisher's
     # address, named for comparison with garim.iss's AppPublisherURL (Setup
-    # stores it in the uninstall entry; nothing requests it).
+    # stores it in the uninstall entry; nothing requests it); and the
+    # privacy statement's address, named for comparison with garim.iss's
+    # PrivacyAddress (Setup shows it as text; nothing requests it).
     $allowed = @('https://aka.ms/vc14/vc_redist.x64.exe', 'https://aka.ms/vc14/vc_redist.arm64.exe', 'https://example.invalid/garim', 'https://...',
-        'https://netwalk.me')
+        'https://netwalk.me', 'https://github.com/ndotcom/garim/blob/main/docs/privacy.md')
     # The rule itself: a foreign address beside an allowed one, joined as
     # an expected list would be, is found and nothing else is; an allowed
     # address with more after it is foreign. The foreign name is joined so
@@ -2426,13 +2505,20 @@ Test-Case 'the_gating_tests_fetch_nothing_from_the_internet' {
 }
 
 Test-Case 'the_address_control_is_created_in_one_place' {
+    # Every control the script creates, so that none that could carry or
+    # open an address appears unnoticed. The memo is the read-only text of
+    # the page that says what Setup does: it shows the privacy statement's
+    # address and opens nothing.
     $lines = Get-IssLines
     $creations = @($lines | Where-Object { $_ -match '\.Create\(' } | ForEach-Object { $_.Trim() })
-    Assert-Equal 'Result := TNewEdit.Create(WizardForm);|Result := TNewStaticText.Create(WizardForm);|RuntimeButton := TNewButton.Create(WizardForm);' `
-        ($creations -join '|') 'controls created'
+    Assert-Equal ('Result := TNewEdit.Create(WizardForm);|Result := TNewStaticText.Create(WizardForm);|RuntimeButton := TNewButton.Create(WizardForm);|' +
+        'Memo := TNewMemo.Create(WizardForm);') ($creations -join '|') 'controls created'
     $edit = Get-IssFunction $lines 'function NewAddressEdit(Parent: TWinControl): TNewEdit;'
     Assert-True ($edit -contains 'Result.Text := RuntimeAddress;') 'the address box holds the constant'
     Assert-True ($edit -contains 'Result.ReadOnly := True;') 'the address box is read-only'
+    $memo = Get-IssFunction $lines 'procedure CreateDoesPage;'
+    Assert-True ($memo -ccontains 'Memo.Text := DoesText(#13#10);') "the memo holds the page's text"
+    Assert-True ($memo -ccontains 'Memo.ReadOnly := True;') 'the memo is read-only'
 }
 
 Test-Case 'no_program_is_closed_or_shut_down' {

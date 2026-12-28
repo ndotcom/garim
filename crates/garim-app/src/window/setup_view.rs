@@ -1475,7 +1475,7 @@ mod tests {
             Rect::from_min_size(Pos2::ZERO, vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT));
         assert_eq!(screen.size(), vec2(420.0, 588.0));
         for system in [System::Macos, System::Windows, System::Linux] {
-            for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+            for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
                 let strings = Strings::for_system(locale, system);
                 for screen in every_screen() {
                     assert_fits(&strings, screen, first_shown(screen.2));
@@ -1491,7 +1491,7 @@ mod tests {
         let layout = SettingsLayout::SequoiaOrLater;
         let ids = [Some(REOPEN_TITLE_ID), Some(REOPEN_BODY_ID), Some(QUIT_ID)];
         for system in [System::Macos, System::Windows, System::Linux] {
-            for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+            for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
                 let strings = Strings::for_system(locale, system);
                 let screen = (STILL_MISSING, Some((1, 2)), layout, ids);
                 assert_fits(&strings, screen, StillMissingStep::Reopen);
@@ -1807,7 +1807,7 @@ mod tests {
         let window =
             Rect::from_min_size(Pos2::ZERO, vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT));
         for system in [System::Macos, System::Windows, System::Linux] {
-            for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+            for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
                 let strings = Strings::for_system(locale, system);
                 for (step, progress, layout, [title, ..]) in every_screen() {
                     let Some(title) = title else { continue };

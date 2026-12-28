@@ -37,7 +37,9 @@ and what it does about Microsoft's C++ runtime, which the official
 
 Chosen option: "Inno Setup", decided by the maintainer on 2026-12-08
 ("inno셋업인가 그걸로 바꿔 인스톨러는"), with the wizard cut to progress and
-finish. Decided by the maintainer: the engine, that no Microsoft runtime
+finish. [2026-12-28: a run with a window now begins with one page of
+Garim's own that says what Setup does before anything is installed; the
+amendment of that day, below.] Decided by the maintainer: the engine, that no Microsoft runtime
 is shipped, and (2026-12-08, asked by them) that Setup may fetch
 Microsoft's runtime from Microsoft on the user's press (ADR-0010's
 amendment of that day). Accepted by the coordinator on 2026-12-08 under
@@ -212,7 +214,10 @@ signing. What the installer does:
   refused all the same, since it asks for closing; `/RESTARTAPPLICATIONS`
   cannot turn closing on and is not refused. A refusal offers no retry
   inside the run: the page shows the sentence and Cancel, and Setup is
-  run again (exit 7 in an interactive run too). A refused uninstall exits
+  run again (exit 7 in an interactive run too). [2026-12-28: since the
+  page of that day stands before it, a refused Preparing page has Back
+  too: Back returns to that page and Install checks again; Cancel there
+  still ends with exit 7 and no question.] A refused uninstall exits
   1, which is also the engine's code for "No" at its confirmation, and
   shows its message only when it is not silent (Windows' quiet uninstall
   command is `/SILENT` without `/SUPPRESSMSGBOXES`; a box there would
@@ -387,3 +392,74 @@ in both views; the linker version. Relates to ADR-0003, ADR-0009, ADR-0010
 10 build 19044 (21H2, which is also LTSC 2021, supported by Microsoft
 until 2027; 22H2 is 19045), stated as untested on Windows 10; build 22000
 on ARM.
+
+## Amendment, 2026-12-28: Setup says what it does before it installs (#1043)
+
+Decided by the coordinator on the maintainer's word of 2026-12-28 to have
+the Windows files signed through SignPath Foundation (prepare now, apply
+after 0.1.0); wording to be reviewed by the maintainer. SignPath's
+conditions (https://signpath.org/terms, read that day) ask that software
+"must not modify the user's system configuration without proper
+warnings"; Garim's Setup registers a camera for every user and showed no
+page that said so (the Ready page's memo was empty).
+
+A run with a window shows ONE page of Garim's own first, on a first
+install and on an upgrade by hand alike: a title, a subtitle and a
+read-only box that wraps and scrolls, holding five paragraphs from
+`i18n/*/installer.ftl` (`installer-does-*`): what is installed and where
+(Program Files, the Start menu, for every user); that the camera "Garim
+Camera" is registered for every user; where it is removed (Windows'
+Settings > Apps; Garim's settings folder is kept); the update check and
+download (with automatic updates on, which is how it starts out: shortly
+after a start and about once a day; a newer version is downloaded and,
+after Garim says so in its window, its Setup started; Windows then asks);
+what those requests carry (nothing about the user or the computer beyond
+what any request carries: GitHub sees the network address, and a download
+shows that the copy is not the newest) and where it is switched off; and
+the privacy statement's address as plain text (not a link: Inno opens a
+link elevated when Setup was started elevated, `Setup.SpawnClient.pas`
+L180-183 at is-6_7_1). The page's button is Install, or Next when the
+runtime page follows; it has no Back. The runtime page gains Back, which
+is off, with Install and Cancel, while Microsoft's installer runs. No
+Inno message carries any of the text, so it does not depend on which
+`.isl` exists for a language. A silent run (`/SILENT`, `/VERYSILENT`, and
+the Setup that Garim's own update starts) shows no page and waits for
+nothing.
+
+No installation option switches the update check off: the page says what
+is requested and that Settings > Automatic updates switches it off.
+SignPath's condition on software that "collects user data and transfers
+it to systems not specified by the user" (a policy shown during
+installation and an installation option) is read as not triggered:
+Garim's requests carry no identifier and no user data; the question is
+put to SignPath with the application. If an option is required, it is a
+second change (a box that makes the app write its own setting as the
+user who started Setup, or a machine-wide default the app reads; Setup
+writing the per-user settings file itself is not an option).
+
+Considered: the Ready page's memo (it does not wrap:
+`Setup.WizardForm.dfm` L541-544); `InfoBeforeFile` (a file per language
+outside the Fluent route); a checkbox for the update check (above).
+Precedent (the Windows lane's reading at pinned commits, in its plan and
+design notes): optional changes get described checkboxes (VS Code, Vim,
+OpenSC, Git for Windows, Rainmeter); required ones are mostly said
+nowhere (OBS registers its camera unannounced); one script says a
+required system change in sentences before installing
+(nrodear/StaticCodeAnalyser `installer/StaticCodeAnalyserSetup.iss` at
+e851eeb7, L246-260); two installers of self-updating programs offer the
+update switch in Setup (secblitz/Secblitz `installer/setup.iss` at
+0b4dc7ed, L106; CoPrime69/ShiftDrop `installer/ShiftDrop.iss` at
+10a584b8, L102) and Git for Windows makes it a component.
+
+Seen in the Windows lane's guest (Windows 11 ARM64, CI's ARM64 Setup of
+eedb4274, 2026-12-28): the page first, in English and Korean, light and
+dark, at 100 % and 125 %: five paragraphs wrapped, nothing cut, no
+scrolling needed; Install installs; a windowed upgrade shows it again;
+`/SILENT` shows progress only and `/VERYSILENT` nothing, 0.4 s from the
+command line to copying; a refusal with Back and Cancel as above; with
+the runtime missing: Next, the runtime page with Back, the download and
+Microsoft's installer with every button off, then Install. Limits: the
+box breaks Korean lines between any two syllables (Windows' edit
+control), so some lines break inside a word; 150 % scaling, a consent
+prompt (Setup was started elevated), the x64 Setup on a device and
+Windows 10 were not seen.

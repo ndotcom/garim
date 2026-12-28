@@ -1477,7 +1477,7 @@ theme the band is black on the layer's #16171b.
 | 영상에서 얼굴을 못 찾을 때 | Four options, each with a description under its name (the maintainer's names and sentences, 2026-12-14; accepted Korean text; English drafts): 영상 전체를 흐리게 하기 (default): "얼굴을 찾을 수 없으면 전체를 강하게 흐리게 만들어요." / 영상을 끄기: "얼굴을 찾을 수 없으면 영상 통째로 검은색으로 바꿔요." (a solid black frame; it has no rows under it) / 마지막 장면에서 멈추기: "너무 옆을 보는 등 얼굴 가리기가 안 되는 상황일 때는 얼굴이 마지막으로 가려졌던 장면으로 잠시 멈춰요." (their sentence alone; it does not state the option's limit: ADR-0004) / 그대로 보여주기: "얼굴을 찾을 수 없어도 지금 영상 그대로 나가요." Choosing 그대로 보여주기 asks first (7.0), and the confirmation keeps its own explicit text. No note stands under the group (two were removed on the maintainer's word of 2026-12-14: "잠깐 놓친 정도면 계속 가려 둬요." and "마스크는 하관을 가려 줘요."), except, while covering is 비활성: "가리는 방식이 비활성인 동안에는 쓰이지 않아요" (kept; their "응"). The names until 2026-12-14 were 화면 전체를 강하게 흐리기, 화면 전체를 가리기 and 마지막 화면에서 멈추기. |
 | 가리는 범위 | 넉넉하게 (default) / 딱 맞게 / 아주 넉넉하게 |
 | 성능 | 자동 (default) / 배터리 절약 / 고화질 |
-| Language (the group's title is the English word in every window language, with a globe mark before it: the maintainer's choice of 2026-12-14; a select, see "The select" under this table) | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language: "English", "한국어". The pseudo locale is never listed. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
+| Language (the group's title is the English word in every window language, with a globe mark before it: the maintainer's choice of 2026-12-14; a select, see "The select" under this table) | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language, in the code-point order of those names: "Deutsch", "English", "한국어" (the shipped languages are the directories under `i18n/`; since 2026-12-29, #1052; entered by the coordinator; wording to be reviewed by the maintainer). The pseudo locale is never listed. The stored value is the language's tag; a value that is not a shipped language reads as the system's choice. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
 | 가림을 트레이에 계속 두기 | off (default): Garim starts when an app reads Garim Camera and quits 30 s after the last one leaves, unless the user started it or opened its window. On: Garim starts at login and stays; registered only once Garim Camera is installed (ADR-0012) |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
 | 자동 업데이트 (macOS and Windows; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS and, in a release build that runs from its installed place, on Windows; on Linux it has none. On Windows, in a release build that runs from its installed place, the row carries one sentence, drawn as the settings list's note: "가림이 새 버전을 스스로 받아요. 창을 열면 알려 드린 뒤 Windows에 설치를 요청해요." / "Garim downloads new versions by itself. When you open its window it says so, then asks Windows to install." (id `settings-auto-update-windows`; a draft), and what follows is in 4.5. (Entered by the coordinator on 2026-12-13; the Windows part on 2026-12-21; wording to be reviewed by the maintainer.) |
@@ -2097,6 +2097,29 @@ fixed value as the camera select's guard in 7.)
 
 - The UI follows the system language; locale negotiation picks the best
   match and falls back to English. No language question in first run.
+  The negotiation is over the shipped languages in the order the system
+  lists the user's languages: a region the shipped language does not
+  name still matches it (a Latin-American Spanish system gets `es`), and
+  a language shipped for one region only serves the others (`pt-PT` gets
+  `pt-BR`), which is the pinned negotiation library's own result
+  (#1052 and the slices after it). (Entered by the coordinator on
+  2026-12-29; wording to be reviewed by the maintainer.)
+- English and Korean are written by the maintainer. Every other
+  language is a machine-made translation that no native speaker has
+  read: each of its files says so in its first line, and the README
+  says so (the maintainer, 2026-12-28: more languages, made that way;
+  the method and what it found: `docs/roadmap.md`, 2026-12-29). Such a
+  language quotes a system's own label only where that label was read
+  at the system's own strings in that language; elsewhere its sentence
+  describes the place. Its words for covering, for finding a face and
+  for the mask are held by per-language lists of forbidden word stems
+  (never a word for hiding, anonymity, recognition or protective
+  equipment). A language's window may be ahead of the macOS camera
+  prompt and of the Windows Setup in that language: the prompt needs
+  the bundle's localisation and Setup offers a language only where the
+  pinned Inno Setup ships an official file for it (German, French,
+  Spanish, Brazilian Portuguese, Polish, Turkish, Russian, Ukrainian
+  and Japanese of the planned ones; Setup is English for the others).
 - All strings live in Fluent files, `i18n/<locale>/*.ftl`, with `en` as
   source and fallback. No literal UI text or string concatenation in code.
   "Garim Camera" is not translated, and neither is the name the system

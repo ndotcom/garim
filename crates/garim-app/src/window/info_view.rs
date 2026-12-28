@@ -2363,8 +2363,9 @@ mod tests {
     /// shipped locale, the pseudo one, and for a text long enough to wrap.
     #[test]
     fn the_header_is_laid_out_as_the_stock_label_was() {
-        let mut texts: Vec<String> = [Locale::En, Locale::Ko, Locale::Pseudo]
+        let mut texts: Vec<String> = Locale::SHIPPED
             .into_iter()
+            .chain([Locale::Pseudo])
             .map(|locale| Strings::for_system(locale, System::Macos).label("licences-heading"))
             .collect();
         texts.push(texts[0].repeat(8));

@@ -35,48 +35,66 @@ pub(crate) const UPDATE_NEWER_ID: &str = "about-update-newer";
 /// the listed parts' texts are. The one message that takes `$address`.
 pub(crate) const LICENCES_NOTICE_TEXTS_ID: &str = "licences-notice-texts";
 
-const EN_STATE: &str = include_str!("../../../i18n/en/state.ftl");
-const KO_STATE: &str = include_str!("../../../i18n/ko/state.ftl");
-const EN_START: &str = include_str!("../../../i18n/en/start.ftl");
-const KO_START: &str = include_str!("../../../i18n/ko/start.ftl");
-const EN_WINDOW: &str = include_str!("../../../i18n/en/window.ftl");
-const KO_WINDOW: &str = include_str!("../../../i18n/ko/window.ftl");
-const EN_TRAY: &str = include_str!("../../../i18n/en/tray.ftl");
-const KO_TRAY: &str = include_str!("../../../i18n/ko/tray.ftl");
-const EN_CONTROLS: &str = include_str!("../../../i18n/en/controls.ftl");
-const KO_CONTROLS: &str = include_str!("../../../i18n/ko/controls.ftl");
-const EN_SETTINGS: &str = include_str!("../../../i18n/en/settings.ftl");
-const KO_SETTINGS: &str = include_str!("../../../i18n/ko/settings.ftl");
-const EN_ABOUT: &str = include_str!("../../../i18n/en/about.ftl");
-const KO_ABOUT: &str = include_str!("../../../i18n/ko/about.ftl");
-const EN_SETUP: &str = include_str!("../../../i18n/en/setup.ftl");
-const KO_SETUP: &str = include_str!("../../../i18n/ko/setup.ftl");
-const EN_HELP: &str = include_str!("../../../i18n/en/help.ftl");
-const KO_HELP: &str = include_str!("../../../i18n/ko/help.ftl");
+/// The nine files of the language whose directory under `i18n/` is `$tag`,
+/// in the order [`Locale::files`] returns them; each locale's bundle holds
+/// all of them.
+macro_rules! files {
+    ($tag:literal) => {
+        [
+            include_str!(concat!("../../../i18n/", $tag, "/state.ftl")),
+            include_str!(concat!("../../../i18n/", $tag, "/start.ftl")),
+            include_str!(concat!("../../../i18n/", $tag, "/window.ftl")),
+            include_str!(concat!("../../../i18n/", $tag, "/tray.ftl")),
+            include_str!(concat!("../../../i18n/", $tag, "/controls.ftl")),
+            include_str!(concat!("../../../i18n/", $tag, "/settings.ftl")),
+            include_str!(concat!("../../../i18n/", $tag, "/about.ftl")),
+            include_str!(concat!("../../../i18n/", $tag, "/setup.ftl")),
+            include_str!(concat!("../../../i18n/", $tag, "/help.ftl")),
+        ]
+    };
+}
 
-/// Every file of a locale; each locale's bundle holds all of them.
-const EN_FILES: [&str; 9] = [
-    EN_STATE,
-    EN_START,
-    EN_WINDOW,
-    EN_TRAY,
-    EN_CONTROLS,
-    EN_SETTINGS,
-    EN_ABOUT,
-    EN_SETUP,
-    EN_HELP,
-];
-const KO_FILES: [&str; 9] = [
-    KO_STATE,
-    KO_START,
-    KO_WINDOW,
-    KO_TRAY,
-    KO_CONTROLS,
-    KO_SETTINGS,
-    KO_ABOUT,
-    KO_SETUP,
-    KO_HELP,
-];
+const EN_FILES: [&str; 9] = files!("en");
+const KO_FILES: [&str; 9] = files!("ko");
+const DE_FILES: [&str; 9] = files!("de");
+
+// The files by name, for the tests that read one of them.
+#[cfg(test)]
+const EN_STATE: &str = EN_FILES[0];
+#[cfg(test)]
+const KO_STATE: &str = KO_FILES[0];
+#[cfg(test)]
+const EN_START: &str = EN_FILES[1];
+#[cfg(test)]
+const KO_START: &str = KO_FILES[1];
+#[cfg(test)]
+const EN_WINDOW: &str = EN_FILES[2];
+#[cfg(test)]
+const KO_WINDOW: &str = KO_FILES[2];
+#[cfg(test)]
+const EN_TRAY: &str = EN_FILES[3];
+#[cfg(test)]
+const KO_TRAY: &str = KO_FILES[3];
+#[cfg(test)]
+const EN_CONTROLS: &str = EN_FILES[4];
+#[cfg(test)]
+const KO_CONTROLS: &str = KO_FILES[4];
+#[cfg(test)]
+const EN_SETTINGS: &str = EN_FILES[5];
+#[cfg(test)]
+const KO_SETTINGS: &str = KO_FILES[5];
+#[cfg(test)]
+const EN_ABOUT: &str = EN_FILES[6];
+#[cfg(test)]
+const KO_ABOUT: &str = KO_FILES[6];
+#[cfg(test)]
+const EN_SETUP: &str = EN_FILES[7];
+#[cfg(test)]
+const KO_SETUP: &str = KO_FILES[7];
+#[cfg(test)]
+const EN_HELP: &str = EN_FILES[8];
+#[cfg(test)]
+const KO_HELP: &str = KO_FILES[8];
 
 /// The identifiers of `tray.ftl`, for the tests that hold the files to the
 /// same list. `tray-quit-ask` takes `$app`; the others take no argument.
@@ -100,6 +118,8 @@ pub enum Locale {
     En,
     /// Korean.
     Ko,
+    /// German.
+    De,
     /// `en` through the pseudo transform (accents, longer text, brackets);
     /// for tests and debug builds only.
     Pseudo,
@@ -116,6 +136,78 @@ pub enum LanguageChoice {
     En,
     /// Korean, whatever the system says.
     Ko,
+    /// German, whatever the system says.
+    De,
+}
+
+impl Locale {
+    /// The shipped languages in the order the Language select lists them:
+    /// by their own names in code-point order. [`Locale::Pseudo`] is not
+    /// among them.
+    pub const SHIPPED: [Locale; 3] = [Locale::De, Locale::En, Locale::Ko];
+
+    /// The BCP 47 tag: the directory under `i18n/`, the value stored in
+    /// the settings file and the language an accessibility node carries.
+    /// [`Locale::Pseudo`] is `en-XA`.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Locale::En => "en",
+            Locale::Ko => "ko",
+            Locale::De => "de",
+            Locale::Pseudo => "en-XA",
+        }
+    }
+
+    /// The id of the message that holds this language's own name, the
+    /// same text in every language's file; [`Locale::Pseudo`] has
+    /// English's.
+    pub(crate) const fn endonym_id(self) -> &'static str {
+        match self {
+            Locale::En | Locale::Pseudo => "language-name-en",
+            Locale::Ko => "language-name-ko",
+            Locale::De => "language-name-de",
+        }
+    }
+
+    /// The nine embedded files; [`Locale::Pseudo`] reads English's.
+    fn files(self) -> &'static [&'static str; 9] {
+        match self {
+            Locale::En | Locale::Pseudo => &EN_FILES,
+            Locale::Ko => &KO_FILES,
+            Locale::De => &DE_FILES,
+        }
+    }
+
+    /// The shipped language whose tag is `tag`, compared exactly; never
+    /// [`Locale::Pseudo`]. `None` for any other text.
+    pub fn from_tag(tag: &str) -> Option<Locale> {
+        Locale::SHIPPED
+            .into_iter()
+            .find(|locale| locale.tag() == tag)
+    }
+}
+
+impl LanguageChoice {
+    /// The language this choice fixes, or `None` for
+    /// [`LanguageChoice::System`].
+    pub const fn locale(self) -> Option<Locale> {
+        match self {
+            LanguageChoice::System => None,
+            LanguageChoice::En => Some(Locale::En),
+            LanguageChoice::Ko => Some(Locale::Ko),
+            LanguageChoice::De => Some(Locale::De),
+        }
+    }
+
+    /// The choice that fixes `locale`; [`Locale::Pseudo`] has none.
+    pub const fn fixed(locale: Locale) -> Option<LanguageChoice> {
+        match locale {
+            Locale::En => Some(LanguageChoice::En),
+            Locale::Ko => Some(LanguageChoice::Ko),
+            Locale::De => Some(LanguageChoice::De),
+            Locale::Pseudo => None,
+        }
+    }
 }
 
 /// The locale for `choice`: the choice itself unless it is
@@ -123,28 +215,32 @@ pub enum LanguageChoice {
 /// preferred first) that negotiates to a shipped locale; otherwise `En`.
 /// A tag that does not parse is skipped. Pure; never fails.
 pub fn resolve(choice: LanguageChoice, system: &[String]) -> Locale {
-    match choice {
-        LanguageChoice::En => return Locale::En,
-        LanguageChoice::Ko => return Locale::Ko,
-        LanguageChoice::System => {}
+    if let Some(locale) = choice.locale() {
+        return locale;
     }
     let requested: Vec<LanguageIdentifier> = system
         .iter()
         .filter_map(|tag| normalised(tag).parse().ok())
         .collect();
-    let shipped = [langid("en"), langid("ko")];
+    // English first, so that it is the default the negotiation falls to.
+    let available: Vec<Locale> = std::iter::once(Locale::En)
+        .chain(Locale::SHIPPED.into_iter().filter(|l| *l != Locale::En))
+        .collect();
+    let shipped: Vec<LanguageIdentifier> = available.iter().map(|l| langid(l.tag())).collect();
     // Filtering, as i18n-embed negotiates (P5); the result keeps the order
-    // of `requested`, so its first entry is the most preferred.
+    // of `requested`, so its first entry is the most preferred. It returns
+    // entries of `shipped`, so the language is found by its position there.
     let negotiated = negotiate_languages(
         &requested,
         &shipped,
-        Some(&shipped[0]),
+        shipped.first(),
         NegotiationStrategy::Filtering,
     );
-    match negotiated.first() {
-        Some(id) if id.language.as_str() == "ko" => Locale::Ko,
-        _ => Locale::En,
-    }
+    negotiated
+        .first()
+        .and_then(|id| shipped.iter().position(|each| each == *id))
+        .and_then(|at| available.get(at).copied())
+        .unwrap_or(Locale::En)
 }
 
 /// A POSIX locale name as a BCP 47 tag: `ko_KR.UTF-8@euro` becomes `ko-KR`.
@@ -190,11 +286,7 @@ impl Strings {
     /// The strings of `locale` worded for `system`, which need not be this
     /// build's. Never fails, as [`Strings::new`].
     pub fn for_system(locale: Locale, system: System) -> Strings {
-        let sources = match locale {
-            Locale::En | Locale::Pseudo => &EN_FILES,
-            Locale::Ko => &KO_FILES,
-        };
-        Strings::from_sources(locale, system, sources, &EN_FILES)
+        Strings::from_sources(locale, system, locale.files(), &EN_FILES)
     }
 
     /// The locale these strings were built for.
@@ -279,11 +371,7 @@ impl Strings {
     }
 
     fn from_sources(locale: Locale, system: System, chosen: &[&str], english: &[&str]) -> Strings {
-        let (tag, pseudo) = match locale {
-            Locale::En => ("en", false),
-            Locale::Ko => ("ko", false),
-            Locale::Pseudo => ("en-XA", true),
-        };
+        let (tag, pseudo) = (locale.tag(), locale == Locale::Pseudo);
         Strings {
             locale,
             pseudo,
@@ -448,27 +536,44 @@ mod tests {
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
 
-    /// Every file, with the list of ids it must define.
-    const FILES: [(&str, &str, &[&str]); 18] = [
-        ("en/state", EN_STATE, STATE_IDS),
-        ("ko/state", KO_STATE, STATE_IDS),
-        ("en/start", EN_START, START_IDS),
-        ("ko/start", KO_START, START_IDS),
-        ("en/window", EN_WINDOW, WINDOW_IDS),
-        ("ko/window", KO_WINDOW, WINDOW_IDS),
-        ("en/tray", EN_TRAY, TRAY_IDS),
-        ("ko/tray", KO_TRAY, TRAY_IDS),
-        ("en/controls", EN_CONTROLS, CONTROLS_IDS),
-        ("ko/controls", KO_CONTROLS, CONTROLS_IDS),
-        ("en/settings", EN_SETTINGS, SETTINGS_IDS),
-        ("ko/settings", KO_SETTINGS, SETTINGS_IDS),
-        ("en/about", EN_ABOUT, ABOUT_IDS),
-        ("ko/about", KO_ABOUT, ABOUT_IDS),
-        ("en/setup", EN_SETUP, SETUP_IDS),
-        ("ko/setup", KO_SETUP, SETUP_IDS),
-        ("en/help", EN_HELP, HELP_IDS),
-        ("ko/help", KO_HELP, HELP_IDS),
+    /// The names of the nine files [`Locale::files`] returns, in its order.
+    const FILE_NAMES: [&str; 9] = [
+        "state", "start", "window", "tray", "controls", "settings", "about", "setup", "help",
     ];
+
+    /// The list of ids each of the nine files must define, in the same
+    /// order.
+    const ID_LISTS: [&[&str]; 9] = [
+        STATE_IDS,
+        START_IDS,
+        WINDOW_IDS,
+        TRAY_IDS,
+        CONTROLS_IDS,
+        SETTINGS_IDS,
+        ABOUT_IDS,
+        SETUP_IDS,
+        HELP_IDS,
+    ];
+
+    /// `locale`'s file `name`, one of [`FILE_NAMES`].
+    fn file_of(locale: Locale, name: &str) -> &'static str {
+        let at = FILE_NAMES.iter().position(|each| *each == name);
+        locale.files()[at.unwrap_or_else(|| panic!("no file {name}"))]
+    }
+
+    /// Every file of every shipped language, named `<tag>/<file>`, with
+    /// the list of ids it must define.
+    fn every_file() -> Vec<(String, &'static str, &'static [&'static str])> {
+        Locale::SHIPPED
+            .into_iter()
+            .flat_map(|locale| {
+                let named = locale.files().iter().zip(FILE_NAMES).zip(ID_LISTS);
+                named.map(move |((source, name), list)| {
+                    (format!("{}/{name}", locale.tag()), *source, list)
+                })
+            })
+            .collect()
+    }
 
     const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
 
@@ -637,22 +742,22 @@ mod tests {
 
     #[test]
     fn every_ftl_file_parses_and_loads_without_error() {
-        for (locale, files) in [("en", EN_FILES), ("ko", KO_FILES)] {
+        for locale in Locale::SHIPPED {
             // One bundle per locale, as `Strings` builds it, so an id two
             // files share is a load error.
             let mut bundle = FluentBundle::<FluentResource>::new(Vec::new());
-            for (index, source) in files.iter().enumerate() {
+            for (index, source) in locale.files().iter().enumerate() {
                 let resource = FluentResource::try_new((*source).to_owned());
-                assert!(resource.is_ok(), "{locale} file {index}: parse errors");
+                assert!(resource.is_ok(), "{locale:?} file {index}: parse errors");
                 let loaded = bundle.add_resource(resource.expect("checked above"));
-                assert!(loaded.is_ok(), "{locale} file {index}: load errors");
+                assert!(loaded.is_ok(), "{locale:?} file {index}: load errors");
             }
         }
     }
 
     /// Each file of `FILES` whose list is `list` defines every id of it.
     fn assert_every_id_exists(list: &[&str]) {
-        for (name, source, _) in FILES.iter().filter(|file| file.2 == list) {
+        for (name, source, _) in every_file().iter().filter(|file| file.2 == list) {
             let ids = ids_in(source);
             for id in list {
                 assert!(ids.contains(id), "{name} lacks {id}");
@@ -661,72 +766,209 @@ mod tests {
     }
 
     #[test]
-    fn every_state_id_exists_in_en_and_ko() {
+    fn every_state_id_exists_in_every_language() {
         assert_every_id_exists(STATE_IDS);
     }
 
     #[test]
-    fn every_start_id_exists_in_en_and_ko() {
+    fn every_start_id_exists_in_every_language() {
         assert_every_id_exists(START_IDS);
     }
 
     #[test]
-    fn every_window_id_exists_in_en_and_ko() {
+    fn every_window_id_exists_in_every_language() {
         assert_every_id_exists(WINDOW_IDS);
     }
 
     #[test]
-    fn every_tray_id_exists_in_en_and_ko() {
+    fn every_tray_id_exists_in_every_language() {
         assert_every_id_exists(TRAY_IDS);
     }
 
     #[test]
-    fn every_controls_id_exists_in_en_and_ko() {
+    fn every_controls_id_exists_in_every_language() {
         assert_every_id_exists(CONTROLS_IDS);
     }
 
     #[test]
-    fn every_settings_and_about_id_exists_in_en_and_ko() {
+    fn every_settings_and_about_id_exists_in_every_language() {
         assert_every_id_exists(SETTINGS_IDS);
-        for source in [EN_SETTINGS, KO_SETTINGS] {
-            let ids = ids_in(source);
+        for locale in Locale::SHIPPED {
+            let ids = ids_in(file_of(locale, "settings"));
             assert!(SETTINGS_NAME_IDS.iter().all(|id| ids.contains(id)));
         }
         assert_every_id_exists(ABOUT_IDS);
-        for source in [EN_ABOUT, KO_ABOUT] {
-            let ids = ids_in(source);
+        for locale in Locale::SHIPPED {
+            let ids = ids_in(file_of(locale, "about"));
             for id in licences_ids() {
-                assert!(ids.contains(id), "{id}");
+                assert!(ids.contains(id), "{locale:?} {id}");
             }
         }
     }
 
     #[test]
-    fn every_setup_id_exists_in_en_and_ko() {
+    fn every_setup_id_exists_in_every_language() {
         assert_every_id_exists(SETUP_IDS);
     }
 
     #[test]
-    fn every_help_id_exists_in_en_and_ko() {
+    fn every_help_id_exists_in_every_language() {
         assert_every_id_exists(HELP_IDS);
     }
 
+    /// The two files each language has beside the window's nine, read only
+    /// by the platform builds: the Windows installer's and the macOS usage
+    /// description's. The pseudo locale has English's.
+    fn platform_files(locale: Locale) -> [(&'static str, &'static str); 2] {
+        match locale {
+            Locale::En | Locale::Pseudo => [("installer", EN_INSTALLER), ("macos", EN_MACOS)],
+            Locale::Ko => [("installer", KO_INSTALLER), ("macos", KO_MACOS)],
+            Locale::De => [("installer", DE_INSTALLER), ("macos", DE_MACOS)],
+        }
+    }
+
+    /// The window's nine files and the two platform files of `locale`, by
+    /// name, in the same order for every language.
+    fn all_files_of(locale: Locale) -> Vec<(&'static str, &'static str)> {
+        let window = FILE_NAMES.into_iter().zip(locale.files().iter().copied());
+        window.chain(platform_files(locale)).collect()
+    }
+
+    /// What a message must keep in every language: the variables its
+    /// placeables name (`$app`, a selector's `$system`) and the keys of its
+    /// selectors' variants.
+    #[derive(PartialEq, Eq, Debug, Default)]
+    struct Shape {
+        variables: BTreeSet<String>,
+        keys: BTreeSet<String>,
+    }
+
+    /// Each message of `source` by id with its [`Shape`], read from its
+    /// lines: an entry line and the indented or blank lines under it. A
+    /// variable is a `$name` inside braces; a key is a variant line's
+    /// `[key]` (after an optional `*`). Its limit: a `$` or a variant-like
+    /// line in a variant's own text would be read as one too; the files
+    /// hold none.
+    fn shapes(source: &str) -> BTreeMap<String, Shape> {
+        let mut shapes: BTreeMap<String, Shape> = BTreeMap::new();
+        let mut current: Option<String> = None;
+        let mut depth = 0usize;
+        for line in source.lines() {
+            if line.starts_with('#') {
+                current = None;
+                continue;
+            }
+            if let Some(id) = scanned_id(line).filter(|_| !line.starts_with([' ', '\t'])) {
+                current = Some(id.to_owned());
+                shapes.entry(id.to_owned()).or_default();
+                depth = 0;
+            }
+            let Some(shape) = current.as_ref().and_then(|id| shapes.get_mut(id)) else {
+                continue;
+            };
+            if let Some(key) = variant_key(line) {
+                shape.keys.insert(key.to_owned());
+            }
+            add_variables(line, &mut depth, &mut shape.variables);
+        }
+        shapes
+    }
+
+    /// Adds to `variables` each `$name` of `line` that stands inside braces,
+    /// `depth` being how many braces are open when the line starts; leaves
+    /// `depth` as the line ends it, for the next line of the same message.
+    fn add_variables(line: &str, depth: &mut usize, variables: &mut BTreeSet<String>) {
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '{' => *depth += 1,
+                '}' => *depth = depth.saturating_sub(1),
+                '$' if *depth > 0 => {
+                    let mut name = String::new();
+                    while let Some(&next) = chars.peek() {
+                        if !(next.is_ascii_alphanumeric() || next == '-' || next == '_') {
+                            break;
+                        }
+                        name.push(next);
+                        chars.next();
+                    }
+                    variables.insert(name);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The key of a variant line (`[macos] …` or `*[linux] …`).
+    fn variant_key(line: &str) -> Option<&str> {
+        let rest = line.trim_start();
+        let rest = rest.strip_prefix('*').unwrap_or(rest);
+        let (key, _) = rest.strip_prefix('[')?.split_once(']')?;
+        Some(key.trim())
+    }
+
+    /// The ids `other` lacks, adds, or holds with another [`Shape`] than
+    /// `english`.
+    fn shape_problems(english: &str, other: &str) -> Vec<String> {
+        let (english, other) = (shapes(english), shapes(other));
+        let ids: BTreeSet<&String> = english.keys().chain(other.keys()).collect();
+        ids.into_iter()
+            .filter_map(|id| match (english.get(id), other.get(id)) {
+                (Some(_), None) => Some(format!("{id}: missing")),
+                (None, Some(_)) => Some(format!("{id}: not in English")),
+                (Some(a), Some(b)) if a != b => Some(format!("{id}: {b:?}, English {a:?}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every shipped language defines English's message ids in each of its
+    /// files, in any order, each with English's placeables and selectors,
+    /// and no message of the window's files is empty on any system.
     #[test]
-    fn en_and_ko_define_the_same_ids() {
-        assert_eq!(ids_in(EN_HELP), ids_in(KO_HELP));
-        assert_eq!(ids_in(EN_SETUP), ids_in(KO_SETUP));
-        assert_eq!(ids_in(EN_STATE), ids_in(KO_STATE));
-        assert_eq!(ids_in(EN_START), ids_in(KO_START));
-        assert_eq!(ids_in(EN_WINDOW), ids_in(KO_WINDOW));
-        assert_eq!(ids_in(EN_TRAY), ids_in(KO_TRAY));
-        assert_eq!(ids_in(EN_CONTROLS), ids_in(KO_CONTROLS));
-        assert_eq!(ids_in(EN_SETTINGS), ids_in(KO_SETTINGS));
-        assert_eq!(ids_in(EN_ABOUT), ids_in(KO_ABOUT));
+    fn every_language_defines_englishs_ids_placeables_and_selectors() {
+        let mut problems = Vec::new();
+        for locale in Locale::SHIPPED {
+            for ((name, english), (_, other)) in all_files_of(Locale::En)
+                .into_iter()
+                .zip(all_files_of(locale))
+            {
+                for problem in shape_problems(english, other) {
+                    problems.push(format!("{locale:?} {name}: {problem}"));
+                }
+            }
+            let bundle = bundle_for(locale.tag(), locale.files(), false);
+            let every = locale.files().iter().flat_map(|source| ids_in(source));
+            for (id, system) in every.flat_map(|id| SYSTEMS.map(|system| (id, system))) {
+                let text = format_in(&bundle, id, argument(id), system_value(system));
+                if text.is_none_or(|text| text.trim().is_empty()) {
+                    problems.push(format!("{locale:?} {id} {system:?}: empty or failing"));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// The shape check fails a message whose placeable was removed, one
+    /// whose selector lost a variant, and an id one file lacks.
+    #[test]
+    fn the_shape_check_fails_a_removed_placeable_variant_or_id() {
+        let english =
+            "a = Open { $app }\nb = { $system ->\n    [macos] Mac\n   *[linux] Other\n}\n";
+        assert_eq!(shape_problems(english, english), Vec::<String>::new());
+        let reordered =
+            "a = { $app } öffnen\nb = { $system ->\n    [macos] Mac\n   *[linux] Andere\n}\n";
+        assert!(shape_problems(english, reordered).is_empty());
+        let removed = "a = Öffnen\nb = { $system ->\n    [macos] Mac\n   *[linux] Andere\n}\n";
+        assert_eq!(shape_problems(english, removed).len(), 1, "a placeable");
+        let one_variant = "a = { $app } öffnen\nb = { $system ->\n   *[linux] Andere\n}\n";
+        assert_eq!(shape_problems(english, one_variant).len(), 1, "a variant");
+        assert_eq!(shape_problems(english, "a = { $app }\n").len(), 1, "an id");
     }
 
     #[test]
     fn no_file_has_an_id_the_lists_do_not_name() {
-        for (name, source, list) in FILES {
+        for (name, source, list) in every_file() {
             let mut named: BTreeSet<&str> = list.iter().copied().collect();
             // The settings files also hold the two messages with `$name`.
             if list == SETTINGS_IDS {
@@ -753,7 +995,7 @@ mod tests {
     /// spelt `stateBadge` or `state_badge` cannot hide from the checks.
     #[test]
     fn every_entry_line_is_matched_by_the_id_scan() {
-        for (name, source, _) in FILES {
+        for (name, source, _) in every_file() {
             for line in source.lines() {
                 let starts_entry = !line.trim().is_empty() && !line.starts_with(['#', ' ', '\t']);
                 if starts_entry {
@@ -769,7 +1011,7 @@ mod tests {
     /// other.
     #[test]
     fn messages_with_app_use_the_app_argument_and_others_do_not() {
-        for (name, source, _) in FILES {
+        for (name, source, _) in every_file() {
             for id in ids_in(source) {
                 let (with, errors) = format_raw(source, id, Some("Zoom"), Some("linux"));
                 assert_eq!(errors, 0, "{name} {id}");
@@ -890,7 +1132,8 @@ mod tests {
     /// that resolves.
     #[test]
     fn the_failed_windows_message_formats_nothing_into_it() {
-        for (tag, source) in [("en", EN_WINDOW), ("ko", KO_WINDOW)] {
+        for locale in Locale::SHIPPED {
+            let (tag, source) = (locale.tag(), file_of(locale, "window"));
             let bundle = bundle_for(tag, &[source], false);
             for id in ["window-app-name", "window-failed-text"] {
                 let message = bundle.get_message(id).expect("message exists");
@@ -984,7 +1227,7 @@ mod tests {
     /// it must be Linux's, which never claims a permission switch exists.
     #[test]
     fn an_unknown_system_value_gets_the_linux_wording() {
-        for (name, source, _) in FILES.iter().filter(|file| file.2 == STATE_IDS) {
+        for (name, source, _) in every_file().iter().filter(|file| file.2 == STATE_IDS) {
             for id in [PERMISSION_TITLE, PERMISSION_BODY] {
                 let (linux, _) = format_raw(source, id, None, Some("linux"));
                 let (without, _) = format_raw(source, id, None, None);
@@ -997,7 +1240,7 @@ mod tests {
 
     #[test]
     fn a_message_that_ignores_the_system_formats_the_same_for_all_three() {
-        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
             let all: Vec<Strings> = SYSTEMS
                 .iter()
                 .map(|&system| Strings::for_system(locale, system))
@@ -1200,11 +1443,13 @@ mod tests {
     /// it is in no bundle the app loads and is held here alone.
     const EN_MACOS: &str = include_str!("../../../i18n/en/macos.ftl");
     const KO_MACOS: &str = include_str!("../../../i18n/ko/macos.ftl");
+    const DE_MACOS: &str = include_str!("../../../i18n/de/macos.ftl");
     const MACOS_USAGE_ID: &str = "camera-usage-description";
 
     #[test]
     fn the_macos_usage_files_parse_and_define_the_same_one_id() {
-        for (tag, source) in [("en", EN_MACOS), ("ko", KO_MACOS)] {
+        for locale in Locale::SHIPPED {
+            let (tag, source) = (locale.tag(), platform_files(locale)[1].1);
             if let Err((_, errors)) = FluentResource::try_new(source.to_owned()) {
                 panic!("{tag}: {errors:?}");
             }
@@ -1266,7 +1511,8 @@ mod tests {
     /// so they are in no bundle the app loads and are held here alone.
     const EN_INSTALLER: &str = include_str!("../../../i18n/en/installer.ftl");
     const KO_INSTALLER: &str = include_str!("../../../i18n/ko/installer.ftl");
-    const INSTALLER_IDS: [&str; 26] = [
+    const DE_INSTALLER: &str = include_str!("../../../i18n/de/installer.ftl");
+    const INSTALLER_IDS: [&str; 33] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
         "installer-in-use-named",
@@ -1293,11 +1539,19 @@ mod tests {
         "installer-runtime-still-missing",
         "installer-runtime-still-missing-manual",
         "installer-runtime-missing-page",
+        "installer-does-title",
+        "installer-does-subtitle",
+        "installer-does-files",
+        "installer-does-camera",
+        "installer-does-remove",
+        "installer-does-update",
+        "installer-does-privacy",
     ];
 
     #[test]
     fn the_installer_files_parse_and_define_the_same_ids() {
-        for (tag, source) in [("en", EN_INSTALLER), ("ko", KO_INSTALLER)] {
+        for locale in Locale::SHIPPED {
+            let (tag, source) = (locale.tag(), platform_files(locale)[0].1);
             if let Err((_, errors)) = FluentResource::try_new(source.to_owned()) {
                 panic!("{tag}: {errors:?}");
             }
@@ -1321,8 +1575,85 @@ mod tests {
         ("installer.ftl", KO_INSTALLER),
     ];
 
+    /// The `.ftl` names among a directory's entry names: anything else
+    /// there (`.DS_Store`, a backup) is not a language's file.
+    fn ftl_names(entries: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+        entries
+            .into_iter()
+            .filter(|name| name.ends_with(".ftl"))
+            .collect()
+    }
+
+    /// The directories at the top of `i18n/` with the `.ftl` files in each.
+    fn i18n_directories() -> BTreeMap<String, BTreeSet<String>> {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../i18n");
+        let names = |dir: &std::path::Path| {
+            let entries = std::fs::read_dir(dir).unwrap();
+            entries.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        };
+        let mut found = BTreeMap::new();
+        for entry in std::fs::read_dir(&root).unwrap().map(Result::unwrap) {
+            if entry.file_type().unwrap().is_dir() {
+                let name = entry.file_name().into_string().unwrap();
+                found.insert(name, ftl_names(names(&entry.path())));
+            }
+        }
+        found
+    }
+
+    /// What is wrong with `found` (directory name to its `.ftl` names)
+    /// against the shipped `tags`: a directory that is not a shipped
+    /// language, a shipped language without one, or a directory whose
+    /// files are not English's (English alone has `macos-extension.ftl`).
+    fn directory_problems(
+        found: &BTreeMap<String, BTreeSet<String>>,
+        tags: &[&str],
+    ) -> Vec<String> {
+        let mut problems = Vec::new();
+        let names: BTreeSet<&str> = found.keys().map(String::as_str).collect();
+        if names != tags.iter().copied().collect() {
+            problems.push(format!("directories {names:?}, shipped {tags:?}"));
+        }
+        let mut english = found.get("en").cloned().unwrap_or_default();
+        english.remove("macos-extension.ftl");
+        for (name, files) in found.iter().filter(|(name, _)| name.as_str() != "en") {
+            if *files != english {
+                problems.push(format!("{name}: {files:?}, English {english:?}"));
+            }
+        }
+        problems
+    }
+
+    /// The language directories under `i18n/` are the shipped languages,
+    /// each with English's files: a directory added without its language
+    /// in `Locale::SHIPPED`, or the reverse, fails here.
+    #[test]
+    fn the_i18n_directories_are_the_shipped_languages() {
+        let tags = Locale::SHIPPED.map(Locale::tag);
+        let problems = directory_problems(&i18n_directories(), &tags);
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// The directory check fails an extra directory and a directory short
+    /// of a file, and reads only `.ftl` names.
+    #[test]
+    fn the_directory_check_fails_an_extra_or_short_directory() {
+        let files = ftl_names(["a.ftl".to_owned(), ".DS_Store".to_owned()]);
+        assert_eq!(files, BTreeSet::from(["a.ftl".to_owned()]));
+        let mut english = files.clone();
+        english.insert("macos-extension.ftl".to_owned());
+        let mut found = BTreeMap::from([("en".to_owned(), english), ("ko".to_owned(), files)]);
+        assert!(directory_problems(&found, &["en", "ko"]).is_empty());
+        found.insert("xx".to_owned(), BTreeSet::from(["a.ftl".to_owned()]));
+        assert_eq!(directory_problems(&found, &["en", "ko"]).len(), 1, "xx");
+        found.insert("xx".to_owned(), BTreeSet::new());
+        assert_eq!(directory_problems(&found, &["en", "ko"]).len(), 2, "short");
+    }
+
     /// A Korean file added under `i18n/ko` without a place in
-    /// [`KO_SOURCES`] would escape the word guard below.
+    /// [`KO_SOURCES`] would escape the word guard below. Which files the
+    /// directory holds is held by `the_i18n_directories_are_the_shipped_languages`;
+    /// this test keeps the guard's own list in step with them.
     #[test]
     fn ko_sources_name_every_korean_file() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../i18n/ko");
@@ -1507,7 +1838,7 @@ mod tests {
     #[test]
     fn the_not_installed_strip_names_the_settings_and_version_labels() {
         use crate::view_model::UPDATE_NOT_INSTALLED_STRIP_ID;
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let strings = Strings::new(locale);
             let strip = strings.label(UPDATE_NOT_INSTALLED_STRIP_ID);
             for label in ["settings-title", "about-version"] {
@@ -1526,7 +1857,7 @@ mod tests {
     #[test]
     fn the_cannot_update_strip_names_the_settings_and_version_labels() {
         use crate::view_model::CANNOT_UPDATE_STRIP_ID;
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let strings = Strings::new(locale);
             let strip = strings.label(CANNOT_UPDATE_STRIP_ID);
             for label in ["settings-title", "about-version"] {
@@ -1545,7 +1876,8 @@ mod tests {
     #[test]
     fn no_install_line_names_the_applications_folder() {
         const GONE: &str = "about-install-not-applications";
-        for (tag, source) in [("en", EN_ABOUT), ("ko", KO_ABOUT)] {
+        for locale in Locale::SHIPPED {
+            let (tag, source) = (locale.tag(), file_of(locale, "about"));
             let source = source.replace("\r\n", "\n");
             assert!(
                 !source.lines().any(|line| scanned_id(line) == Some(GONE)),
@@ -1835,7 +2167,7 @@ mod tests {
     /// a part of itself would still pass.
     #[test]
     fn the_no_camera_strip_names_the_button_by_its_label() {
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let strings = Strings::new(locale);
             let label = strings.label("state-action-try-again");
             let strip = strings.label("state-strip-no-camera");
@@ -2242,10 +2574,10 @@ mod tests {
     }
 
     /// The author's name and nickname are the maintainer's own, one form in
-    /// both languages, and `GitHub` is the same name in both.
+    /// every language, and `GitHub` is the same name in all of them.
     #[test]
-    fn the_authors_name_is_the_maintainers_in_both_languages() {
-        for locale in [Locale::En, Locale::Ko] {
+    fn the_authors_name_is_the_maintainers_in_every_language() {
+        for locale in Locale::SHIPPED {
             let strings = Strings::new(locale);
             let name = strings.label("about-author-name");
             assert_eq!(name, "윤성훈(Sunghoon Yoon)", "{locale:?}");
@@ -2278,7 +2610,8 @@ mod tests {
     /// in either file.
     #[test]
     fn no_purpose_message_is_left() {
-        for (name, source) in [("en", EN_ABOUT), ("ko", KO_ABOUT)] {
+        for locale in Locale::SHIPPED {
+            let (name, source) = (locale.tag(), file_of(locale, "about"));
             let left: Vec<&str> = ids_in(source)
                 .into_iter()
                 .filter(|id| id.starts_with("licences-") && id.ends_with("-purpose"))
@@ -2294,7 +2627,7 @@ mod tests {
     fn the_full_text_strings_are_the_designs() {
         let korean = Strings::new(Locale::Ko);
         assert_eq!(korean.label("licences-full-text-link"), "GPL 전문 보기");
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let title = Strings::new(locale).label("licence-text-title");
             assert_eq!(title, "GNU General Public License", "{locale:?}");
         }
@@ -2304,7 +2637,7 @@ mod tests {
     /// argument, shown as given in both languages and the pseudo locale.
     #[test]
     fn the_notice_takes_the_address_as_its_argument() {
-        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        for locale in Locale::SHIPPED.into_iter().chain([Locale::Pseudo]) {
             let text = Strings::new(locale).licences_notice_texts(ADDRESS);
             assert!(text.contains(ADDRESS), "{locale:?}: {text}");
         }
@@ -2577,10 +2910,13 @@ mod tests {
     /// The labels Help quotes are the Settings strings they name, in each
     /// language: 영상에서 얼굴을 못 찾을 때 (the group), 그대로 보여주기
     /// (its option), 마스크 (the style) and 비활성 (covering switched off,
-    /// twice). The Korean quotes with `'`, the English with `"`.
+    /// twice). The Korean quotes with `'`, the English with `"`, each
+    /// sentence exactly one piece, the label; another language may quote
+    /// more (its own practice, as German's „…“), so there the label is
+    /// among the pieces.
     #[test]
     fn the_quoted_settings_labels_in_help_are_the_settings_strings() {
-        for (locale, quote) in [(Locale::Ko, '\''), (Locale::En, '"')] {
+        for locale in Locale::SHIPPED {
             let strings = Strings::new(locale);
             for (help, settings) in [
                 ("help-blurred-2", "settings-face-lost"),
@@ -2590,62 +2926,175 @@ mod tests {
                 ("help-show-off", "controls-style-off"),
             ] {
                 let text = strings.label(help);
-                let quoted: Vec<&str> = text.split(quote).collect();
-                assert_eq!(quoted.len(), 3, "{locale:?} {help}: {text}");
-                assert_eq!(quoted[1], strings.label(settings), "{locale:?} {help}");
+                let quoted = quoted_pieces(&text, &quotes(locale));
+                let label = strings.label(settings);
+                let holds = match locale {
+                    Locale::En | Locale::Ko => quoted
+                        .as_ref()
+                        .is_ok_and(|pieces| *pieces == [label.clone()]),
+                    _ => quoted.as_ref().is_ok_and(|pieces| pieces.contains(&label)),
+                };
+                assert!(holds, "{locale:?} {help}: {text} {quoted:?}, not {label}");
             }
         }
     }
 
-    /// Wording rule (`privacy-invariants.md`): Garim "covers" faces and
-    /// never claims anonymity, protection or privacy. Help, in both
-    /// languages, holds none of these words: English as whole words, Korean
-    /// as parts of words.
-    #[test]
-    fn help_ftl_has_no_forbidden_wording() {
-        const ENGLISH: [&str; 18] = [
-            "anonymous",
-            "anonymity",
-            "protect",
-            "protection",
-            "protected",
-            "privacy",
-            "private",
-            "identity",
-            "safe",
-            "safely",
-            "safety",
-            "secure",
-            "security",
-            "secret",
-            "hide",
-            "hides",
-            "hidden",
-            "untraceable",
-        ];
-        const KOREAN: [&str; 8] = [
-            "익명",
-            "보호",
-            "프라이버시",
-            "개인정보",
-            "신원",
-            "안전",
-            "숨기",
-            "감시",
-        ];
-        for source in [EN_HELP, KO_HELP] {
-            let text = source.replace("\r\n", "\n");
-            for line in text.lines().filter(|line| scanned_id(line).is_some()) {
-                let lower = line.to_lowercase();
-                let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
-                for word in ENGLISH {
-                    assert!(!words.contains(&word), "{word}: {line}");
-                }
-                for part in KOREAN {
-                    assert!(!line.contains(part), "{part}: {line}");
-                }
-            }
+    /// The words Help must not use in one language: whole words, and parts
+    /// that no word may contain, both compared in lower case.
+    struct Forbidden {
+        words: &'static [&'static str],
+        parts: &'static [&'static str],
+    }
+
+    /// The forbidden wording of each language. English's are whole words,
+    /// Korean's parts of words; German's are parts (the union of the plan's
+    /// list and the German glossary's "Forbidden word stems", with
+    /// `privat` and `überwach`) and the forms of `sicher` as whole words,
+    /// which leaves "Sicherheit" to the parts and "Stellen Sie sicher"
+    /// out of German Help.
+    fn forbidden(locale: Locale) -> Forbidden {
+        match locale {
+            Locale::En | Locale::Pseudo => Forbidden {
+                words: &[
+                    "anonymous",
+                    "anonymity",
+                    "protect",
+                    "protection",
+                    "protected",
+                    "privacy",
+                    "private",
+                    "identity",
+                    "safe",
+                    "safely",
+                    "safety",
+                    "secure",
+                    "security",
+                    "secret",
+                    "hide",
+                    "hides",
+                    "hidden",
+                    "untraceable",
+                ],
+                parts: &[],
+            },
+            Locale::Ko => Forbidden {
+                words: &[],
+                parts: &[
+                    "익명",
+                    "보호",
+                    "프라이버시",
+                    "개인정보",
+                    "신원",
+                    "안전",
+                    "숨기",
+                    "감시",
+                ],
+            },
+            Locale::De => Forbidden {
+                words: &["sicher", "sichere", "sicheren", "sicherer", "sicheres"],
+                parts: &[
+                    "anonym",
+                    "schutz",
+                    "schütz",
+                    "privatsphäre",
+                    "identität",
+                    "versteck",
+                    "verberg",
+                    "geheim",
+                    "sicherheit",
+                    "identit",
+                    "schutzmaske",
+                    "atemschutz",
+                    "mund-nasen",
+                    "ffp",
+                    "gesichtserkennung",
+                    "erkenn",
+                    "unkenntlich",
+                    "verschleier",
+                    "tarn",
+                    "verhüll",
+                    "maskier",
+                    "privat",
+                    "überwach",
+                ],
+            },
         }
+    }
+
+    /// Each forbidden word or part `texts` hold in `locale`, with its text.
+    fn forbidden_problems(locale: Locale, texts: &[String]) -> Vec<String> {
+        let forbidden = forbidden(locale);
+        // English's whole words count in every language's Help as well: an
+        // English word left in a translation is as much a claim.
+        let mut all_words: Vec<&str> = forbidden.words.to_vec();
+        if !matches!(locale, Locale::En | Locale::Pseudo) {
+            all_words.extend(self::forbidden(Locale::En).words);
+        }
+        let mut problems = Vec::new();
+        for text in texts {
+            let lower = text.to_lowercase();
+            let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+            let found = all_words.iter().filter(|word| words.contains(word));
+            let found = found.chain(forbidden.parts.iter().filter(|part| lower.contains(*part)));
+            problems.extend(found.map(|hit| format!("{hit}: {text}")));
+        }
+        problems
+    }
+
+    /// Every message of `locale`'s `help.ftl` as each system's window
+    /// formats it.
+    fn help_texts(locale: Locale) -> Vec<String> {
+        let ids = ids_in(file_of(locale, "help"));
+        SYSTEMS
+            .iter()
+            .flat_map(|system| {
+                let strings = Strings::for_system(locale, *system);
+                ids.iter()
+                    .map(move |id| strings.label(id))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Wording rule (`privacy-invariants.md`): Garim "covers" faces and
+    /// never claims anonymity, protection or privacy. Help, in every
+    /// language, holds none of that language's forbidden wording nor any of
+    /// English's forbidden whole words, read in the messages' formatted
+    /// values.
+    #[test]
+    fn help_has_no_forbidden_wording() {
+        let mut problems = Vec::new();
+        for locale in Locale::SHIPPED {
+            let found = forbidden_problems(locale, &help_texts(locale));
+            problems.extend(found.into_iter().map(|p| format!("{locale:?} {p}")));
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// The wording check fails a forbidden English word, a Korean part,
+    /// and German's stems and whole words, and passes the plain sentences.
+    #[test]
+    fn the_wording_check_fails_each_languages_forbidden_words() {
+        let texts = |list: &[&str]| {
+            list.iter()
+                .map(|text| (*text).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let english = texts(&["Garim keeps your face safe."]);
+        assert_eq!(forbidden_problems(Locale::En, &english).len(), 1);
+        let english = texts(&["Garim covers your face."]);
+        assert!(forbidden_problems(Locale::En, &english).is_empty());
+        let korean = texts(&["가림이 얼굴을 보호해요."]);
+        assert_eq!(forbidden_problems(Locale::Ko, &korean).len(), 1);
+        // English's words are forbidden in every language's Help too.
+        let korean = texts(&["가림이 얼굴을 protect 해요."]);
+        assert_eq!(forbidden_problems(Locale::Ko, &korean).len(), 1);
+        let german = texts(&["Garim schützt Ihr Gesicht."]);
+        assert_eq!(forbidden_problems(Locale::De, &german).len(), 1);
+        let german = texts(&["Garim hält Ihr Gesicht sicher."]);
+        assert_eq!(forbidden_problems(Locale::De, &german).len(), 1);
+        let german = texts(&["Garim deckt Ihr Gesicht ab."]);
+        assert!(forbidden_problems(Locale::De, &german).is_empty());
     }
 
     /// The sentence the confirmation adds after its body where "show as
@@ -2680,32 +3129,333 @@ mod tests {
         }
     }
 
-    /// The quoted pieces of `text` split at `quote`, in order.
-    fn quoted_pieces(text: &str, quote: char) -> Vec<&str> {
-        text.split(quote).skip(1).step_by(2).collect()
+    /// How one language marks a quoted name: its opening and closing marks
+    /// and the system terms it may quote that are no message of Garim's.
+    /// The platform terms pair across languages by position: the first is
+    /// the macOS alert's word for a blocked extension in every language.
+    struct Quotes {
+        open: char,
+        close: char,
+        platform: &'static [&'static str],
+    }
+
+    /// Each language's quotation marks and platform terms.
+    fn quotes(locale: Locale) -> Quotes {
+        match locale {
+            // "blocked": the macOS alert's word (`en/setup.ftl`'s
+            // `setup-install-body-15` and `-14`).
+            Locale::En | Locale::Pseudo => Quotes {
+                open: '"',
+                close: '"',
+                platform: &["blocked"],
+            },
+            // '차단됨': the same alert's word in Korean (`ko/setup.ftl`).
+            Locale::Ko => Quotes {
+                open: '\'',
+                close: '\'',
+                platform: &["차단됨"],
+            },
+            // German marks a name „so“ where its English may leave it bare
+            // (Apple's German strings; Microsoft's German style guide,
+            // 4.2.15). The terms and their sources are the translators'
+            // `quotes.txt`.
+            Locale::De => Quotes {
+                open: '„',
+                close: '“',
+                platform: &[
+                    // macOS 26 loctable: SecurityPrivacyExtension.appex
+                    // Localizable.loctable, "System software from developer
+                    // “%@” was blocked from loading."
+                    "blockiert",
+                    // macOS 26 loctable: System Settings.app InfoPlist.loctable
+                    // CFBundleName (soft hyphen dropped).
+                    "Systemeinstellungen",
+                    // macOS 26 loctable: GeneralSettings.appex
+                    // InfoPlist.loctable CFBundleDisplayName.
+                    "Allgemein",
+                    // macOS 26 loctable: LoginItems.appex Localizable.loctable
+                    // "Login Items & Extensions".
+                    "Anmeldeobjekte & Erweiterungen",
+                    // macOS 26 loctable: SettingsSystemExtensionController.appex
+                    // Localizable.loctable CMIO_EXTENSIONS.
+                    "Kameraerweiterungen",
+                    // macOS 26 loctable: SecurityPrivacyExtension.appex
+                    // InfoPlist.loctable CFBundleDisplayName.
+                    "Datenschutz & Sicherheit",
+                    // macOS 26 loctable: SecurityPrivacyExtension.appex
+                    // Localizable.loctable "Security".
+                    "Sicherheit",
+                    // macOS: SystemFolderLocalizations.strings "Applications";
+                    // Windows: support.microsoft.com/kb/969986 (C:\Programme
+                    // for Program Files).
+                    "Programme",
+                    // Inno Setup German.isl (jrsoftware/issrc,
+                    // Files/Languages/German.isl): ButtonInstall=&Installieren.
+                    "Installieren",
+                ],
+            },
+        }
+    }
+
+    /// `text` with the no-break spaces Apple writes read as spaces, and
+    /// trimmed.
+    fn spaced(text: &str) -> String {
+        text.replace(['\u{00A0}', '\u{202F}'], " ")
+            .trim()
+            .to_owned()
+    }
+
+    /// The pieces of `text` between `quotes`' marks, in order, each
+    /// [`spaced`]. For a language whose two marks are one character the
+    /// pieces are every second part; otherwise an opening mark inside a
+    /// piece is an error. An unbalanced text is an error.
+    fn quoted_pieces(text: &str, quotes: &Quotes) -> Result<Vec<String>, String> {
+        if quotes.open == quotes.close {
+            let parts: Vec<&str> = text.split(quotes.open).collect();
+            if parts.len().is_multiple_of(2) {
+                return Err(format!("unbalanced: {text}"));
+            }
+            return Ok(parts.iter().skip(1).step_by(2).map(|p| spaced(p)).collect());
+        }
+        let (mut pieces, mut open) = (Vec::new(), None::<String>);
+        for c in text.chars() {
+            match (c, open.as_mut()) {
+                (c, Some(_)) if c == quotes.open => return Err(format!("nested: {text}")),
+                (c, None) if c == quotes.open => open = Some(String::new()),
+                (c, Some(_)) if c == quotes.close => {
+                    pieces.extend(open.take().map(|piece| spaced(&piece)));
+                }
+                (c, None) if c == quotes.close => return Err(format!("unbalanced: {text}")),
+                (c, Some(piece)) => piece.push(c),
+                (_, None) => {}
+            }
+        }
+        match open {
+            Some(_) => Err(format!("unbalanced: {text}")),
+            None => Ok(pieces),
+        }
+    }
+
+    /// Each message of `sources` by id, with its value as each system's
+    /// window formats it (placeables with no argument left as written).
+    fn values_by_id(locale: Locale, sources: &[&str]) -> BTreeMap<String, Vec<String>> {
+        let bundle = bundle_for(locale.tag(), sources, false);
+        let mut values = BTreeMap::new();
+        for id in sources.iter().flat_map(|source| ids_in(source)) {
+            let texts = SYSTEMS.map(|system| {
+                let message = bundle.get_message(id).and_then(|m| m.value());
+                let mut args = FluentArgs::new();
+                args.set("system", system_value(system));
+                let mut errors = Vec::new();
+                message.map_or_else(String::new, |pattern| {
+                    let text = bundle.format_pattern(pattern, Some(&args), &mut errors);
+                    spaced(&text)
+                })
+            });
+            values.insert(id.to_owned(), texts.to_vec());
+        }
+        values
+    }
+
+    /// The window's nine files and the installer's of `locale`: every
+    /// message a quoted name may stand in.
+    fn quoted_sources(locale: Locale) -> Vec<&'static str> {
+        let mut sources = locale.files().to_vec();
+        sources.push(platform_files(locale)[0].1);
+        sources
+    }
+
+    /// Each quoted piece in `sources` that is neither the value of one of
+    /// their messages nor one of `locale`'s platform terms, and each
+    /// message whose marks do not pair.
+    fn quotation_problems(locale: Locale, sources: &[&str]) -> Vec<String> {
+        let marks = quotes(locale);
+        let values = values_by_id(locale, sources);
+        let known: BTreeSet<&str> = values.values().flatten().map(String::as_str).collect();
+        let mut problems = Vec::new();
+        for (id, texts) in &values {
+            for text in texts {
+                match quoted_pieces(text, &marks) {
+                    Err(problem) => problems.push(format!("{id}: {problem}")),
+                    Ok(pieces) => problems.extend(
+                        pieces
+                            .iter()
+                            .filter(|piece| !known.contains(piece.as_str()))
+                            .filter(|piece| !marks.platform.contains(&piece.as_str()))
+                            .map(|piece| format!("{id}: {piece}")),
+                    ),
+                }
+            }
+        }
+        problems.dedup();
+        problems
+    }
+
+    /// Every piece a language quotes is one of that language's message
+    /// values (a label, a title, a button) or a listed platform term, and
+    /// its marks pair. Its limit: it proves the quoted text is SOME label
+    /// of that language, not that it is the right one; the tests of the
+    /// Settings labels below name the right ones.
+    #[test]
+    fn every_quoted_piece_is_a_label_or_a_listed_platform_term() {
+        let mut problems = Vec::new();
+        for locale in Locale::SHIPPED {
+            let found = quotation_problems(locale, &quoted_sources(locale));
+            problems.extend(found.into_iter().map(|p| format!("{locale:?} {p}")));
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// Each label or platform term English quotes in a message that
+    /// `other`'s same message does not quote as its own value of that
+    /// label (any message English gives that text) or as its platform
+    /// term at the same position. A language may quote more than English,
+    /// never less.
+    fn dropped_quotes(english: &[&str], other: Locale, sources: &[&str]) -> Vec<String> {
+        let (en_marks, marks) = (quotes(Locale::En), quotes(other));
+        let en_values = values_by_id(Locale::En, english);
+        let values = values_by_id(other, sources);
+        let mut problems = Vec::new();
+        for (id, texts) in &en_values {
+            let Some(theirs) = values.get(id) else {
+                continue;
+            };
+            for (at, text) in texts.iter().enumerate() {
+                let ours = quoted_pieces(text, &en_marks).unwrap_or_default();
+                let quoted = quoted_pieces(&theirs[at], &marks).unwrap_or_default();
+                for piece in ours {
+                    let wanted = wanted_quotes(&piece, at, &en_values, &values, &marks);
+                    if !wanted.iter().any(|want| quoted.contains(want)) {
+                        problems.push(format!("{id}: {piece}, wanted one of {wanted:?}"));
+                    }
+                }
+            }
+        }
+        // A message with no selector reads the same on every system.
+        problems.dedup();
+        problems
+    }
+
+    /// What the other language must quote where English quotes `piece` on
+    /// system number `at`: its platform term at the same position, or its
+    /// value of each message whose English value is `piece`.
+    fn wanted_quotes(
+        piece: &str,
+        at: usize,
+        en_values: &BTreeMap<String, Vec<String>>,
+        values: &BTreeMap<String, Vec<String>>,
+        marks: &Quotes,
+    ) -> Vec<String> {
+        let en_platform = quotes(Locale::En).platform;
+        if let Some(term) = en_platform.iter().position(|term| *term == piece) {
+            return marks
+                .platform
+                .get(term)
+                .map(|t| (*t).to_owned())
+                .into_iter()
+                .collect();
+        }
+        en_values
+            .iter()
+            .filter(|(_, texts)| texts[at] == piece)
+            .filter_map(|(id, _)| values.get(id).map(|texts| texts[at].clone()))
+            .collect()
+    }
+
+    /// No language drops a quote English makes: each label English quotes
+    /// is quoted in the same message of every other language as that
+    /// language's own text of it. Its limit: when several English messages
+    /// share the quoted value (Off is both a cover style and an update
+    /// setting), that language's text of any of them is accepted.
+    #[test]
+    fn every_language_quotes_what_english_quotes() {
+        let english = quoted_sources(Locale::En);
+        let mut problems = Vec::new();
+        for locale in Locale::SHIPPED.into_iter().filter(|l| *l != Locale::En) {
+            let found = dropped_quotes(&english, locale, &quoted_sources(locale));
+            problems.extend(found.into_iter().map(|p| format!("{locale:?} {p}")));
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// The quotation checks: a piece that is no message's value fails, a
+    /// comment's apostrophe does not count, unpaired marks fail, and a
+    /// sentence that drops a quote English makes fails.
+    #[test]
+    fn the_quotation_checks_fail_an_unknown_piece_unpaired_marks_and_a_dropped_quote() {
+        let korean =
+            "# Garim's comment, with an apostrophe\noff = 비활성\nhelp = '비활성'을 골라요.\n";
+        assert_eq!(
+            quotation_problems(Locale::Ko, &[korean]),
+            Vec::<String>::new()
+        );
+        let unknown = "off = 비활성\nhelp = '켜짐'을 골라요.\n";
+        assert_eq!(quotation_problems(Locale::Ko, &[unknown]).len(), 1);
+        let unpaired = "off = 비활성\nhelp = '비활성을 골라요.\n";
+        assert_eq!(quotation_problems(Locale::Ko, &[unpaired]).len(), 1);
+        let english = "off = Off\nhelp = Choose \"Off\".\n";
+        assert!(dropped_quotes(&[english], Locale::Ko, &[korean]).is_empty());
+        let bare = "off = 비활성\nhelp = 비활성을 골라요.\n";
+        assert_eq!(dropped_quotes(&[english], Locale::Ko, &[bare]).len(), 1);
+        let label = "settings-face-lost-as-is = Unverändert zeigen\n";
+        let no_label = format!("{label}help-bare-2 = Wählen Sie „Gesicht zeigen“.\n");
+        assert_eq!(quotation_problems(Locale::De, &[&no_label]).len(), 1);
+        let nested = format!("{label}help-bare-2 = Wählen Sie „„Unverändert zeigen“.\n");
+        assert_eq!(quotation_problems(Locale::De, &[&nested]).len(), 1);
+        // German `help-bare-2` with and without its marks, against
+        // English's.
+        let english = "settings-face-lost-as-is = Show as is\nhelp-bare-2 = If \"Show as is\" is chosen in Settings, the picture is sent uncovered while no face is found.\n";
+        let marked = format!(
+            "{label}help-bare-2 = Ist in den Einstellungen „Unverändert zeigen“ ausgewählt, wird das Bild ohne Abdeckung gesendet, solange kein Gesicht gefunden wird.\n"
+        );
+        assert!(dropped_quotes(&[english], Locale::De, &[&marked]).is_empty());
+        let unmarked = format!(
+            "{label}help-bare-2 = Ist in den Einstellungen Unverändert zeigen ausgewählt, wird das Bild ohne Abdeckung gesendet, solange kein Gesicht gefunden wird.\n"
+        );
+        assert_eq!(
+            dropped_quotes(&[english], Locale::De, &[&unmarked]).len(),
+            1
+        );
     }
 
     /// The labels the Windows sentences quote are the Settings strings they
-    /// name, in each language and in the sentences' order. The Korean
-    /// quotes with `'`, the English with `"`, as Help does.
+    /// name, in each language. English and Korean quote exactly these, in
+    /// the sentences' order (Korean's order differs); another language may
+    /// quote more (every piece is a label, by the test above), so there the
+    /// expected labels are among the quoted pieces as a multiset.
     #[test]
     fn the_windows_sentences_quote_the_settings_labels() {
-        for (locale, quote) in [(Locale::Ko, '\''), (Locale::En, '"')] {
-            let strings = Strings::new(locale);
-            let text = strings.label("confirm-as-is-body-windows");
-            let expected = [strings.label("settings-face-lost-blur")];
-            assert_eq!(quoted_pieces(&text, quote), expected, "{locale:?}");
+        for locale in Locale::SHIPPED {
+            let (strings, marks) = (Strings::new(locale), quotes(locale));
             let (as_is, off, blur) = (
                 strings.label("settings-face-lost-as-is"),
                 strings.label("controls-style-off"),
                 strings.label("settings-face-lost-blur"),
             );
-            let expected = match locale {
-                Locale::Ko => [&as_is, &off, &off, &as_is, &blur],
-                _ => [&as_is, &off, &off, &blur, &as_is],
+            let windows = match locale {
+                Locale::Ko => vec![&as_is, &off, &off, &as_is, &blur],
+                _ => vec![&as_is, &off, &off, &blur, &as_is],
             };
-            let text = strings.label("help-bare-windows");
-            assert_eq!(quoted_pieces(&text, quote), expected, "{locale:?}");
+            for (id, expected) in [
+                ("confirm-as-is-body-windows", vec![&blur]),
+                ("help-bare-windows", windows),
+            ] {
+                let text = strings.label(id);
+                let mut pieces = quoted_pieces(&text, &marks).unwrap_or_default();
+                if matches!(locale, Locale::En | Locale::Ko) {
+                    assert_eq!(
+                        pieces.iter().collect::<Vec<_>>(),
+                        expected,
+                        "{locale:?} {id}"
+                    );
+                    continue;
+                }
+                for label in expected {
+                    let at = pieces.iter().position(|piece| piece == label);
+                    let at = at.unwrap_or_else(|| panic!("{locale:?} {id}: {label} in {text}"));
+                    pieces.remove(at);
+                }
+            }
         }
     }
 
@@ -2755,7 +3505,7 @@ mod tests {
 
     #[test]
     fn an_unshipped_first_language_falls_to_the_next() {
-        let tags = system(&["fr-FR", "ko"]);
+        let tags = system(&["qaa-QA", "ko"]);
         assert_eq!(resolve(LanguageChoice::System, &tags), Locale::Ko);
     }
 
@@ -2768,10 +3518,89 @@ mod tests {
     #[test]
     fn an_unshipped_language_falls_back_to_english() {
         assert_eq!(
-            resolve(LanguageChoice::System, &system(&["fr"])),
+            resolve(LanguageChoice::System, &system(&["qaa"])),
             Locale::En
         );
         assert_eq!(resolve(LanguageChoice::System, &[]), Locale::En);
+    }
+
+    /// `qaa` (the start of ISO 639's range reserved for local use) is the
+    /// tests' language that Garim does not ship: it parses, and no shipped
+    /// language has its tag, whatever is added to Garim later.
+    #[test]
+    fn the_tests_unshipped_language_parses_and_is_not_shipped() {
+        assert!("qaa".parse::<LanguageIdentifier>().is_ok());
+        assert!("qaa-QA".parse::<LanguageIdentifier>().is_ok());
+        assert_eq!(Locale::from_tag("qaa"), None);
+    }
+
+    /// Each language the system lists first among the shipped ones is
+    /// chosen, whatever its region, and English stays the fallback.
+    #[test]
+    fn resolve_finds_each_shipped_language_and_falls_back_to_english() {
+        for locale in Locale::SHIPPED {
+            let tag = locale.tag();
+            let tags = system(&["qaa", tag]);
+            assert_eq!(resolve(LanguageChoice::System, &tags), locale, "{tag}");
+            let fixed = LanguageChoice::fixed(locale).unwrap();
+            assert_eq!(resolve(fixed, &system(&["qaa"])), locale, "{tag}");
+        }
+        let tags = system(&["en-GB", "ko"]);
+        assert_eq!(resolve(LanguageChoice::System, &tags), Locale::En);
+    }
+
+    /// Between two shipped languages neither of which is English, the one
+    /// the system lists first wins, whatever the order of `SHIPPED`; a tag
+    /// in upper case is read as its language.
+    #[test]
+    fn resolve_keeps_the_systems_order_between_shipped_languages() {
+        let cases = [
+            (system(&["ko", "de"]), Locale::Ko),
+            (system(&["de-AT", "ko-KR"]), Locale::De),
+            (system(&["DE"]), Locale::De),
+        ];
+        for (tags, expected) in cases {
+            assert_eq!(resolve(LanguageChoice::System, &tags), expected, "{tags:?}");
+        }
+    }
+
+    /// A German system gets German whatever its region or form, and a
+    /// stored German wins over the system.
+    #[test]
+    fn resolve_finds_german_for_its_regions() {
+        for tag in ["de", "de-AT", "de-CH", "de_DE.UTF-8", "de-Latn-DE"] {
+            let tags = system(&[tag]);
+            assert_eq!(resolve(LanguageChoice::System, &tags), Locale::De, "{tag}");
+        }
+        let tags = system(&["qaa", "de"]);
+        assert_eq!(resolve(LanguageChoice::System, &tags), Locale::De);
+        let tags = system(&["en-GB", "de"]);
+        assert_eq!(resolve(LanguageChoice::System, &tags), Locale::En);
+        for tags in [system(&["ko-KR"]), system(&["en-US"]), Vec::new()] {
+            assert_eq!(resolve(LanguageChoice::De, &tags), Locale::De, "{tags:?}");
+        }
+    }
+
+    /// Every language but the pseudo locale is shipped, once, and its tag
+    /// and its choice lead back to it.
+    #[test]
+    fn shipped_holds_every_language_but_pseudo_once() {
+        let must_ship = |locale: Locale| match locale {
+            Locale::En | Locale::Ko | Locale::De => true,
+            Locale::Pseudo => false,
+        };
+        for locale in [Locale::En, Locale::Ko, Locale::De, Locale::Pseudo] {
+            let count = Locale::SHIPPED.iter().filter(|l| **l == locale).count();
+            assert_eq!(count, usize::from(must_ship(locale)), "{locale:?}");
+        }
+        for locale in Locale::SHIPPED {
+            assert_eq!(Locale::from_tag(locale.tag()), Some(locale));
+            let choice = LanguageChoice::fixed(locale);
+            assert_eq!(choice.and_then(LanguageChoice::locale), Some(locale));
+        }
+        assert_eq!(Locale::from_tag(Locale::Pseudo.tag()), None);
+        assert_eq!(LanguageChoice::fixed(Locale::Pseudo), None);
+        assert_eq!(LanguageChoice::System.locale(), None);
     }
 
     #[test]
@@ -2813,7 +3642,7 @@ mod tests {
         for (tags, followed) in [
             (system(&["ko-KR", "en-US"]), Locale::Ko),
             (system(&["en-US", "ko-KR"]), Locale::En),
-            (system(&["fr-FR"]), Locale::En),
+            (system(&["qaa-QA"]), Locale::En),
             (Vec::new(), Locale::En),
         ] {
             for (stored, expected) in [
@@ -2827,31 +3656,78 @@ mod tests {
         assert_eq!(LanguageChoice::default(), LanguageChoice::System);
     }
 
-    const LANGUAGE_NAMES: [(&str, &str); 2] = [
+    const LANGUAGE_NAMES: [(&str, &str); 3] = [
+        ("language-name-de", "Deutsch"),
         ("language-name-en", "English"),
         ("language-name-ko", "한국어"),
     ];
 
     /// Each language is named in its own language whatever the window's
-    /// language, so the two files hold the same text for each name. The
+    /// language, so every language's file holds the same text for each name. The
     /// pseudo locale is left out on purpose: it is `en` through a
     /// transform, so its names are accented like every other string.
     #[test]
-    fn language_names_are_the_same_in_en_and_ko() {
-        let english = Strings::new(Locale::En);
-        let korean = Strings::new(Locale::Ko);
+    fn language_names_are_the_same_in_every_language() {
         for (id, name) in LANGUAGE_NAMES {
-            let in_files: Vec<(&str, &str)> = [EN_SETTINGS, KO_SETTINGS]
+            let in_files: Vec<(&str, &str)> = Locale::SHIPPED
                 .iter()
-                .flat_map(|source| source.lines())
+                .flat_map(|locale| file_of(*locale, "settings").lines())
                 .filter(|line| scanned_id(line) == Some(id))
                 .filter_map(|line| line.split_once('='))
                 .map(|(key, text)| (key.trim(), text.trim()))
                 .collect();
-            assert_eq!(in_files, [(id, name), (id, name)], "{id}");
-            assert_eq!(english.label(id), name, "{id}");
-            assert_eq!(korean.label(id), name, "{id}");
+            assert_eq!(in_files, vec![(id, name); Locale::SHIPPED.len()], "{id}");
+            for locale in Locale::SHIPPED {
+                assert_eq!(Strings::new(locale).label(id), name, "{locale:?} {id}");
+            }
         }
+        let ids: Vec<&str> = LANGUAGE_NAMES.iter().map(|(id, _)| *id).collect();
+        let mut endonyms: Vec<&str> = Locale::SHIPPED.map(Locale::endonym_id).to_vec();
+        endonyms.sort_unstable();
+        assert_eq!(ids, endonyms);
+    }
+
+    /// What is wrong with one language's own name as each shipped
+    /// language's file gives it: names that differ, or a first letter in
+    /// lower case where it has case.
+    fn endonym_problem(names: &[String]) -> Option<String> {
+        let first = names.first()?;
+        let differs = names.iter().any(|name| name != first);
+        let lower = first.chars().next().is_some_and(char::is_lowercase);
+        (differs || lower).then(|| format!("{names:?}"))
+    }
+
+    /// Each language's own name is the same text in every language and
+    /// begins with a capital where its script has case, and the Language
+    /// select's order, `Locale::SHIPPED`'s, is the names' code-point order.
+    #[test]
+    fn the_endonyms_are_the_same_in_every_language_and_capitalised() {
+        let bundles: Vec<Strings> = Locale::SHIPPED.map(Strings::new).into();
+        let mut problems = Vec::new();
+        for locale in Locale::SHIPPED {
+            let id = locale.endonym_id();
+            let names: Vec<String> = bundles.iter().map(|strings| strings.label(id)).collect();
+            problems.extend(endonym_problem(&names).map(|problem| format!("{id}: {problem}")));
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+        let english = Strings::new(Locale::En);
+        let names = Locale::SHIPPED.map(|locale| english.label(locale.endonym_id()));
+        assert!(names.is_sorted(), "{names:?}");
+    }
+
+    /// The name check fails a lower-case name and a name one file spells
+    /// otherwise.
+    #[test]
+    fn the_endonym_check_fails_a_lower_case_or_differing_name() {
+        let names = |list: &[&str]| {
+            list.iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(endonym_problem(&names(&["Deutsch", "Deutsch"])), None);
+        assert_eq!(endonym_problem(&names(&["한국어", "한국어"])), None);
+        assert!(endonym_problem(&names(&["deutsch", "deutsch"])).is_some());
+        assert!(endonym_problem(&names(&["Deutsch", "deutsch"])).is_some());
     }
 
     /// 시스템 언어 따르기 is ui-spec 7's Korean and carries no draft mark;
@@ -2868,7 +3744,7 @@ mod tests {
             "시스템 언어 따르기"
         );
         assert!(!marked_draft(KO_SETTINGS, "settings-language-system"));
-        for locale in [Locale::Ko, Locale::En] {
+        for locale in Locale::SHIPPED {
             let title = Strings::new(locale).label("settings-language");
             assert_eq!(title, "Language", "{locale:?}");
         }
@@ -2926,7 +3802,7 @@ mod tests {
     #[test]
     fn no_text_carries_directional_isolation_marks() {
         let marks = ['\u{2068}', '\u{2069}'];
-        for locale in [Locale::En, Locale::Ko] {
+        for locale in Locale::SHIPPED {
             let text = Strings::new(locale).text(&covered_with_app().badge);
             assert!(!text.contains(marks), "{locale:?}: {text:?}");
         }

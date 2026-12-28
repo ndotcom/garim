@@ -331,17 +331,25 @@ mod tests {
         Code, is_identifier, lex, past_group, skip_whitespace, without_test_items, word_at,
     };
 
-    /// `main`'s body, without comments and whitespace, from its opening
-    /// brace on.
+    /// The product code of `main.rs` from `main`'s opening brace on, in the
+    /// form [`compact_outside_tests`] gives (no comments, no whitespace, no
+    /// test items).
     fn mains_body() -> String {
-        let source: String = include_str!("main.rs")
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .collect();
-        let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+        let compact = compact_outside_tests(include_str!("main.rs"));
+        assert_main_test_module_unread(&compact);
         let start = compact.find("fnmain()").unwrap();
         let brace = start + compact[start..].find('{').unwrap();
         compact[brace + 1..].to_string()
+    }
+
+    /// The sentinel of the guards that require a text in `main.rs`'s
+    /// product code: `compact`, a rendering of `main.rs`, holds no function
+    /// of its test module, so no needle can be met by test code.
+    fn assert_main_test_module_unread(compact: &str) {
+        assert!(
+            !compact.contains("fnmains_body("),
+            "main.rs's test module was read as product code"
+        );
     }
 
     /// Nothing, in any build profile, may come before the switches
@@ -362,8 +370,7 @@ mod tests {
     /// `main` passes the build's own setting, not a constant.
     #[test]
     fn main_accepts_development_arguments_only_with_debug_assertions() {
-        let body = mains_body();
-        let main_only = body.split("#[cfg(test)]").next().unwrap_or("");
+        let main_only = mains_body();
         let expected = "start::run(std::env::args_os().skip(1),cfg!(debug_assertions),&hardened";
         assert!(main_only.contains(expected), "main is: {main_only}");
     }
@@ -373,8 +380,7 @@ mod tests {
     /// before the mode runs, since the first process image ends there.
     #[test]
     fn main_settles_the_environment_after_hardening_and_before_run() {
-        let body = mains_body();
-        let main_only = body.split("#[cfg(test)]").next().unwrap_or("");
+        let main_only = mains_body();
         let positions: Vec<Option<usize>> = [
             "harden::harden()",
             "platform::attach_parent_console()",
@@ -391,11 +397,8 @@ mod tests {
             "main is: {main_only}"
         );
         assert!(positions.is_sorted(), "main is: {main_only}");
-        // `mains_body` strips only `//` comments; a block comment could
-        // hide a call from the checks below.
-        assert!(!main_only.contains("/*"), "main is: {main_only}");
-        // `mains_body` drops what follows `//` on each line, so a call
-        // commented out that way cannot stand in for this statement.
+        // `mains_body` holds no comments, so a call commented out cannot
+        // stand in for this statement.
         assert!(
             main_only.contains("letenvironment=garim_app::platform::settle_start_environment();"),
             "main is: {main_only}"
@@ -423,7 +426,6 @@ mod tests {
             let main = with_ending(include_str!("main.rs"), ending);
             let file = compact_outside_tests(&main);
             assert_eq!(file.matches(gate).count(), 1, "{ending:?}: {file:.2000}");
-            assert!(!file.contains("/*"), "{ending:?}");
             let root = "#![cfg_attr(not(test),windows_subsystem=\"windows\")]";
             // At the crate root: before the first item.
             let first_item = file.find("useeframeas_;");
@@ -443,15 +445,11 @@ mod tests {
     /// languages read once and handed to the window for its note.
     #[test]
     fn the_window_opens_in_the_stored_language() {
-        let compact: String = include_str!("main.rs")
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .collect::<String>()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
+        let compact = compact_outside_tests(include_str!("main.rs"));
+        assert_main_test_module_unread(&compact);
         let start = compact.find("fnopen_window(").unwrap();
-        let body = &compact[start..compact.find("#[cfg(test)]").unwrap()];
+        let end = start + compact[start..].find("fnfallback_theme_for(").unwrap();
+        let body = &compact[start..end];
         for expected in [
             "letsystem_languages=i18n::system_languages();",
             "letlocale=i18n::resolve(user.language,&system_languages);",
@@ -723,7 +721,6 @@ mod tests {
             assert!(!file.contains("letmutmarker"), "{ending:?}");
             assert_eq!(file.matches("letcamera=").count(), 1, "{ending:?}");
             let main = mains_body();
-            let main = main.split("#[cfg(test)]").next().unwrap_or("");
             for opener in [
                 "|s,p,l,o|open_window(s,p,l,o,Kind::Window)",
                 "|s,l|open_window(s,None,l,None,Kind::Camera)",
@@ -738,7 +735,6 @@ mod tests {
     #[test]
     fn main_passes_the_two_real_camera_reads() {
         let main = mains_body();
-        let main = main.split("#[cfg(test)]").next().unwrap_or("");
         for read in [
             "garim_vcam::take_launch_event(LAUNCH_EVENT_BOUND)",
             "garim_vcam::console_session",
@@ -795,7 +791,6 @@ mod tests {
             body.starts_with(expected),
             "take_instance_lock begins with: {body:.200}"
         );
-        assert!(!body.contains("/*"), "{body:.400}");
     }
 
     /// The lock step, read by lines with either line ending: first the
@@ -981,21 +976,44 @@ mod tests {
         }
     }
 
-    /// `text` without `//` comments and whitespace, cut at `#[cfg(test)]`
-    /// so no test's text counts.
-    fn compact_outside_tests(text: &str) -> String {
-        let compact: String = text
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .collect::<String>()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        compact
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .to_owned()
+    /// `source`'s product code with every whitespace character removed:
+    /// comments are gone and each item marked exactly `#[cfg(test)]` is
+    /// gone wherever it stands (the repository's scanner); what the scanner
+    /// cannot measure stays and is read as product code. That makes a guard
+    /// that forbids a call stricter; for a guard that requires one, a test
+    /// item the scanner could not measure could supply the needle, which the
+    /// sentinels (in [`mains_body`] and its kin: a name only the test module
+    /// holds must be absent) refuse. A string literal
+    /// keeps its text less its whitespace, the form the needles of the
+    /// guards are written in ([`product_text`] keeps it whole). The result
+    /// holds no `#[cfg(test)]` outside string literals.
+    fn compact_outside_tests(source: &str) -> String {
+        let product = text(&without_test_items(&lex(source)));
+        product.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// A test item in the middle of a file does not end its product text,
+    /// and the text loses its whitespace also inside a literal.
+    #[test]
+    fn compact_outside_tests_reads_past_a_test_item() {
+        let source =
+            "fn a() {}\n#[cfg(test)]\nfn t() { hidden(); }\nfn late() { wanted(\"a  b\"); }";
+        let text = compact_outside_tests(source);
+        assert!(text.contains("fna(){}"), "{text}");
+        assert!(text.contains("wanted(\"ab\");"), "{text}");
+        assert!(!text.contains("hidden"), "{text}");
+        assert!(!text.contains("#[cfg(test)]"), "{text}");
+    }
+
+    /// A literal holding `//` or the test marker is text, not a comment or
+    /// the start of test code.
+    #[test]
+    fn compact_outside_tests_keeps_a_string_holding_a_comment_marker() {
+        let source = "let u = \"https://x//y\"; after();\nlet m = \"#[cfg(test)]\"; later();";
+        let text = compact_outside_tests(source);
+        assert!(text.contains("\"https://x//y\""), "{text}");
+        assert!(text.contains("after();"), "{text}");
+        assert!(text.contains("later();"), "{text}");
     }
 
     /// The window's failure is logged before the message box, so a box
@@ -1022,7 +1040,6 @@ mod tests {
         .collect();
         assert!(positions.iter().all(Option::is_some), "{body}");
         assert!(positions.is_sorted(), "{body}");
-        assert!(!body.contains("/*"), "{body}");
     }
 
     /// The check at start is begun in `open_window`, once, with the holder
@@ -2229,8 +2246,9 @@ mod tests {
 
     /// A reader's demand is the system's answer, passed to the real source
     /// in one place, `open_window`. Scanned: every `.rs` file under `src`,
-    /// `examples` and `benches` other than a `tests.rs`, each cut at its
-    /// first `#[cfg(test)]` (`compact_outside_tests`); in that text the
+    /// `examples` and `benches` other than a `tests.rs`, each as its product
+    /// code with its test items removed wherever they stand
+    /// (`compact_outside_tests`); in that text the
     /// method form occurs once and the path form (`Type::with_reader_demand(`)
     /// never, so no second call there can hard-code the value. The names
     /// are assembled with `concat!` so this test's own text does not count.
@@ -2354,7 +2372,7 @@ mod tests {
 
     /// Every `.rs` file under the crate's directories `dirs` other than a
     /// `tests.rs`, as its path and its text through
-    /// [`compact_outside_tests`] (cut at its first `#[cfg(test)]`).
+    /// [`compact_outside_tests`] (its test items removed wherever they stand).
     fn compact_sources_outside_tests(dirs: &[&str]) -> Vec<(std::path::PathBuf, String)> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut pending: Vec<_> = dirs.iter().map(|dir| root.join(dir)).collect();
@@ -2369,6 +2387,196 @@ mod tests {
             }
         }
         files
+    }
+
+    /// The source-text guards' walkers skip some files as test code, each
+    /// by a rule of its own written inline (`sources_under`,
+    /// [`compact_sources_outside_tests`], the library's
+    /// `calls_outside_tests` and the updater's `product_files`). That every
+    /// file so skipped under `src` is declared test-only is held, for every
+    /// crate and by a wider name rule, by `garim-core`'s `repo_conventions`
+    /// test `every_file_skipped_as_test_code_is_declared_test_only`. This
+    /// test holds the rest, with its own copy of the walkers' union (a rule
+    /// changed in a walker is not noticed here): a file named `tests.rs` or
+    /// `test_log.rs`, or anything under a directory named `tests`. Every
+    /// file so skipped under `examples` and `benches` is declared under
+    /// `#[cfg(test)]` (for a file under a `tests` directory, that
+    /// directory's module is), and no product `#[path = …]` in `src`
+    /// (whitespace inside the brackets allowed) names a skipped file.
+    #[test]
+    fn skipped_files_outside_src_are_test_only_and_no_product_path_names_one() {
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut wrong, mut checked) = (Vec::new(), Vec::new());
+        for dir in ["examples", "benches"] {
+            let root = crate_dir.join(dir);
+            for relative in rs_files_under(&root, std::path::Path::new("")) {
+                let Some(entry) = skipped_entry(&relative) else {
+                    continue;
+                };
+                checked.push(format!("{dir}/{}", relative.display()).replace('\\', "/"));
+                if !entry_declared_test_only(&root, &entry) {
+                    wrong.push(format!("{dir}/{}: not declared test-only", entry.display()));
+                }
+            }
+        }
+        // A walk that found nothing would pass on nothing.
+        let known = "examples/replay_measure/matte/tests.rs";
+        assert!(checked.iter().any(|path| path == known), "{checked:?}");
+        let src = crate_dir.join("src");
+        for relative in rs_files_under(&src, std::path::Path::new("")) {
+            if skipped_entry(&relative).is_none() {
+                wrong.extend(product_paths_to_skipped(&src, &relative));
+            }
+        }
+        wrong.sort();
+        wrong.dedup();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Every `.rs` file under `root/relative`, as its path from `root`;
+    /// none when it is not a directory.
+    fn rs_files_under(
+        root: &std::path::Path,
+        relative: &std::path::Path,
+    ) -> Vec<std::path::PathBuf> {
+        let Ok(entries) = std::fs::read_dir(root.join(relative)) else {
+            return Vec::new();
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let path = relative.join(entry.unwrap().file_name());
+            if root.join(&path).is_dir() {
+                files.extend(rs_files_under(root, &path));
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    /// For a file the walkers skip (the union above), the module entry
+    /// whose declaration makes it test-only: the first `tests` directory on
+    /// its way, else the file itself; `None` for a file no walker skips.
+    fn skipped_entry(relative: &std::path::Path) -> Option<std::path::PathBuf> {
+        let parts: Vec<_> = relative.components().collect();
+        let mut entry = std::path::PathBuf::new();
+        for (at, part) in parts.iter().enumerate() {
+            entry.push(part);
+            let name = part.as_os_str();
+            let skipped = if at + 1 == parts.len() {
+                name == "tests.rs" || name == "test_log.rs"
+            } else {
+                name == "tests"
+            };
+            if skipped {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Whether the module `entry` (a path from `root`) is declared only
+    /// under `#[cfg(test)]` in its parent: `lib.rs` or `main.rs` at the
+    /// root, else the directory's `mod.rs`, the file beside it, or the
+    /// directory's `main.rs` (the crate root of an example or a bench made
+    /// of a directory, `examples/<name>/main.rs`).
+    fn entry_declared_test_only(root: &std::path::Path, entry: &std::path::Path) -> bool {
+        let Some(name) = entry.file_stem().and_then(|stem| stem.to_str()) else {
+            return false;
+        };
+        let dir = entry.parent().unwrap_or(std::path::Path::new(""));
+        let parents = if dir.as_os_str().is_empty() {
+            vec![root.join("lib.rs"), root.join("main.rs")]
+        } else {
+            vec![
+                root.join(dir).join("mod.rs"),
+                root.join(dir).with_extension("rs"),
+                root.join(dir).join("main.rs"),
+            ]
+        };
+        let declaring: Vec<String> = parents
+            .iter()
+            .filter_map(|parent| std::fs::read_to_string(parent).ok())
+            .filter(|text| declares_module(&lex(text), name))
+            .collect();
+        !declaring.is_empty() && declaring.iter().all(|text| declared_test_only(text, name))
+    }
+
+    /// Whether `parent` declares the module `name` and only inside items
+    /// marked `#[cfg(test)]`: `mod name` stands in its lexed text and not
+    /// in its product code.
+    fn declared_test_only(parent: &str, name: &str) -> bool {
+        let code = lex(parent);
+        declares_module(&code, name) && !declares_module(&without_test_items(&code), name)
+    }
+
+    /// Whether `mod name` stands in `code` as two words outside literals,
+    /// whatever whitespace is between them.
+    fn declares_module(code: &[(char, bool)], name: &str) -> bool {
+        (0..code.len())
+            .filter(|&i| is_word_start(code, i))
+            .any(|i| {
+                let (word, end) = word_at(code, i);
+                word == "mod" && word_at(code, end).0 == name
+            })
+    }
+
+    /// For each product `#[path = "…"]` of the `src` file `relative` that
+    /// names a file the walkers skip, a line saying so.
+    fn product_paths_to_skipped(root: &std::path::Path, relative: &std::path::Path) -> Vec<String> {
+        let source = std::fs::read_to_string(root.join(relative)).unwrap();
+        let product = text(&compact(&without_test_items(&lex(&source))));
+        let dir = root.join(relative).parent().unwrap().to_path_buf();
+        let root = root.canonicalize().unwrap();
+        let mut found = Vec::new();
+        for (at, _) in product.match_indices("#[path=") {
+            let named = product[at..].split('"').nth(1).unwrap_or_default();
+            let Ok(target) = dir.join(named).canonicalize() else {
+                continue;
+            };
+            let inside = target.strip_prefix(&root).ok();
+            if inside.and_then(skipped_entry).is_some() {
+                found.push(format!("src/{}: #[path] names {named}", relative.display()));
+            }
+        }
+        found
+    }
+
+    /// The deciding rule of
+    /// `skipped_files_outside_src_are_test_only_and_no_product_path_names_one`.
+    #[test]
+    fn a_module_is_test_only_when_declared_only_under_the_marker() {
+        assert!(declared_test_only("#[cfg(test)]\nmod tests;\n", "tests"));
+        let with_path = "#[cfg(test)]\n#[path = \"own/tests.rs\"]\nmod tests;\n";
+        assert!(declared_test_only(with_path, "tests"));
+        let quoted = "#[cfg(test)]\nmod tests;\nconst S: &str = \"mod tests;\";\n";
+        assert!(declared_test_only(quoted, "tests"));
+        // Declared without the attribute: reported.
+        assert!(!declared_test_only("mod tests;\n", "tests"));
+        assert!(!declared_test_only("pub(crate)   mod\ntests;\n", "tests"));
+        // A literal is no declaration.
+        assert!(!declared_test_only(
+            "const S: &str = \"mod tests;\";\n",
+            "tests"
+        ));
+        // Another module's name does not count.
+        assert!(!declared_test_only(
+            "#[cfg(test)]\nmod tests_two;\n",
+            "tests"
+        ));
+    }
+
+    /// The union of the walkers' skip rules, and the entry each skipped
+    /// file is declared by.
+    #[test]
+    fn a_skipped_file_is_owned_by_its_first_tests_directory_or_itself() {
+        let entry = |path: &str| skipped_entry(std::path::Path::new(path));
+        let owned = |path: &str| Some(std::path::PathBuf::from(path));
+        assert_eq!(entry("a/tests/b/c.rs"), owned("a/tests"));
+        assert_eq!(entry("a/tests.rs"), owned("a/tests.rs"));
+        assert_eq!(entry("test_log.rs"), owned("test_log.rs"));
+        assert_eq!(entry("a/b.rs"), None);
+        assert_eq!(entry("a/my_tests.rs"), None);
     }
 
     /// The bundled cover pictures are decoded in one place, `open_window`
@@ -2572,8 +2780,7 @@ mod tests {
     /// right before them, after the opener.
     #[test]
     fn main_writes_the_start_lines_to_standard_error() {
-        let body = mains_body();
-        let main_only = body.split("#[cfg(test)]").next().unwrap_or("");
+        let main_only = mains_body();
         let call = main_only.replace(",)", ")");
         assert!(
             call.contains(",&mutstd::io::stderr())"),
@@ -2630,6 +2837,43 @@ mod tests {
         assert!(read.contains("fna(){}"), "{read}");
         assert!(read.contains("request_screenshot"), "{read}");
         assert!(!read.contains("hidden_in_test"), "{read}");
+    }
+
+    /// For each shipped language but English, counted in the product code
+    /// of `src` (read through [`product_text`]): its tag as a string
+    /// literal (`"ko"`) stands only in `i18n.rs`, twice (`Locale::tag` and
+    /// the `files!` line); `Locale::Ko` stands in `i18n.rs` (any number of
+    /// times: the table's own matches) and once in `settings_view.rs` (the
+    /// Language select's entry, labelled through `Locale::endonym_id`);
+    /// `LanguageChoice::Ko` stands twice in `i18n.rs`
+    /// (`LanguageChoice::locale` and `fixed`), once in `settings.rs`
+    /// (`ALL_LANGUAGES`) and once in `settings_view.rs` (`LANGUAGES`). Those
+    /// two hand lists are held to `Locale::SHIPPED` by their own tests
+    /// (`the_languages_are_system_then_the_shipped_ones` and
+    /// `language_row_lists_no_pseudo_locale`). English is left out: its tag
+    /// is also the fallback's and the English licence texts'.
+    #[test]
+    fn no_second_list_of_languages_stands_in_product_code() {
+        use garim_app::i18n::Locale;
+        let files = app_product_texts();
+        let at = |file: &str, count: usize| (format!("src/{file}"), count);
+        for locale in Locale::SHIPPED.into_iter().filter(|l| *l != Locale::En) {
+            let tag = format!("\"{}\"", locale.tag());
+            assert_eq!(occurrences(&files, &tag), [at("i18n.rs", 2)], "{tag}");
+            let named = format!("Locale::{locale:?}");
+            let outside: Vec<(String, usize)> = occurrences(&files, &named)
+                .into_iter()
+                .filter(|(name, _)| name != "src/i18n.rs")
+                .collect();
+            assert_eq!(outside, [at("window/settings_view.rs", 1)], "{named}");
+            let chosen = format!("LanguageChoice::{locale:?}");
+            let expected = [
+                at("i18n.rs", 2),
+                at("settings.rs", 1),
+                at("window/settings_view.rs", 1),
+            ];
+            assert_eq!(occurrences(&files, &chosen), expected, "{chosen}");
+        }
     }
 
     /// Every `.rs` file under the crate's directory `dir`, as its path from
