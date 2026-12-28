@@ -280,7 +280,7 @@ sentences.
 
 Two messages of Inno Setup's own are changed per language in the
 generated `[Messages]` lines. `WindowsVersionNotSupported` is replaced
-whole by `installer-needs-x64` or `installer-needs-arm64` (below, "Running
+whole by `installer-needs-x64` or `installer-needs-arm64` (above, "Running
 Setup without a window", exit code 1). The box shown when a filter's
 registration fails has two paragraphs: Inno Setup's own
 `ErrorRegSvr32Failed` text in that language, with the exit code, read by
@@ -288,10 +288,10 @@ the generator from the installed Inno Setup's file, then a blank line and
 `installer-registration-failed`. Each keeps its own punctuation, and
 nothing of Inno Setup's translations is copied into the repository.
 
-Every language added to `$InstallerLanguages` gets a run by hand in the
-Windows test machine, reported with the change that adds it: the page in
-that language (nothing cut; it fits or scrolls), the buttons, and one
-refusal.
+Every language Setup newly offers (a directory arriving under `i18n/`
+whose tag is in `$InstallerLanguages`) gets a run by hand in the Windows
+test machine, reported with the change that adds it: the page in that
+language (nothing cut; it fits or scrolls), the buttons, and one refusal.
 
 ## Microsoft's C++ runtime: the button
 

@@ -39,8 +39,9 @@
 # ArchitecturesAllowed does not allow and for a Windows below MinVersion,
 # before any [Code] runs (Setup.MainFunc.pas L3662-3673 at tag is-6_7_1).
 # Its own text speaks of the version only, so each Setup replaces it with
-# Garim's sentence naming both what it needs; garim.iss defines Arch before
-# it includes this file.
+# Garim's sentence naming both what it needs. Arch is the compiler's define
+# (/DArch=, passed by package.ps1), which garim.iss requires and checks
+# before it includes this file.
 #
 # Only the simplest Fluent is accepted, so that nothing is half-translated:
 # comment lines, blank lines and one-line `key = text` messages. A placeable

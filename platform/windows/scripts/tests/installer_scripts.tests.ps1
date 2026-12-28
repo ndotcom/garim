@@ -1317,6 +1317,30 @@ Test-Case 'the_compiler_defines_name_every_input' {
     Assert-Equal 0 @($defines | Where-Object { $_ -like '/DRuntimeMin=*' }).Count 'no one-string runtime'
 }
 
+Test-Case 'package_checks_the_sentences_without_inno_and_generates_with_it' {
+    # Invoke-Package reaches the generator only after its import checks,
+    # which need dumpbin, so its two calls are held by their text: without
+    # Inno Setup (-NoCompile) the sentences are only checked; with it the
+    # include is written against the compiler's own directory.
+    $lines = @((Read-SourceLines (Join-Path $scripts 'package.ps1')) | ForEach-Object { $_.Trim() })
+    Assert-Equal 2 @($lines | Where-Object { $_.StartsWith('& $generator', [StringComparison]::Ordinal) }).Count 'calls of the generator'
+    $assigned = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].StartsWith('$generator = ', [StringComparison]::Ordinal)) { $i } })
+    Assert-Equal 1 $assigned.Count 'lines assigning $generator'
+    $at = -1
+    for ($i = $assigned[0] + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -ceq 'if ($NoCompile) {') { $at = $i; break } }
+    Assert-True ($at -gt 0) 'an if ($NoCompile) { after $generator is assigned'
+    $check = $lines[$at + 1]
+    Assert-True ($check.StartsWith('& $generator -I18nDir ', [StringComparison]::Ordinal)) "the -NoCompile branch: $check"
+    Assert-True (-not ($check.Contains('-Out') -or $check.Contains('-InnoDir'))) "the -NoCompile branch writes an include: $check"
+    Assert-Equal '} else {' $lines[$at + 2] 'the line after the -NoCompile call'
+    $generate = $lines[$at + 3]
+    Assert-True ($generate.StartsWith('& $generator -I18nDir ', [StringComparison]::Ordinal)) "the compile branch: $generate"
+    foreach ($needed in '-InnoDir (Split-Path -Parent $iscc)', '-Out $messages') {
+        Assert-True ($generate.Contains($needed)) "the compile branch lacks '$needed': $generate"
+    }
+    Assert-Equal '}' $lines[$at + 4] 'the end of the branches'
+}
+
 Test-Case 'iscc_is_not_given_a_class_id' {
     # garim.iss holds the class id itself and refuses a build given one.
     foreach ($testHooks in $false, $true) {
@@ -2515,10 +2539,14 @@ Test-Case 'the_script_names_no_language' {
     # Setup's languages and every per-language line come from the generated
     # include; a language named here would escape the generator's checks.
     $all = Read-SourceLines $issPath
+    # The second pattern holds over [Code] too: no line of garim.iss, Pascal
+    # included, has the form X.Y= (an assignment is X.Y :=).
     foreach ($line in (Get-IssLines)) {
-        Assert-True ($line -notmatch '^\s*Name:\s*".*MessagesFile') "a [Languages] entry in garim.iss: $line"
-        Assert-True ($line -cnotmatch '^[A-Za-z]+\.[A-Za-z0-9]+=') "a message for one language in garim.iss: $line"
+        Assert-True ($line -notmatch '^\s*Name:.*MessagesFile') "a [Languages] entry in garim.iss: $line"
+        Assert-True ($line -cnotmatch '^\s*[A-Za-z]+\.[A-Za-z0-9]+\s*=') "a message for one language in garim.iss: $line"
         Assert-True (-not ($line.Contains('_en}') -or $line.Contains('_ko}'))) "a preprocessor string of one language in garim.iss: $line"
+        # Inno Setup's section names are compared without regard to case.
+        Assert-True (-not ($line.Trim() -eq '[Languages]' -or $line.Trim() -eq '[Messages]')) "a section the include carries, in garim.iss: $line"
     }
     foreach ($needed in '#include MessagesFile', 'UsePreviousLanguage=no', 'ShowLanguageDialog=no') {
         Assert-Equal 1 @($all | Where-Object { $_.Trim() -ceq $needed }).Count "lines '$needed'"
