@@ -2467,7 +2467,7 @@ mod tests {
                     continue;
                 }
                 if !output.notice_room {
-                    no_room.push(no_room_measures(&ctx, &view, &tree, &strings, &case));
+                    no_room.push(no_room_measures(&view, &tree, &strings, &case));
                     continue;
                 }
                 assert!(output.notice_drawn, "{case}");
@@ -2500,13 +2500,7 @@ mod tests {
     /// drawn in English, where it fits) and by how many points the row
     /// misses: under the badge by `space::X2`, its height, `space::X2`
     /// above the strip.
-    fn no_room_measures(
-        ctx: &egui::Context,
-        view: &StateView,
-        tree: &Tree,
-        strings: &Strings,
-        case: &str,
-    ) -> String {
+    fn no_room_measures(view: &StateView, tree: &Tree, strings: &Strings, case: &str) -> String {
         let strip = view.strip().map(|m| (m.id(), strings.text(m)));
         let rows = strip.as_ref().and_then(|(_, text)| {
             let shape = painted_texts(tree, text).into_iter().next()?;
@@ -2516,8 +2510,11 @@ mod tests {
         });
         let badge = tree.of_role(Role::Status).map(|n| bounds(n).bottom());
         let top = strip_fill(tree).map(|s| s.top());
+        // A context of its own, so that measuring cannot disturb the test's
+        // later passes.
+        let ctx = themed();
         let english = Strings::for_system(Locale::En, System::Windows);
-        let (fitting, _) = draw(ctx, Vec::new(), &noticed(view, LONGEST), &english);
+        let (fitting, _) = draw(&ctx, Vec::new(), &noticed(view, LONGEST), &english);
         let band = notice_band(&fitting, ctx.theme()).map(|band| band.height());
         let short = badge
             .zip(top)

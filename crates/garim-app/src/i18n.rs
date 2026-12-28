@@ -3027,7 +3027,7 @@ mod tests {
         // English's whole words count in every language's Help as well: an
         // English word left in a translation is as much a claim.
         let mut all_words: Vec<&str> = forbidden.words.to_vec();
-        if locale != Locale::En {
+        if !matches!(locale, Locale::En | Locale::Pseudo) {
             all_words.extend(self::forbidden(Locale::En).words);
         }
         let mut problems = Vec::new();
