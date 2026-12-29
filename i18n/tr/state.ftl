@@ -12,6 +12,12 @@ state-badge-face-covered = Yüz örtülüyor
 # draft (M6): not yet confirmed by the maintainer
 state-badge-face-covered-with-app = Yüz örtülüyor · { $app }
 state-badge-resting = Beklemede
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-previewing = Önizlemede
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-closing-camera = Kamera kapatılıyor
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-camera-not-released = Kamera bırakılamadı
 state-badge-setup-needed = Kurulum gerekli
 state-badge-normal-camera = Normal kamera kullanımda
 # draft (M6): not yet confirmed by the maintainer
@@ -131,6 +137,8 @@ state-strip-cover-not-started = Yüz örtme başlatılamadı. Garim kamerayı a�
 state-strip-camera-access-asking = Kamera erişimine izin verdiğiniz anda Garim başlar
 # draft (camera picker): not yet confirmed by the maintainer
 state-strip-chosen-camera-absent = Seçtiğiniz kamera bulunamıyor. Kamerayı bağlayın ya da başka bir kamera seçin
+# draft (camera's end): not yet confirmed by the maintainer
+state-strip-camera-not-released = Garim kamerayı bırakamadı. Garim’den çıkarsanız kamera bırakılır
 # draft (FR-1): not yet confirmed by the maintainer
 state-strip-guide = Toplantı uygulamanızın kamera ayarlarında Garim Camera’yı seçin
 # draft (not in Applications): not yet confirmed by the maintainer

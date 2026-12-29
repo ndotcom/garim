@@ -12,6 +12,12 @@ state-badge-face-covered = Menutupi wajah
 # draft (M6): not yet confirmed by the maintainer
 state-badge-face-covered-with-app = Menutupi wajah · { $app }
 state-badge-resting = Siaga
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-previewing = Menampilkan pratinjau
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-closing-camera = Mematikan kamera
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-camera-not-released = Gagal melepaskan kamera
 state-badge-setup-needed = Perlu penyiapan
 state-badge-normal-camera = Menggunakan kamera biasa
 # draft (M6): not yet confirmed by the maintainer
@@ -131,6 +137,8 @@ state-strip-cover-not-started = Garim gagal mulai menutupi wajah. Garim tidak ja
 state-strip-camera-access-asking = Garim akan mulai begitu Anda mengizinkan akses kamera
 # draft (camera picker): not yet confirmed by the maintainer
 state-strip-chosen-camera-absent = Kamera yang Anda pilih tidak ditemukan. Hubungkan kamera itu atau pilih kamera lain
+# draft (camera's end): not yet confirmed by the maintainer
+state-strip-camera-not-released = Garim tidak dapat melepaskan kamera. Jika Anda keluar dari Garim, kamera akan dilepaskan
 # draft (FR-1): not yet confirmed by the maintainer
 state-strip-guide = Pilih Garim Camera di pengaturan kamera aplikasi rapat Anda
 # draft (not in Applications): not yet confirmed by the maintainer

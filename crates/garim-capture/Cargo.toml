@@ -21,6 +21,11 @@ fake = []
 # enable it (CI and a convention test in garim-core check); it is meant
 # for a command line only.
 dev-hide-modes = []
+# The test helper binary `capture-helper` and its roles
+# (`garim_capture::helper_roles`), for the integration tests that need a
+# second process. Never packaged; no normal or build dependency may enable
+# it (CI and a convention test in garim-core check).
+helper = []
 
 [dependencies]
 garim-core.workspace = true
@@ -37,6 +42,9 @@ objc2-core-media.workspace = true
 objc2-av-foundation.workspace = true
 block2.workspace = true
 dispatch2.workspace = true
+security-framework.workspace = true
+core-foundation.workspace = true
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
@@ -49,9 +57,9 @@ zune-jpeg.workspace = true
 
 [dev-dependencies]
 garim-core = { workspace = true, features = ["test-support"] }
-# The crate itself with `fake`, so the integration tests and the benchmark
-# run in a plain `cargo nextest run` without `--features`.
-garim-capture = { workspace = true, features = ["fake"] }
+# The crate itself with `fake` and `helper`, so the integration tests and
+# the benchmark run in a plain `cargo nextest run` without `--features`.
+garim-capture = { workspace = true, features = ["fake", "helper"] }
 proptest.workspace = true
 criterion.workspace = true
 
@@ -64,3 +72,10 @@ test = true
 [[bench]]
 name = "publish"
 harness = false
+
+# The test helper: a second process for `tests/macos_helper.rs` (roles in
+# `garim_capture::helper_roles`). Never packaged.
+[[bin]]
+name = "capture-helper"
+path = "src/bin/capture_helper.rs"
+required-features = ["helper"]
