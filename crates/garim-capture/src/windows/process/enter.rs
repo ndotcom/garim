@@ -15,6 +15,11 @@
 //! `AppShutdown.cpp:299-309` at 1ca1cf98) end their child processes the
 //! same way.
 //!
+//! A host process id reused after the host's death names another process
+//! for the child to open: the job ends the child with its host, and behind
+//! that the kind and size checks and the ring's start value refuse what is
+//! not this start's.
+//!
 //! No process-wide panic hook: it would run before unwinding and turn the
 //! panics that `run_until` and the in-process backend catch into an exit
 //! without their `Failed` record.
@@ -27,16 +32,17 @@ use std::thread;
 use std::time::Duration;
 
 use super::super::MediaFoundation;
-use super::channel::{EventWake, FrameNotify, QueueReceiver, QueueSender};
+use super::channel::{FrameNotify, QueueSender, incoming};
 use super::memory::{Direction, WinRegion, region_bytes};
-use super::spawn::{Hooks, ProcessWatch, Token};
+use super::spawn::{Hooks, ProcessWatch, READY_LOG_CODE, Token};
 use super::sys::{self, Kind, Owned};
 use crate::capture::Capture;
 use crate::process::child::{
     ChildSide, EXIT_CHANNEL_ENDED, EXIT_PANICKED, EXIT_REFUSED, Exit, run_until,
 };
 use crate::process::hardening::{WINDOWS_ERROR_MODE, WINDOWS_FAULT_REPORTING_FLAGS};
-use crate::process::seams::Exited;
+use crate::process::records::Record;
+use crate::process::seams::{Exited, Sender};
 
 /// The capture mode on Windows, given the token's text and whether the
 /// process's own hardening succeeded. Does not return: every way out ends
@@ -84,28 +90,31 @@ pub(super) fn run_with<S: Capture>(system: &S, token: &OsStr, hardened: bool, ho
         to_child,
         to_host,
     } = taken;
+    let region = Arc::new(region);
+    let mut sender = QueueSender::new(Arc::clone(&region), Direction::ToHost, Arc::new(to_host));
     let host = Arc::new(ProcessWatch::new(watch));
+    // The two parks are test hooks (`Hooks::NONE` in the product, where
+    // both branches are a test of a constant `false`); each first tells
+    // the host that the child holds its handles.
+    if hooks.park_before_watch {
+        ready_and_park(&mut sender);
+    }
     if watch_the_host(Arc::clone(&host)).is_err() {
         return EXIT_REFUSED;
     }
     if hooks.hang_before_run {
-        loop {
-            thread::park();
-        }
+        ready_and_park(&mut sender);
     }
     let Ok(ask) = sys::event() else {
         return EXIT_REFUSED;
     };
-    let region = Arc::new(region);
-    let sender = QueueSender::new(Arc::clone(&region), Direction::ToHost, Arc::new(to_host));
-    let receiver = QueueReceiver::new(Arc::clone(&region), Direction::ToChild, Arc::clone(&host));
-    let wake = EventWake::new(
+    let (receiver, wake) = incoming(
+        Arc::clone(&region),
+        Direction::ToChild,
+        host,
         Arc::new(ask),
         Arc::new(to_child),
         None,
-        host,
-        Arc::clone(&region),
-        Direction::ToChild,
     );
     let exit: Exit = Arc::new(sys::end_this_process);
     let side = ChildSide::new(
@@ -194,6 +203,21 @@ pub(super) fn take(token: &Token) -> Result<Taken, Refused> {
         to_child,
         to_host,
     })
+}
+
+/// Tells the host, by one fixed `Log` record, that the child holds its
+/// handles, then parks this thread for good: a test hook's.
+fn ready_and_park(sender: &mut QueueSender) -> ! {
+    let _ = sender.put(
+        &Record::Log {
+            code: READY_LOG_CODE,
+            numbers: [0; 3],
+        }
+        .encode(),
+    );
+    loop {
+        thread::park();
+    }
 }
 
 /// Starts the thread that ends this process with 1 when the host ends (3

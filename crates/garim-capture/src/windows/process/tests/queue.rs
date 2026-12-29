@@ -70,7 +70,7 @@ fn an_empty_queue_gives_nothing() {
         QueueReader::new(&words, &mut head).take(&mut into),
         Read::Empty
     );
-    assert!(!has_bytes(&words));
+    assert!(!has_bytes(&words, head));
 }
 
 #[test]
@@ -98,14 +98,26 @@ fn a_closed_queue_is_read_to_its_end_first() {
     let mut writer = QueueWriter::new(&words, &mut tail);
     assert_eq!(writer.put(&bytes(64, 3)), Wrote::Done);
     writer.close();
-    assert!(has_bytes(&words));
+    assert!(has_bytes(&words, 0));
     let mut into = [0; 64];
     let mut reader = QueueReader::new(&words, &mut head);
     assert_eq!(reader.take(&mut into), Read::Bytes(64));
     assert_eq!(&into[..], &bytes(64, 3)[..]);
     assert_eq!(reader.take(&mut into), Read::Closed);
     // A closed queue stays a hint for the wake after it was drained.
-    assert!(has_bytes(&words));
+    assert!(has_bytes(&words, head));
+}
+
+#[test]
+fn a_head_word_the_peer_rewrote_is_no_hint() {
+    let words = queue();
+    // Nothing written; the peer scribbles the head word.
+    words[1].store(64, Ordering::SeqCst);
+    assert!(!has_bytes(&words, 0));
+    // A tail a correct writer could not have written is a hint: the take
+    // then says `Broken`.
+    words[0].store(12, Ordering::SeqCst);
+    assert!(has_bytes(&words, 0));
 }
 
 #[test]

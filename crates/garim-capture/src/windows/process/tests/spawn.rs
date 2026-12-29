@@ -4,7 +4,9 @@
 
 use std::ffi::{OsStr, OsString};
 
-use super::super::spawn::{EXIT_TERMINATED, ProcessWatch, TOKEN_ARGUMENT, Token, command_line};
+use super::super::spawn::{
+    EXIT_TERMINATED, Hooks, ProcessWatch, TOKEN_ARGUMENT, Token, command_line, start_child,
+};
 use super::super::sys;
 use super::ended_process;
 use crate::process::seams::Exited;
@@ -114,4 +116,15 @@ fn a_watch_on_an_ended_process_says_exited_and_terminate_is_harmless() {
     watch.terminate();
     watch.terminate();
     assert_ne!(sys::exit_code(watch.process()), Some(EXIT_TERMINATED));
+}
+
+#[test]
+fn a_refused_executable_is_a_start_error() {
+    // A directory is no executable: `CreateProcessW` refuses it and no
+    // process exists.
+    let exe = std::env::current_exe().unwrap();
+    let directory = exe.parent().unwrap().as_os_str().to_owned();
+    let line = command_line(&directory, &[], &token()).unwrap();
+    let job = sys::job_kill_on_close().unwrap();
+    assert!(start_child(&directory, &line, &job, &Hooks::NONE).is_err());
 }

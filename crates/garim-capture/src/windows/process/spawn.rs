@@ -37,9 +37,17 @@ pub(crate) struct Hooks {
     /// The first start of this process fails to make the job (the helper
     /// only).
     pub(crate) job_fails_once: bool,
-    /// The child parks its main thread after its watch thread started.
+    /// The child tells its host it is ready and parks its main thread
+    /// after its watch thread started.
     pub(crate) hang_before_run: bool,
+    /// The child tells its host it is ready and parks its main thread
+    /// before its watch thread starts: only the job can end it then.
+    pub(crate) park_before_watch: bool,
 }
+
+/// The `Log` code a parked child sends to say it holds its handles (the
+/// two park hooks only; never sent in the product).
+pub(crate) const READY_LOG_CODE: u16 = 0x01FF;
 
 impl Hooks {
     /// No hook: the product's value.
@@ -47,6 +55,7 @@ impl Hooks {
         in_job_says: None,
         job_fails_once: false,
         hang_before_run: false,
+        park_before_watch: false,
     };
 }
 

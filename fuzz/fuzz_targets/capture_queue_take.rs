@@ -42,7 +42,7 @@ fuzz_target!(|data: &[u8]| {
             AtomicU64::new(u64::from_le_bytes(word))
         })
         .collect();
-    let _ = has_bytes(&words);
+    let _ = has_bytes(&words, reader_head);
     let mut into = vec![0; into_len];
     match QueueReader::new(&words, &mut reader_head).take(&mut into) {
         Read::Bytes(count) => {

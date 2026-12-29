@@ -9,6 +9,7 @@ mod enter;
 mod memory;
 mod policy;
 mod queue;
+mod sequences;
 mod spawn;
 
 use std::ffi::OsString;
@@ -29,5 +30,10 @@ fn ended_process() -> Owned {
         sys::wait_any(&[process.raw()], Duration::from_secs(30)),
         Signalled::Index(0)
     );
+    // libtest rejects an unknown option before it runs any test and exits
+    // with 101 (the standard library's `library/test/src/lib.rs`,
+    // `test_main`: `parse_opts` fails, "error: {msg}", `ERROR_EXIT_CODE`):
+    // anything else would mean the stand-in ran this suite.
+    assert_eq!(sys::exit_code(&process), Some(101));
     process
 }

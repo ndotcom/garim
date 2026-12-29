@@ -132,17 +132,15 @@ fn row_02_a_request_while_one_is_under_way_joins_it() {
 }
 
 #[test]
-fn row_03_a_declined_device_request_then_a_user_request_is_judged_on_its_own() {
+fn row_03_a_declined_user_request_leaves_no_cause_for_a_later_device_request() {
     let mut rig = rig(WhenGone::OpenDefault);
     rig.deliver();
-    assert_eq!(rig.request(ReopenCause::Device), Asked::Nothing);
+    assert_eq!(rig.request(ReopenCause::User), Asked::Nothing);
     // The receivers fall silent: no longer delivering.
     let _ = rig.silent();
-    assert_eq!(rig.request(ReopenCause::User), Asked::Act);
-    assert_eq!(
-        rig.policy.device_rule().look_up,
-        LookUp::TheDeviceOrFirstListed
-    );
+    assert_eq!(rig.request(ReopenCause::Device), Asked::Act);
+    // The declined user's cause was not kept: a device's alone looks up.
+    assert_eq!(rig.policy.device_rule().look_up, LookUp::TheDevice);
 }
 
 #[test]

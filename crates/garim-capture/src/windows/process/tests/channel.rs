@@ -5,10 +5,11 @@
 //! bounded; the two that expect a timeout wait 10 ms.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
-use super::super::channel::{EventWake, FrameNotify, QueueReceiver, QueueSender};
+use super::super::channel::{EventWake, FrameNotify, QueueReceiver, QueueSender, incoming};
 use super::super::memory::{Direction, WinRegion, region_bytes};
 use super::super::queue::{QueueWriter, Wrote};
 use super::super::spawn::ProcessWatch;
@@ -41,15 +42,14 @@ fn rig(peer: ProcessWatch) -> Rig {
     let to_host = Arc::new(sys::event().unwrap());
     let frame = Arc::new(sys::event().unwrap());
     let ask = Arc::new(sys::event().unwrap());
-    let wake = EventWake::new(
+    let (receiver, wake) = incoming(
+        Arc::clone(&region),
+        Direction::ToHost,
+        peer,
         ask,
         Arc::clone(&to_host),
         Some(Arc::clone(&frame)),
-        Arc::clone(&peer),
-        Arc::clone(&region),
-        Direction::ToHost,
     );
-    let receiver = QueueReceiver::new(Arc::clone(&region), Direction::ToHost, peer);
     Rig {
         region,
         to_host,
@@ -91,17 +91,15 @@ fn a_record_wakes_the_wait() {
     assert_eq!(into, record(1));
 }
 
+/// An ask made before the wait or during it is the same event, signalled
+/// before or while the one wait call runs: the "during" case has no state
+/// that would make its order real without a sleep, so it is this test.
 #[test]
 fn an_ask_before_the_wait_returns_asked_once() {
     let mut rig = rig(alive());
     rig.wake.waker().ask();
     assert_eq!(rig.wake.wait(BOUND), Woke::Asked);
     assert_eq!(rig.wake.wait(SHORT), Woke::TimedOut);
-}
-
-#[test]
-fn an_ask_during_the_wait_returns_asked() {
-    let mut rig = rig(alive());
     let waker = rig.wake.waker();
     let asking = thread::spawn(move || waker.ask());
     assert_eq!(rig.wake.wait(BOUND), Woke::Asked);
@@ -129,6 +127,16 @@ fn bytes_already_there_return_record_without_a_signal() {
     );
     // No event was set: the memory is the truth.
     assert_eq!(rig.wake.wait(SHORT), Woke::Record);
+}
+
+#[test]
+fn a_peer_that_rewrites_the_head_does_not_wake_the_wait() {
+    let mut rig = rig(alive());
+    // Nothing written; the peer scribbles the reader's head word.
+    rig.region.queue(Direction::ToHost)[1].store(64, Ordering::SeqCst);
+    assert_eq!(rig.wake.wait(SHORT), Woke::TimedOut);
+    let mut into = [0; 64];
+    assert_eq!(rig.receiver.take(&mut into), Ok(0));
 }
 
 #[test]

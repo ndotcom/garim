@@ -56,7 +56,7 @@ fn the_policy_opens_the_device_asked_for() {
 }
 
 #[test]
-fn the_ring_is_initialised_before_the_child_runs_and_the_child_is_in_our_job() {
+fn the_start_initialises_the_ring_and_puts_the_child_in_our_job() {
     let initialised = AtomicU64::new(0);
     let started = WindowsBackend::new()
         .start(size(), &|words| {
@@ -96,7 +96,10 @@ fn no_handle_is_inheritable() {
 }
 
 #[test]
-fn a_child_found_outside_the_job_is_terminated_and_is_a_start_error() {
+fn a_child_found_outside_the_job_is_a_start_error() {
+    // That the child is also terminated is not asserted here: the start
+    // drops its handle on the error, so the test has no handle to read its
+    // exit code through; `start_child` terminates it before it returns.
     let hooks = Hooks {
         in_job_says: Some(false),
         ..Hooks::NONE

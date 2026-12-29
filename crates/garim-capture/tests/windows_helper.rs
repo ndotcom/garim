@@ -20,8 +20,9 @@ use std::io::Read;
 use std::process::{Child, Command, Stdio};
 
 use garim_capture::windows_helper_roles::{
-    CHILD_ENDED, FIRST_NONE, FIRST_OPENED, IN_ORDER, JOB_FIRST_FAILED, JOB_SECOND_STARTED,
-    PEER_GONE, STREAM_FAILED_OTHER, STREAM_TIMED_OUT, TORN, exit_line,
+    ALL_TOKENS_REFUSED, CHILD_ENDED, COPY_TORN, FIRST_NONE, FIRST_OPENED, IN_ORDER, IN_OUR_JOB,
+    JOB_FIRST_FAILED, JOB_SECOND_STARTED, PEEK_LAST_WHOLE, PEER_GONE, PIPE_ENDED, RECORDS_THEN_END,
+    RUNS_AFTER_DROP, STREAM_FAILED_OTHER, STREAM_TIMED_OUT, exit_line,
 };
 
 const HELPER: &str = env!("CARGO_BIN_EXE_capture-helper");
@@ -67,6 +68,10 @@ fn has(lines: &[String], line: &str) -> bool {
 
 #[test]
 fn closing_the_job_ends_the_child() {
+    // The child said it was ready (so it holds its handles and will not
+    // refuse) and parked before its watch on the host started, so neither
+    // its watch nor its channel can end it: when its host is killed, only
+    // the closing of the host's job can.
     let lines = run("windows-outer", &["job-ends"]);
     assert!(has(&lines, CHILD_ENDED), "{lines:?}");
 }
@@ -114,8 +119,12 @@ fn a_panic_on_the_childs_capture_thread_ends_it_with_4() {
 
 #[test]
 fn a_child_killed_inside_a_publish_leaves_a_torn_slot_then_the_peers_end() {
+    // The child published 1 to 3 and was killed inside the publish of 4,
+    // which laps the slot of 1: never a frame of the torn slot, never
+    // `Malformed`.
     let lines = run("windows-host-torn", &[]);
-    assert!(has(&lines, TORN), "{lines:?}");
+    assert!(has(&lines, COPY_TORN), "{lines:?}");
+    assert!(has(&lines, PEEK_LAST_WHOLE), "{lines:?}");
     assert!(has(&lines, PEER_GONE), "{lines:?}");
 }
 
@@ -144,4 +153,57 @@ fn a_child_that_dies_mid_stream_fails_the_stream_at_once() {
     assert!(has(&lines, STREAM_FAILED_OTHER), "{lines:?}");
     // At once: no receiver's wait timed out before the error came.
     assert!(!has(&lines, STREAM_TIMED_OUT), "{lines:?}");
+}
+
+#[test]
+fn nothing_is_inherited() {
+    let lines = run("windows-host-nothing-inherited", &[]);
+    assert!(has(&lines, PIPE_ENDED), "{lines:?}");
+}
+
+#[test]
+fn a_wrong_token_is_refused_with_2() {
+    let lines = run("windows-host-bad-tokens", &[]);
+    assert!(has(&lines, ALL_TOKENS_REFUSED), "{lines:?}");
+}
+
+#[test]
+fn a_child_that_exits_after_a_record_is_read_then_ended() {
+    let lines = run("windows-host-code", &["windows-child-capture-panics"]);
+    assert!(has(&lines, RECORDS_THEN_END), "{lines:?}");
+}
+
+#[test]
+fn a_child_that_exits_before_taking_anything_is_seen_by_its_process() {
+    // The unhardened child refuses before it takes a handle: no record,
+    // and its end is seen through its process.
+    let lines = run("windows-host-code", &["windows-child-unhardened"]);
+    assert!(has(&lines, FIRST_NONE), "{lines:?}");
+    assert!(has(&lines, CHILD_ENDED), "{lines:?}");
+}
+
+#[test]
+fn terminate_ends_a_suspended_child() {
+    let lines = run("windows-host-terminate-suspended", &[]);
+    assert!(has(&lines, CHILD_ENDED), "{lines:?}");
+    assert!(has(&lines, &exit_line(5)), "{lines:?}");
+}
+
+#[test]
+fn terminate_ends_a_child_that_ignores_its_channel() {
+    let lines = run("windows-host-terminate-ignoring", &[]);
+    assert!(has(&lines, CHILD_ENDED), "{lines:?}");
+    assert!(has(&lines, &exit_line(5)), "{lines:?}");
+}
+
+#[test]
+fn a_dropped_watch_ends_no_child() {
+    let lines = run("windows-host-dropped-watch", &[]);
+    assert!(has(&lines, RUNS_AFTER_DROP), "{lines:?}");
+}
+
+#[test]
+fn a_start_inside_an_outer_job_with_a_ui_limit_is_in_our_job() {
+    let lines = run("windows-host-outer-ui-job", &[]);
+    assert!(has(&lines, IN_OUR_JOB), "{lines:?}");
 }

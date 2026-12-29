@@ -10,6 +10,7 @@
 //! at most four handles: no polling and no thread for the transport.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::memory::{Direction, WinRegion};
@@ -40,6 +41,9 @@ impl QueueSender {
 }
 
 impl Sender for QueueSender {
+    /// `PeerGone` after a failed signal is the one case in which the bytes
+    /// were written: `SetEvent` on an event this side owns fails only when
+    /// the handle is gone, and the channel is over then.
     fn put(&mut self, record: &[u8]) -> Put {
         let words = self.region.queue(self.direction);
         match QueueWriter::new(words, &mut self.tail).put(record) {
@@ -61,28 +65,51 @@ impl Drop for QueueSender {
 pub struct QueueReceiver {
     region: Arc<WinRegion>,
     direction: Direction,
-    head: u64,
+    /// The reader's own count of bytes read, shared with the wake of the
+    /// same queue (never the head word in the memory, which the peer can
+    /// write); stored only by this receiver.
+    head: Arc<AtomicU64>,
     peer: Arc<ProcessWatch>,
 }
 
-impl QueueReceiver {
-    /// The receiver of the queue `direction` of `region`, whose writer
-    /// lives in `peer`.
-    pub(super) fn new(
-        region: Arc<WinRegion>,
-        direction: Direction,
-        peer: Arc<ProcessWatch>,
-    ) -> Self {
-        QueueReceiver {
-            region,
-            direction,
-            head: 0,
-            peer,
-        }
-    }
+/// The receiving half of the queue `direction` of `region` and the wake
+/// that watches it, sharing the reader's own head: the wake waits on
+/// `ask` (this process's own, never shared), `incoming` (set by the peer's
+/// sender), `frame` (the host's frame event; `None` in the child) and
+/// `peer`, the process the writer lives in.
+pub(super) fn incoming(
+    region: Arc<WinRegion>,
+    direction: Direction,
+    peer: Arc<ProcessWatch>,
+    ask: Arc<Owned>,
+    incoming: Arc<Owned>,
+    frame: Option<Arc<Owned>>,
+) -> (QueueReceiver, EventWake) {
+    let head = Arc::new(AtomicU64::new(0));
+    let receiver = QueueReceiver {
+        region: Arc::clone(&region),
+        direction,
+        head: Arc::clone(&head),
+        peer: Arc::clone(&peer),
+    };
+    let wake = EventWake {
+        ask,
+        incoming,
+        frame,
+        peer,
+        region,
+        direction,
+        head,
+    };
+    (receiver, wake)
+}
 
+impl QueueReceiver {
     fn read(&mut self, into: &mut [u8]) -> Read {
-        QueueReader::new(self.region.queue(self.direction), &mut self.head).take(into)
+        let mut head = self.head.load(Ordering::Relaxed);
+        let read = QueueReader::new(self.region.queue(self.direction), &mut head).take(into);
+        self.head.store(head, Ordering::Relaxed);
+        read
     }
 }
 
@@ -104,7 +131,8 @@ impl Receiver for QueueReceiver {
 }
 
 /// What one side waits on: its own ask, the incoming queue's event, the
-/// frame event (the host's only) and the peer's process.
+/// frame event (the host's only) and the peer's process. Made by
+/// [`incoming`] with its receiver.
 pub struct EventWake {
     ask: Arc<Owned>,
     incoming: Arc<Owned>,
@@ -112,32 +140,16 @@ pub struct EventWake {
     peer: Arc<ProcessWatch>,
     region: Arc<WinRegion>,
     direction: Direction,
+    /// The receiver's own head (see [`QueueReceiver`]).
+    head: Arc<AtomicU64>,
 }
 
 impl EventWake {
-    /// The wake over `ask` (this process's own, never shared), `incoming`
-    /// (set by the peer's sender of the queue `direction`), `frame` (the
-    /// host's frame event; `None` in the child) and `peer`.
-    pub(super) fn new(
-        ask: Arc<Owned>,
-        incoming: Arc<Owned>,
-        frame: Option<Arc<Owned>>,
-        peer: Arc<ProcessWatch>,
-        region: Arc<WinRegion>,
-        direction: Direction,
-    ) -> Self {
-        EventWake {
-            ask,
-            incoming,
-            frame,
-            peer,
-            region,
-            direction,
-        }
-    }
-
     fn has_bytes(&self) -> bool {
-        has_bytes(self.region.queue(self.direction))
+        has_bytes(
+            self.region.queue(self.direction),
+            self.head.load(Ordering::Relaxed),
+        )
     }
 }
 

@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicU64;
 
 use garim_core::FrameSize;
 
-use super::channel::{EventWake, QueueReceiver, QueueSender};
+use super::channel::{EventWake, QueueReceiver, QueueSender, incoming};
 use super::memory::{Direction, WinRegion, region_bytes};
 use super::policy::WindowsPolicy;
 use super::spawn::{self, Hooks, ProcessWatch, Token, command_line, start_child};
@@ -84,6 +84,8 @@ impl Backend for WindowsBackend {
     type Receiver = QueueReceiver;
     type Wake = EventWake;
 
+    /// Waits on nothing: bounded by one `CreateProcessW`, whose time the
+    /// system decides and which is not measured here.
     fn start(
         &self,
         size: FrameSize,
@@ -123,21 +125,18 @@ impl Backend for WindowsBackend {
         let line = command_line(exe.as_os_str(), &self.arguments, &token).ok_or(StartError)?;
         let child = started(start_child(exe.as_os_str(), &line, &job, &self.hooks))?;
         let watch = Arc::new(ProcessWatch::new(child));
+        let (receiver, wake) = incoming(
+            Arc::clone(&region),
+            Direction::ToHost,
+            Arc::clone(&watch),
+            ask,
+            to_host,
+            Some(frame),
+        );
         Ok(Started {
             sender: QueueSender::new(Arc::clone(&region), Direction::ToChild, to_child),
-            receiver: QueueReceiver::new(
-                Arc::clone(&region),
-                Direction::ToHost,
-                Arc::clone(&watch),
-            ),
-            wake: EventWake::new(
-                ask,
-                to_host,
-                Some(frame),
-                Arc::clone(&watch),
-                Arc::clone(&region),
-                Direction::ToHost,
-            ),
+            receiver,
+            wake,
             region,
             child: watch,
         })

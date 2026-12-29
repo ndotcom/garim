@@ -194,15 +194,15 @@ impl<'a> QueueReader<'a> {
     }
 }
 
-/// Whether the queue in `words` has bytes or is closed, read from its
-/// words: a HINT for the wake, which then takes and judges with the
-/// reader's own head; a slice too short is a hint too (the take says
-/// `Broken`).
-pub(super) fn has_bytes(words: &[AtomicU64]) -> bool {
-    match (words.get(TAIL), words.get(HEAD), words.get(CLOSED)) {
-        (Some(tail), Some(head), Some(closed)) => {
-            tail.load(Ordering::Acquire) != head.load(Ordering::Acquire)
-                || closed.load(Ordering::Acquire) == 1
+/// Whether the queue in `words` has bytes past the reader's own `head`, or
+/// is closed: a HINT for the wake, which then takes and judges. The head
+/// word in the memory is never read (the peer could rewrite it); a tail a
+/// correct writer could not have written, or a slice too short, is a hint
+/// too, and the take then says `Broken`.
+pub(super) fn has_bytes(words: &[AtomicU64], head: u64) -> bool {
+    match (words.get(TAIL), words.get(CLOSED)) {
+        (Some(tail), Some(closed)) => {
+            tail.load(Ordering::Acquire) != head || closed.load(Ordering::Acquire) == 1
         }
         _ => true,
     }

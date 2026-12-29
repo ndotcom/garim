@@ -36,9 +36,9 @@ use ::windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, INFINITE, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE,
-    STARTF_FORCEOFFFEEDBACK, STARTUPINFOEXW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForMultipleObjects, WaitForSingleObject,
+    PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_DUP_HANDLE, PROCESS_INFORMATION,
+    PROCESS_SYNCHRONIZE, STARTF_FORCEOFFFEEDBACK, STARTUPINFOEXW, SetEvent, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
 };
 use ::windows::Win32::System::WindowsProgramming::PUBLIC_OBJECT_TYPE_INFORMATION;
 use ::windows::core::{BOOL, PCWSTR, PWSTR};
@@ -127,7 +127,7 @@ pub(super) fn event() -> io::Result<Owned> {
 }
 
 /// An unnamed mutex: an object of another kind, for the kind check's test.
-#[cfg(test)]
+#[cfg(any(test, feature = "helper"))]
 pub(super) fn mutex() -> io::Result<Owned> {
     use ::windows::Win32::System::Threading::CreateMutexW;
     // SAFETY: no security attributes and no name.
@@ -288,6 +288,27 @@ impl Drop for AttributeList {
 /// (the job list attribute), with no busy cursor; closes the thread
 /// handle and returns the process's.
 pub(super) fn start_in_job(exe: &OsStr, command_line: &OsStr, job: &Owned) -> io::Result<Owned> {
+    start_with(exe, command_line, job, PROCESS_CREATION_FLAGS(0))
+}
+
+/// [`start_in_job`] with the process's first thread suspended (the
+/// helper's look at a terminate of a process that has run nothing).
+#[cfg(feature = "helper")]
+pub(super) fn start_suspended_in_job(
+    exe: &OsStr,
+    command_line: &OsStr,
+    job: &Owned,
+) -> io::Result<Owned> {
+    use ::windows::Win32::System::Threading::CREATE_SUSPENDED;
+    start_with(exe, command_line, job, CREATE_SUSPENDED)
+}
+
+fn start_with(
+    exe: &OsStr,
+    command_line: &OsStr,
+    job: &Owned,
+    more: PROCESS_CREATION_FLAGS,
+) -> io::Result<Owned> {
     let exe: Vec<u16> = exe.encode_wide().chain(once(0)).collect();
     let mut line: Vec<u16> = command_line.encode_wide().chain(once(0)).collect();
     // Microsoft: the attribute's value "must persist until the attribute
@@ -332,7 +353,7 @@ pub(super) fn start_in_job(exe: &OsStr, command_line: &OsStr, job: &Owned) -> io
             None,
             None,
             false,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | more,
             None,
             PCWSTR::null(),
             &startup.StartupInfo,
@@ -527,4 +548,44 @@ pub(super) fn process_id(process: &Owned) -> u32 {
     use ::windows::Win32::System::Threading::GetProcessId;
     // SAFETY: `process` is an owned process handle.
     unsafe { GetProcessId(process.raw()) }
+}
+
+/// Sets the inherit flag of `handle` (a handle of the standard library's,
+/// for the helper's check that a child inherits nothing).
+#[cfg(feature = "helper")]
+pub(super) fn make_inheritable(handle: std::os::windows::io::RawHandle) -> io::Result<()> {
+    use ::windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    // SAFETY: `handle` is a live handle the caller owns for the call.
+    unsafe { SetHandleInformation(HANDLE(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+        .map_err(os)
+}
+
+/// Puts this process into a new job whose processes may not use handles
+/// of user objects of processes outside it (`JOB_OBJECT_UILIMIT_HANDLES`):
+/// the outer job some launchers start programs in.
+#[cfg(feature = "helper")]
+pub(super) fn enter_a_ui_limited_job() -> io::Result<Owned> {
+    use ::windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, JOB_OBJECT_UILIMIT_HANDLES, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+        JobObjectBasicUIRestrictions,
+    };
+    // SAFETY: no security attributes and no name.
+    let job = Owned::new(unsafe { CreateJobObjectW(None, PCWSTR::null()) })?;
+    let limits = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+        UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES,
+    };
+    // SAFETY: `limits` is a local of the size passed, which outlives the
+    // call; `job` is owned.
+    unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JobObjectBasicUIRestrictions,
+            (&raw const limits).cast::<c_void>(),
+            size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+        )
+    }
+    .map_err(os)?;
+    // SAFETY: `job` is owned; the pseudo-handle of this process.
+    unsafe { AssignProcessToJobObject(job.raw(), GetCurrentProcess()) }.map_err(os)?;
+    Ok(job)
 }
