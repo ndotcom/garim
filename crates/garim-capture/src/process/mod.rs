@@ -4,8 +4,13 @@
 //! The backends supply the memory, the channel and the wake behind seams.
 
 mod child;
-#[cfg(any(test, feature = "fake"))]
+#[cfg(any(test, feature = "fake", feature = "helper"))]
 mod fake;
-mod records;
-mod ring;
+mod gate;
+pub mod hardening;
+mod host;
+mod policy;
+pub(crate) mod reader;
+pub(crate) mod records;
+pub(crate) mod ring;
 mod seams;

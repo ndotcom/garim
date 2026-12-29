@@ -18,7 +18,7 @@ use garim_core::{
 };
 
 use super::*;
-use crate::capture::{END_FINAL_BOUND, EndState, Ending};
+use crate::capture::{END_FINAL_BOUND, EndState, Ending, How};
 use crate::handoff::{PooledFrame, output_for};
 use crate::linux::mjpeg;
 use crate::linux::mjpeg::tests as mjpeg_tests;
@@ -1396,8 +1396,8 @@ fn an_end_reports_the_threads_finish() {
     let ending = running.end(start);
     // The receivers are closed by the thread's teardown.
     let (mut ending, state) = settled(ending, start);
-    assert_eq!(state, EndState::Ended);
-    assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::Ended);
+    assert_eq!(state, EndState::Ended(How::ByItself));
+    assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::Ended(How::ByItself));
     assert!(calls.log().contains(&Call::Close(DEVICE)));
     assert!(OpenGuard::acquire().is_ok());
     let closed = kind_of(&receivers[0].next_frame(Duration::ZERO));
@@ -1429,7 +1429,7 @@ fn a_thread_that_does_not_finish_is_not_ended_then_ended() {
             }
         }
     });
-    assert_eq!(state, EndState::Ended);
+    assert_eq!(state, EndState::Ended(How::ByItself));
     assert!(OpenGuard::acquire().is_ok());
 }
 
@@ -1447,7 +1447,7 @@ fn a_panicking_thread_reads_ended_with_the_guard_released() {
     wait_parked(&calls);
     let start = Instant::now();
     let (_ending, state) = settled(running.end(start), start);
-    assert_eq!(state, EndState::Ended);
+    assert_eq!(state, EndState::Ended(How::ByItself));
     assert!(OpenGuard::acquire().is_ok());
 }
 

@@ -34,6 +34,8 @@ mod convert;
 mod ends;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+#[cfg(fuzzing)]
+pub mod fuzzing;
 mod handoff;
 #[cfg(target_os = "linux")]
 #[expect(unsafe_code, reason = "the V4L2 system calls, ADR-0013, ADR-0016")]
@@ -55,7 +57,7 @@ mod open_guard;
     not(test),
     expect(
         dead_code,
-        reason = "used by the capture process's later slices (ADR-0032)"
+        reason = "no product path uses the capture process until each system's switch (ADR-0032, D1)"
     )
 )]
 mod process;
@@ -69,13 +71,16 @@ mod windows;
 #[cfg(all(target_os = "macos", feature = "helper"))]
 #[doc(hidden)]
 pub use macos::helper_roles;
+/// What a capture process checks of its own hardening (D13).
+pub use process::hardening;
 // Test hooks for `tests/delay_load.rs` (test-only feature `fake`).
 #[cfg(all(windows, feature = "fake"))]
 pub use windows::media_foundation_libraries_loaded;
 
 pub use capture::{
     Access, ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics,
-    END_FINAL_BOUND, EndState, Ending, Ends, OnArrival, RateRange, ReopenCause, Reopener, WhenGone,
+    END_ASK_BOUND, END_FINAL_BOUND, EndState, Ending, Ends, Haste, How, OnArrival, RateRange,
+    ReopenCause, Reopener, WhenGone,
 };
 pub use convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 pub use handoff::{FrameReceiver, PooledFrame, output_for};

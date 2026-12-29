@@ -14,7 +14,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use garim_core::FrameSize;
+use garim_core::{CaptureTime, FrameSize};
+
+use super::policy::ReopenPolicy;
+use crate::capture::{DeviceId, WhenGone};
+
+/// The capture clock the host reads: `capture_now` in the product, a
+/// hand-moved one in tests (D11). The reopen policy's rules, the ready
+/// bound and the ring's time check are all counted on it.
+pub type Clock = Arc<dyn Fn() -> CaptureTime + Send + Sync>;
 
 /// The memory both processes map, seen as words.
 pub trait Region: Send + Sync + 'static {
@@ -113,18 +121,10 @@ pub trait Exited: Send + Sync + 'static {
 }
 
 /// A backend could not start a child (`ProcessNotStarted` to the caller).
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "the host (ADR-0032, slice T2's piece B2) uses it")
-)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StartError;
 
 /// What a backend's [`Backend::start`] hands the host for one child.
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "the host (ADR-0032, slice T2's piece B2) uses it")
-)]
 pub struct Started<B: Backend + ?Sized> {
     /// The memory the child writes its ring into.
     pub region: Arc<B::Region>,
@@ -139,10 +139,6 @@ pub struct Started<B: Backend + ?Sized> {
 }
 
 /// A system's way of starting capture processes, used by the host.
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "the host (ADR-0032, slice T2's piece B2) uses it")
-)]
 pub trait Backend: Send + Sync + 'static {
     /// The shared memory.
     type Region: Region;
@@ -162,6 +158,10 @@ pub trait Backend: Send + Sync + 'static {
         size: FrameSize,
         init: &dyn Fn(&[AtomicU64]),
     ) -> Result<Started<Self>, StartError>;
+
+    /// The reopen policy for one camera, made by the host's `open` with
+    /// the request's device and `WhenGone` (D17).
+    fn policy(&self, device: &DeviceId, when_gone: WhenGone) -> Box<dyn ReopenPolicy>;
 
     /// The fixed words of a log code the backend owns (0x0100 and above,
     /// D20); `None` for a code it does not know.

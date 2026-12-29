@@ -1578,7 +1578,8 @@ pub(crate) fn rearms(error: &StageError, cause: RetryCause) -> bool {
             CaptureErrorKind::Busy
             | CaptureErrorKind::FormatNotOffered
             | CaptureErrorKind::Timeout
-            | CaptureErrorKind::Other => false,
+            | CaptureErrorKind::Other
+            | CaptureErrorKind::ProcessNotStarted => false,
         },
         Stage::Detect
         | Stage::Track
@@ -3957,7 +3958,7 @@ mod tests {
 
     const CAUSES: [RetryCause; 3] = [RetryCause::Permission, RetryCause::Device, RetryCause::User];
 
-    const KINDS: [CaptureErrorKind; 7] = [
+    const KINDS: [CaptureErrorKind; 8] = [
         CaptureErrorKind::Permission,
         CaptureErrorKind::NoCamera,
         CaptureErrorKind::NotFound,
@@ -3965,6 +3966,7 @@ mod tests {
         CaptureErrorKind::FormatNotOffered,
         CaptureErrorKind::Timeout,
         CaptureErrorKind::Other,
+        CaptureErrorKind::ProcessNotStarted,
     ];
 
     const OTHER_STAGES: [Stage; 6] = [
@@ -3995,7 +3997,8 @@ mod tests {
                 CaptureErrorKind::Busy
                 | CaptureErrorKind::FormatNotOffered
                 | CaptureErrorKind::Timeout
-                | CaptureErrorKind::Other,
+                | CaptureErrorKind::Other
+                | CaptureErrorKind::ProcessNotStarted,
             ) => (false, false, true),
             Stage::Detect
             | Stage::Track

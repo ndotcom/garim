@@ -20,6 +20,8 @@ libfuzzer-sys = "0.4"
 # With a version, since deny.toml denies wildcards and cargo-deny counts a
 # path dependency without one as a wildcard.
 garim-vcam = { path = "../crates/garim-vcam", version = "0.0.0" }
+# The capture process's ring and record readers (ADR-0032).
+garim-capture = { path = "../crates/garim-capture", version = "0.0.0" }
 # The update manifest's reader, compiled by path (ADR-0026); the same
 # versions as garim-app's.
 minisign-verify = "0.3.0"
@@ -59,6 +61,20 @@ bench = false
 [[bin]]
 name = "own_cover"
 path = "fuzz_targets/own_cover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capture_ring_take"
+path = "fuzz_targets/capture_ring_take.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capture_records"
+path = "fuzz_targets/capture_records.rs"
 test = false
 doc = false
 bench = false

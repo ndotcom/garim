@@ -15,8 +15,8 @@ use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use garim_capture::fake::{FakeCapture, FakePicture, Layout, open_fake};
-use garim_core::{CaptureTime, FrameSize};
+use garim_capture::fake::{FakeCapture, FakePicture, Layout, ProcessRing, open_fake};
+use garim_core::{CaptureGeneration, CaptureTime, FrameBuffer, FrameSize, PixelFormat};
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -113,4 +113,26 @@ fn steady_state_publishes_and_takes_without_allocating() {
         let counted = allocations_in(|| (0..100).for_each(|_| frame()));
         assert_eq!(counted, 0, "{source:?}");
     }
+}
+
+/// The capture process's ring (ADR-0032): the child's publish, and the
+/// host's per-frame take (peek, copy into a pool slot, hand-off), with the
+/// consumer's take and drop, allocate nothing.
+#[test]
+fn the_rings_publish_and_take_allocate_nothing() {
+    let output = size(640, 360);
+    let (mut ring, mut receiver) = ProcessRing::new(output).unwrap();
+    let picture = FrameBuffer::new(PixelFormat::Bgra8, output).unwrap();
+    let mut time = 0;
+    let mut frame = || {
+        time += 33;
+        let at = CaptureTime::from_duration(Duration::from_millis(time));
+        let frame = picture.frame(CaptureGeneration::next(), 0, at);
+        assert!(ring.publish(&frame));
+        assert!(ring.take(at));
+        drop(receiver.next_frame(Duration::ZERO).unwrap());
+    };
+    frame();
+    let counted = allocations_in(|| (0..100).for_each(|_| frame()));
+    assert_eq!(counted, 0);
 }

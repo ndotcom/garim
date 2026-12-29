@@ -41,8 +41,8 @@ use self::calls::Real;
 pub use self::calls::boottime_now as capture_now;
 use self::stream::{Bounds, Running};
 use crate::capture::{
-    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, Ending, Ends, OnArrival,
-    Reopener,
+    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, Ending, Ends, Haste,
+    OnArrival, Reopener,
 };
 use crate::handoff::FrameReceiver;
 
@@ -177,7 +177,7 @@ pub struct V4l2Camera {
 /// panicked, which releases them in the same order); `NotEnded` from
 /// [`crate::END_FINAL_BOUND`] while it is still inside an ioctl.
 impl Ends for V4l2Camera {
-    fn end(self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+    fn end(self: Box<Self>, _haste: Haste, now: Instant) -> Box<dyn Ending> {
         self.running.end(now)
     }
 }

@@ -2213,7 +2213,7 @@ mod tests {
     /// Every capture error kind. The compiler checks only `forgets` below,
     /// whose match has no wildcard, so a new kind fails to compile there;
     /// that it is also added here, beside it, is left to whoever adds it.
-    const ALL: [CaptureErrorKind; 7] = [
+    const ALL: [CaptureErrorKind; 8] = [
         CaptureErrorKind::Permission,
         CaptureErrorKind::NoCamera,
         CaptureErrorKind::NotFound,
@@ -2221,6 +2221,7 @@ mod tests {
         CaptureErrorKind::FormatNotOffered,
         CaptureErrorKind::Timeout,
         CaptureErrorKind::Other,
+        CaptureErrorKind::ProcessNotStarted,
     ];
 
     fn forgets(kind: CaptureErrorKind) -> bool {
@@ -2230,7 +2231,8 @@ mod tests {
             | CaptureErrorKind::NotFound
             | CaptureErrorKind::Busy
             | CaptureErrorKind::FormatNotOffered
-            | CaptureErrorKind::Other => true,
+            | CaptureErrorKind::Other
+            | CaptureErrorKind::ProcessNotStarted => true,
             CaptureErrorKind::Timeout => false,
         }
     }

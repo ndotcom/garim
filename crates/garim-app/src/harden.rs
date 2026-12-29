@@ -325,6 +325,29 @@ pub(crate) fn narrow_library_import_search(_library: &std::path::Path) -> std::i
 mod tests {
     use super::*;
 
+    /// D13: the values a capture process checks of itself
+    /// (`garim_capture::hardening`) are the ones this module sets, until
+    /// this module reads them from there.
+    #[test]
+    fn the_childs_hardening_values_equal_hardens() {
+        use garim_capture::hardening;
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::ErrorReporting::WER_FAULT_REPORTING_FLAG_NOHEAP;
+            assert_eq!(error_mode_after(0), hardening::WINDOWS_ERROR_MODE);
+            assert_eq!(
+                WER_FAULT_REPORTING_FLAG_NOHEAP,
+                hardening::WINDOWS_FAULT_REPORTING_FLAGS
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(core_limit_to_zero(), Outcome::Done);
+            let limit = libc::rlim_t::from(hardening::CORE_LIMIT);
+            assert_eq!(core_limit(), (limit, limit));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn harden_makes_the_not_dumpable_step_only_in_release() {

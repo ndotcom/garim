@@ -2534,7 +2534,7 @@ mod tests {
 
     use view_model::Row;
 
-    const KINDS: [CaptureErrorKind; 7] = [
+    const KINDS: [CaptureErrorKind; 8] = [
         CaptureErrorKind::Permission,
         CaptureErrorKind::NoCamera,
         CaptureErrorKind::NotFound,
@@ -2542,6 +2542,7 @@ mod tests {
         CaptureErrorKind::FormatNotOffered,
         CaptureErrorKind::Timeout,
         CaptureErrorKind::Other,
+        CaptureErrorKind::ProcessNotStarted,
     ];
 
     /// Every stage but capture.
@@ -2597,7 +2598,9 @@ mod tests {
             CaptureErrorKind::NoCamera => Row::NoCamera,
             CaptureErrorKind::Permission => Row::CameraPermissionOff,
             CaptureErrorKind::FormatNotOffered => Row::CameraFormatUnusable,
-            CaptureErrorKind::Timeout | CaptureErrorKind::Other => Row::Stopped,
+            CaptureErrorKind::Timeout
+            | CaptureErrorKind::Other
+            | CaptureErrorKind::ProcessNotStarted => Row::Stopped,
         };
         for kind in KINDS {
             let view = after(failed_start(StageError::capture(kind)));
@@ -2666,8 +2669,12 @@ mod tests {
                     (Row::CameraCannotOpen, Some("state-strip-camera-silent"))
                 }
                 CaptureErrorKind::Permission => (Row::CameraPermissionOff, None),
-                // The policy's row for the neutral frame, which has no strip.
-                CaptureErrorKind::Timeout => (Row::Preparing, None),
+                // The policy's row for the neutral frame, which has no strip;
+                // the capture process's kind is not in the camera row's list
+                // (see the test below).
+                CaptureErrorKind::Timeout | CaptureErrorKind::ProcessNotStarted => {
+                    (Row::Preparing, None)
+                }
             };
             let read = facts(&view, Liveness::Live, None, false);
             let shown = view_model::window_view(&read, false);
@@ -2708,6 +2715,18 @@ mod tests {
         assert!(!short.camera_silent);
         let long = facts(&silent_for(SILENT_RUN), Liveness::Live, None, false);
         assert!(long.camera_silent && long.camera_unavailable);
+    }
+
+    /// `ProcessNotStarted` is a failed start's kind (the capture process's
+    /// open, ADR-0032); the list that reads "camera unavailable" names
+    /// what a camera itself reports, and it is left out of it on purpose:
+    /// standing on a running loop it reads neither unavailable nor silent.
+    #[test]
+    fn a_process_not_started_is_not_read_as_camera_unavailable() {
+        let view = standing(CaptureErrorKind::ProcessNotStarted);
+        let read = facts(&view, Liveness::Live, None, false);
+        assert!(!read.camera_unavailable);
+        assert!(!read.camera_silent);
     }
 
     #[test]

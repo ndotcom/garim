@@ -142,6 +142,13 @@ pub(crate) fn init(words: &[AtomicU64], size: FrameSize, start_value: u64) {
     }
 }
 
+/// The start's value a region's header carries, for a test that writes
+/// the ring as its child would.
+#[cfg(test)]
+pub(crate) fn start_value_of(words: &[AtomicU64]) -> Option<u64> {
+    words.get(AT_START).map(|word| word.load(Ordering::SeqCst))
+}
+
 /// Stores `bytes` into `words`, eight bytes a word in the machine's order,
 /// four words a step. `bytes` holds exactly `8 * words.len()` bytes.
 fn store_words(words: &[AtomicU64], bytes: &[u8]) {
@@ -228,8 +235,9 @@ impl<'a> Writer<'a> {
 
     /// [`Writer::publish`], running `before_even` after the slot's words
     /// are stored and before its even sequence number: the tests' seam, a
-    /// no-op in the product.
-    #[cfg(any(test, feature = "fake"))]
+    /// no-op in the product. Also under `helper`, so a lane's helper child
+    /// can be stopped inside a publish (D18).
+    #[cfg(any(test, feature = "fake", feature = "helper"))]
     pub(crate) fn publish_with(
         &mut self,
         frame: &Frame<'_>,

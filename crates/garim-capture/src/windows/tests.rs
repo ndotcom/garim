@@ -70,6 +70,7 @@ use super::types::{Packing, SampleLayout, matrix_of, native_matrix, range_of, sa
 use super::{MediaFoundationCamera, OwnerStart, camera_diagnostics, open_with, start_owner};
 use crate::capture::{
     ActiveFormat, CaptureRequest, Device, DeviceId, END_FINAL_BOUND, EndState, Ending, Ends,
+    Haste, How,
 };
 use crate::choose::media_foundation::{NativeType, Plan, Subtype};
 use crate::convert::{ColourRange, Matrix, SourcePicture, SourcePlanes};
@@ -3303,12 +3304,12 @@ fn an_end_reports_a_release_as_ended() {
     let (camera, inbox, closed_signal) = camera_with_a_stuck_owner(ready());
     // An arbitrary origin; every time passed is it plus a chosen duration.
     let start = Instant::now();
-    let mut ending = Box::new(camera).end(start);
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
     assert!(matches!(inbox.try_recv(), Ok(Command::Close)));
     assert_eq!(ending.state(start), EndState::Ending);
     closed_signal.send(Closed::Released).unwrap();
-    assert_eq!(ending.state(start), EndState::Ended);
-    assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::Ended);
+    assert_eq!(ending.state(start), EndState::Ended(How::ByItself));
+    assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::Ended(How::ByItself));
 }
 
 /// The ask does not receive, so a signal sent before `end` is still read.
@@ -3317,15 +3318,15 @@ fn an_end_after_the_owner_already_closed_is_still_ended() {
     let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(ready());
     closed_signal.send(Closed::Released).unwrap();
     let start = Instant::now();
-    let mut ending = Box::new(camera).end(start);
-    assert_eq!(ending.state(start), EndState::Ended);
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
+    assert_eq!(ending.state(start), EndState::Ended(How::ByItself));
 }
 
 #[test]
 fn a_leaked_close_is_not_ended_for_good() {
     let (camera, _steps) = owned_camera(Flush::Never, Duration::from_millis(20));
     let start = Instant::now();
-    let mut ending = Box::new(camera).end(start);
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
     // Read at `start`, where time alone never says `NotEnded`: the leak does.
     let state = settled(&mut *ending, start, EndState::Ending);
     assert_eq!(state, EndState::NotEnded);
@@ -3341,7 +3342,7 @@ fn a_close_under_way_is_ending_then_not_ended_then_ended() {
     let flush = Flush::Gated(Arc::new(Mutex::new(gate)));
     let (camera, steps) = owned_camera(flush, FLUSH_BOUND);
     let start = Instant::now();
-    let mut ending = Box::new(camera).end(start);
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
     let mut seen = steps_until(&steps, Step::Flush);
     assert_eq!(ending.state(start), EndState::Ending);
     let just_before = start + END_FINAL_BOUND - Duration::from_nanos(1);
@@ -3351,7 +3352,7 @@ fn a_close_under_way_is_ending_then_not_ended_then_ended() {
     assert_eq!(ending.state(late), EndState::NotEnded);
     go.send(()).unwrap();
     let state = settled(&mut *ending, late, EndState::NotEnded);
-    assert_eq!(state, EndState::Ended);
+    assert_eq!(state, EndState::Ended(How::ByItself));
     // The owner notes the guard's release before it sends `Released`.
     seen.extend(steps.try_iter());
     assert_eq!(seen.last(), Some(&Step::ReleaseGuard), "{seen:?}");
@@ -3366,7 +3367,7 @@ fn no_frame_is_published_after_end() {
     let (camera, _inbox, _never, mut receiver) = stuck_camera_and_receiver(mf.ready);
     let shared = Arc::clone(&camera.shared);
     let close_asked = Arc::clone(&camera.owner.close_asked);
-    let _ending = Box::new(camera).end(Instant::now());
+    let _ending = Box::new(camera).end(Haste::Ordinary, Instant::now());
     assert!(close_asked.load(SeqCst));
     assert!(!shared.has_publisher());
     let (callback, _session) = session_callback(&shared);
@@ -3381,7 +3382,7 @@ fn no_frame_is_published_after_end() {
 #[test]
 fn a_dropped_ending_does_not_wait() {
     let (camera, inbox, _never) = camera_with_a_stuck_owner(ready());
-    let ending = Box::new(camera).end(Instant::now());
+    let ending = Box::new(camera).end(Haste::Ordinary, Instant::now());
     drop(ending);
     assert!(matches!(inbox.try_recv(), Ok(Command::Close)));
 }

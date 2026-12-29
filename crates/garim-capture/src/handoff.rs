@@ -205,10 +205,10 @@ struct Current {
 
 /// What the filler of a slot ([`Publisher::publish_with`]) decided.
 #[cfg_attr(
-    not(test),
+    not(any(test, feature = "fake")),
     expect(
         dead_code,
-        reason = "the capture process's host (ADR-0032, slice T2) calls it"
+        reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032, D1)"
     )
 )]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -221,10 +221,10 @@ pub(crate) enum Fill {
 
 /// How a [`Publisher::publish_with`] ended.
 #[cfg_attr(
-    not(test),
+    not(any(test, feature = "fake")),
     expect(
         dead_code,
-        reason = "the capture process's host (ADR-0032, slice T2) calls it"
+        reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032, D1)"
     )
 )]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -412,10 +412,10 @@ impl Publisher {
     /// only [`Publisher::fail`] and [`Publisher::new_generation`] start a
     /// new generation here. On the capture thread; allocates nothing.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "fake")),
         expect(
             dead_code,
-            reason = "the capture process's host (ADR-0032, slice T2) calls it"
+            reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032, D1)"
         )
     )]
     pub(crate) fn publish_with(
@@ -448,10 +448,10 @@ impl Publisher {
     /// Makes the next frame start a new generation, as [`Publisher::fail`]
     /// does, with no error to the receivers and no count moved.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "fake")),
         expect(
             dead_code,
-            reason = "the capture process's host (ADR-0032, slice T2) calls it"
+            reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032, D1)"
         )
     )]
     pub(crate) fn new_generation(&mut self) {
@@ -524,6 +524,55 @@ impl Drop for Publisher {
             mailbox.close();
         }
         tracing::debug!(dropped = self.dropped, "capture closed");
+    }
+}
+
+/// The publisher's three counters, cloned once at open; they survive every
+/// reopen, since the publisher does.
+#[derive(Clone)]
+pub struct Counts {
+    published: Arc<AtomicU64>,
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows reopen rules read it")
+    )]
+    failed: Arc<AtomicU64>,
+    mark: Arc<AtomicU64>,
+}
+
+impl Counts {
+    /// The counts of `publisher`.
+    pub(crate) fn of(publisher: &Publisher) -> Counts {
+        Counts {
+            published: publisher.published(),
+            failed: publisher.failed(),
+            mark: publisher.mark(),
+        }
+    }
+
+    /// `(published, failed)`.
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows reopen rules read it")
+    )]
+    pub(crate) fn now(&self) -> (u64, u64) {
+        (self.published.load(Ordering::SeqCst), self.failed.load(Ordering::SeqCst))
+    }
+
+    /// A frame was handed over since the last error, timeout or reopen.
+    #[cfg_attr(
+        not(any(windows, test)),
+        expect(dead_code, reason = "only the Windows reopen rules read it")
+    )]
+    pub(crate) fn delivering(&self) -> bool {
+        self.published.load(Ordering::SeqCst) > self.mark.load(Ordering::SeqCst)
+    }
+
+    /// Moves the mark up to the frames handed over, never back: a plain
+    /// store could put back a newer mark `Publisher::fail` stored
+    /// meanwhile (as `macos/delegate.rs` `mark_at`).
+    pub(crate) fn mark_not_delivering(&self) {
+        self.mark.fetch_max(self.published.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 }
 

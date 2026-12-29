@@ -151,12 +151,33 @@ pub enum EndState {
     /// The close is under way and [`END_FINAL_BOUND`] has not passed.
     Ending,
     /// The close has returned on the system that owns the device: the
-    /// camera's hold on it is gone.
-    Ended,
+    /// camera's hold on it is gone, in the way [`How`] says.
+    Ended(How),
     /// The close has not returned within [`END_FINAL_BOUND`], or the
     /// backend knows it never will (a panic, a leak). It can still become
     /// `Ended` unless the backend knows it never will.
     NotEnded,
+}
+
+/// How an ended camera let go of its device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// Its close returned by itself: the in-process cameras, and a
+    /// process camera whose child exited when asked.
+    ByItself,
+    /// A child process had to be terminated (ADR-0032).
+    Terminated,
+}
+
+/// How hard an end may push ([`Ends::end`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Haste {
+    /// The camera is asked to close and given [`END_ASK_BOUND`] before
+    /// anything is terminated; [`END_FINAL_BOUND`] counts as usual.
+    Ordinary,
+    /// Garim is leaving: what can be terminated is terminated at the first
+    /// look. The in-process cameras ignore the difference.
+    Leaving,
 }
 
 /// A camera that can be ended with an outcome (ADR-0032). Dropping it
@@ -173,8 +194,10 @@ pub trait Ends: Send + 'static {
     /// Windows camera and the fake stop at the call; the macOS camera
     /// publishes until its close runs on the thread that drops it; the
     /// Linux camera can still publish a frame it dequeued before its wake.
-    /// `now` is the moment [`END_FINAL_BOUND`] is counted from.
-    fn end(self: Box<Self>, now: Instant) -> Box<dyn Ending>;
+    /// `now` is the moment [`END_FINAL_BOUND`] (and [`END_ASK_BOUND`]) is
+    /// counted from; `haste` matters only where something can be
+    /// terminated (a capture process).
+    fn end(self: Box<Self>, haste: Haste, now: Instant) -> Box<dyn Ending>;
 }
 
 /// An ending under way. `state` never blocks and may be asked for as long
@@ -192,17 +215,21 @@ pub trait Ending: Send {
 /// ending that has not ended is said to be [`EndState::NotEnded`].
 pub const END_FINAL_BOUND: Duration = Duration::from_secs(5);
 
+/// ADR-0032: how long an [`Haste::Ordinary`] end of a capture process
+/// waits for the child to exit when asked, before it terminates it.
+pub const END_ASK_BOUND: Duration = Duration::from_secs(2);
+
 /// The camera of a system that opens nothing real (a test's listing): it
 /// holds no device, so it is ended at once.
 impl Ends for () {
-    fn end(self: Box<Self>, _now: Instant) -> Box<dyn Ending> {
+    fn end(self: Box<Self>, _haste: Haste, _now: Instant) -> Box<dyn Ending> {
         Box::new(AlreadyEnded)
     }
 }
 
 /// Never made, so never ended.
 impl Ends for std::convert::Infallible {
-    fn end(self: Box<Self>, _now: Instant) -> Box<dyn Ending> {
+    fn end(self: Box<Self>, _haste: Haste, _now: Instant) -> Box<dyn Ending> {
         match *self {}
     }
 }
@@ -212,7 +239,7 @@ struct AlreadyEnded;
 
 impl Ending for AlreadyEnded {
     fn state(&mut self, _now: Instant) -> EndState {
-        EndState::Ended
+        EndState::Ended(How::ByItself)
     }
 }
 
@@ -469,9 +496,12 @@ pub(crate) mod tests {
     fn the_unit_camera_is_ended_at_once() {
         // An arbitrary origin; no assertion rests on the clock.
         let now = Instant::now();
-        let mut ending = Box::new(()).end(now);
-        assert_eq!(ending.state(now), EndState::Ended);
-        assert_eq!(ending.state(now + END_FINAL_BOUND), EndState::Ended);
+        let mut ending = Box::new(()).end(Haste::Ordinary, now);
+        assert_eq!(ending.state(now), EndState::Ended(How::ByItself));
+        assert_eq!(
+            ending.state(now + END_FINAL_BOUND),
+            EndState::Ended(How::ByItself)
+        );
     }
 
     #[test]

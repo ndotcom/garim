@@ -8,7 +8,7 @@ use std::io;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use crate::capture::{END_FINAL_BOUND, EndState, Ending};
+use crate::capture::{END_FINAL_BOUND, EndState, Ending, How};
 
 /// Ends `camera` by dropping it on a thread of its own, named
 /// `garim-capture-end`, and returns at once with an [`Ending`] that
@@ -49,7 +49,7 @@ fn end_with<C: Send + 'static>(
 ) -> Box<dyn Ending> {
     let (thread, known) = match spawn(Box::new(move || drop(camera))) {
         Ok(thread) => (Some(thread), None),
-        Err(_) => (None, Some(EndState::Ended)),
+        Err(_) => (None, Some(EndState::Ended(How::ByItself))),
     };
     Box::new(WatchedThread {
         started: now,
@@ -111,10 +111,10 @@ impl WatchedThread {
 
     fn joined(&self, thread: JoinHandle<()>) -> EndState {
         if thread.join().is_ok() {
-            return EndState::Ended;
+            return EndState::Ended(How::ByItself);
         }
         match self.if_it_panicked {
-            IfItPanicked::Released => EndState::Ended,
+            IfItPanicked::Released => EndState::Ended(How::ByItself),
             IfItPanicked::Unknown => {
                 tracing::error!("ending the camera panicked");
                 EndState::NotEnded
@@ -201,10 +201,10 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let start = origin();
         let mut ending = end_by_dropping_on_a_thread(Counted(Arc::clone(&drops)), start);
-        assert_eq!(settled(&mut *ending, start), EndState::Ended);
+        assert_eq!(settled(&mut *ending, start), EndState::Ended(How::ByItself));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         // Remembered, also past the bound.
-        assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::Ended);
+        assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::Ended(How::ByItself));
     }
 
     #[test]
@@ -224,7 +224,7 @@ mod tests {
             match ending.state(late) {
                 EndState::NotEnded => std::thread::yield_now(),
                 state => {
-                    assert_eq!(state, EndState::Ended);
+                    assert_eq!(state, EndState::Ended(How::ByItself));
                     break;
                 }
             }
@@ -286,7 +286,7 @@ mod tests {
         let mut ending = end_with(refuse, Counted(Arc::clone(&drops)), start);
         // Dropped before `end_with` returned, on this thread.
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert_eq!(ending.state(start), EndState::Ended);
+        assert_eq!(ending.state(start), EndState::Ended(How::ByItself));
     }
 
     /// The Linux reading of a panic: its thread lets go of the device on
@@ -299,7 +299,7 @@ mod tests {
             let thread = std::thread::spawn(|| panic!("planted in the watched thread"));
             let start = origin();
             let mut watched = WatchedThread::new(thread, start, IfItPanicked::Released);
-            assert_eq!(settled(&mut watched, start), EndState::Ended);
+            assert_eq!(settled(&mut watched, start), EndState::Ended(How::ByItself));
         });
         assert_eq!(errors.load(Ordering::SeqCst), 0);
     }
@@ -315,6 +315,6 @@ mod tests {
             assert_eq!(ending.state(start), EndState::Ending);
         }
         drop(gate);
-        assert_eq!(settled(&mut *ending, start), EndState::Ended);
+        assert_eq!(settled(&mut *ending, start), EndState::Ended(How::ByItself));
     }
 }
