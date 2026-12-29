@@ -63,6 +63,8 @@ const PT_BR_FILES: [&str; 9] = files!("pt-BR");
 const PL_FILES: [&str; 9] = files!("pl");
 const TR_FILES: [&str; 9] = files!("tr");
 const ID_FILES: [&str; 9] = files!("id");
+const RU_FILES: [&str; 9] = files!("ru");
+const UK_FILES: [&str; 9] = files!("uk");
 
 // The files by name, for the tests that read one of them.
 #[cfg(test)]
@@ -138,6 +140,10 @@ pub enum Locale {
     Tr,
     /// Indonesian.
     Id,
+    /// Russian.
+    Ru,
+    /// Ukrainian.
+    Uk,
     /// `en` through the pseudo transform (accents, longer text, brackets);
     /// for tests and debug builds only.
     Pseudo,
@@ -168,13 +174,17 @@ pub enum LanguageChoice {
     Tr,
     /// Indonesian, whatever the system says.
     Id,
+    /// Russian, whatever the system says.
+    Ru,
+    /// Ukrainian, whatever the system says.
+    Uk,
 }
 
 impl Locale {
     /// The shipped languages in the order the Language select lists them:
     /// by their own names in code-point order. [`Locale::Pseudo`] is not
     /// among them.
-    pub const SHIPPED: [Locale; 9] = [
+    pub const SHIPPED: [Locale; 11] = [
         Locale::Id,
         Locale::De,
         Locale::En,
@@ -183,6 +193,8 @@ impl Locale {
         Locale::Pl,
         Locale::PtBr,
         Locale::Tr,
+        Locale::Ru,
+        Locale::Uk,
         Locale::Ko,
     ];
 
@@ -200,6 +212,8 @@ impl Locale {
             Locale::Pl => "pl",
             Locale::Tr => "tr",
             Locale::Id => "id",
+            Locale::Ru => "ru",
+            Locale::Uk => "uk",
             Locale::Pseudo => "en-XA",
         }
     }
@@ -218,6 +232,8 @@ impl Locale {
             Locale::Pl => "language-name-pl",
             Locale::Tr => "language-name-tr",
             Locale::Id => "language-name-id",
+            Locale::Ru => "language-name-ru",
+            Locale::Uk => "language-name-uk",
         }
     }
 
@@ -233,6 +249,8 @@ impl Locale {
             Locale::Pl => &PL_FILES,
             Locale::Tr => &TR_FILES,
             Locale::Id => &ID_FILES,
+            Locale::Ru => &RU_FILES,
+            Locale::Uk => &UK_FILES,
         }
     }
 
@@ -260,6 +278,8 @@ impl LanguageChoice {
             LanguageChoice::Pl => Some(Locale::Pl),
             LanguageChoice::Tr => Some(Locale::Tr),
             LanguageChoice::Id => Some(Locale::Id),
+            LanguageChoice::Ru => Some(Locale::Ru),
+            LanguageChoice::Uk => Some(Locale::Uk),
         }
     }
 
@@ -275,6 +295,8 @@ impl LanguageChoice {
             Locale::Pl => Some(LanguageChoice::Pl),
             Locale::Tr => Some(LanguageChoice::Tr),
             Locale::Id => Some(LanguageChoice::Id),
+            Locale::Ru => Some(LanguageChoice::Ru),
+            Locale::Uk => Some(LanguageChoice::Uk),
             Locale::Pseudo => None,
         }
     }
@@ -900,6 +922,8 @@ mod tests {
             Locale::Pl => [("installer", PL_INSTALLER), ("macos", PL_MACOS)],
             Locale::Tr => [("installer", TR_INSTALLER), ("macos", TR_MACOS)],
             Locale::Id => [("installer", ID_INSTALLER), ("macos", ID_MACOS)],
+            Locale::Ru => [("installer", RU_INSTALLER), ("macos", RU_MACOS)],
+            Locale::Uk => [("installer", UK_INSTALLER), ("macos", UK_MACOS)],
         }
     }
 
@@ -1526,6 +1550,8 @@ mod tests {
     const PL_MACOS: &str = include_str!("../../../i18n/pl/macos.ftl");
     const TR_MACOS: &str = include_str!("../../../i18n/tr/macos.ftl");
     const ID_MACOS: &str = include_str!("../../../i18n/id/macos.ftl");
+    const RU_MACOS: &str = include_str!("../../../i18n/ru/macos.ftl");
+    const UK_MACOS: &str = include_str!("../../../i18n/uk/macos.ftl");
     const MACOS_USAGE_ID: &str = "camera-usage-description";
 
     #[test]
@@ -1600,6 +1626,8 @@ mod tests {
     const PL_INSTALLER: &str = include_str!("../../../i18n/pl/installer.ftl");
     const TR_INSTALLER: &str = include_str!("../../../i18n/tr/installer.ftl");
     const ID_INSTALLER: &str = include_str!("../../../i18n/id/installer.ftl");
+    const RU_INSTALLER: &str = include_str!("../../../i18n/ru/installer.ftl");
+    const UK_INSTALLER: &str = include_str!("../../../i18n/uk/installer.ftl");
     const INSTALLER_IDS: [&str; 33] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
@@ -3106,6 +3134,8 @@ mod tests {
             Locale::Pl => PL_FORBIDDEN,
             Locale::Tr => TR_FORBIDDEN,
             Locale::Id => ID_FORBIDDEN,
+            Locale::Ru => RU_FORBIDDEN,
+            Locale::Uk => UK_FORBIDDEN,
         }
     }
 
@@ -3331,6 +3361,195 @@ mod tests {
             "amankan",
             "pengamanan",
             "mata-mata",
+        ],
+        innocent: &[],
+    };
+
+    /// Russian's forbidden wording, carried from the translators' audited
+    /// expression with its classes and alternations written out. The
+    /// endings of `скро…`, `сокро…` and `укро…` are listed one by one, not
+    /// a bare `скро`, so that "скромный" and "скролл" pass; `охран` is a
+    /// start, so that "сохранить" passes; `безопасн`, `безопасен` and
+    /// `обезопас` stand, not a bare `безопас`. The imperative `следи` is
+    /// carried as four whole words (`следи`, `отследи`, `проследи`,
+    /// `выследи`), since the guard has no "word ends with" kind: other
+    /// prefixed imperatives are not caught. `следим` and `следиш` catch
+    /// "мы не следим" and its forms, which the audit's expression missed.
+    /// The pattern with a gap `личн… данн` (and `персональн… данн`) is a
+    /// part per plural case form of the adjective before the noun's stem;
+    /// a word between the two ("личные медицинские данные") is not caught.
+    /// `прикрыти` is the undercover reading ("под прикрытием") the
+    /// glossary refuses; "неприкрытым", "прикрыто" and "прикрытыми", the
+    /// product's own cover verb, pass. `предохран` is a protective claim
+    /// ("Garim предохраняет лицо"). The look-arounds that would spare the
+    /// macOS pane name and the privacy statement's name are not
+    /// expressed: `конфиденциальн` and `безопасн` stay plain parts, and
+    /// Help names neither. Russian Help says "прокторинг…" for exam
+    /// proctoring, so no surveillance stem is left out. Not here: the
+    /// translation's style rules (the window-closing stem by message id).
+    /// Also caught: "раскроет" (`скроет`), "раскрыть" and
+    /// "раскрывающийся" (`скры`), "раскройте" (`скрой`), "узнать", to
+    /// find out (`узна`), "идентификатор" (`идентиф`), "предохранитель"
+    /// (`предохран`); none is in a Help text.
+    const RU_FORBIDDEN: Forbidden = Forbidden {
+        words: &["следи", "отследи", "проследи", "выследи"],
+        starts: &["охран"],
+        parts: &[
+            "аноним",
+            "идентиф",
+            "личност",
+            "личные данн",
+            "личных данн",
+            "личным данн",
+            "личными данн",
+            "скры",
+            "прят",
+            "маскир",
+            "камуфл",
+            "инкогнито",
+            "распозна",
+            "опозна",
+            "узна",
+            "защит",
+            "респират",
+            "медицин",
+            "хирург",
+            "ffp",
+            "наблюд",
+            "слеж",
+            "надзор",
+            "шпион",
+            "конфиденциальн",
+            "безопасн",
+            "приватн",
+            "скроет",
+            "скроешь",
+            "скроем",
+            "скрою",
+            "скрой",
+            "сокроет",
+            "сокроешь",
+            "сокроем",
+            "сокрою",
+            "сокрой",
+            "сокры",
+            "пряч",
+            "утаи",
+            "укры",
+            "укроет",
+            "укроешь",
+            "укроем",
+            "укрою",
+            "укрой",
+            "невидим",
+            "защищ",
+            "оберег",
+            "обезлич",
+            "персональные данн",
+            "персональных данн",
+            "персональным данн",
+            "персональными данн",
+            "следит",
+            "следил",
+            "следя",
+            "надзир",
+            "монитори",
+            "противогаз",
+            "конфиденциален",
+            "безопасен",
+            "неприкосновенн",
+            "обезопас",
+            "тайн",
+            "секрет",
+            "прикрыти",
+            "следим",
+            "следиш",
+            "предохран",
+        ],
+        innocent: &[],
+    };
+
+    /// Ukrainian's forbidden parts, carried from the translators' audited
+    /// expression with its classes and alternations written out. The
+    /// patterns with a gap `персональн… дан` and `особист… дан` are a part
+    /// per plural case form of the adjective before the noun's stem; a
+    /// word between the two is not caught. `убезпеч` and `безпек` stand,
+    /// not the wider `безпеч`, which sits in "програмне забезпечення".
+    /// `слідков` catches "відслідковує" and "відслідковувати", which the
+    /// audit's expression missed. `прикритт` is the cover-story reading
+    /// the glossary refuses; "прикритим", "прикриті" and "прикрите", the
+    /// product's own cover verb, pass. The look-arounds that would spare
+    /// the macOS pane name and the privacy statement's name are not
+    /// expressed: `приватн`, `безпек` and `конфіденційн` stay plain parts,
+    /// and Help names neither. Ukrainian Help says "прокторинг…" for exam
+    /// proctoring, so no surveillance stem is left out. Not here: the
+    /// translation's style rules (the window-closing stem by message id,
+    /// `накла`, `переключ`, `замовчуванн`). Also caught: "стежка", a
+    /// footpath (`стеж`), "ідентичний" (`ідентичн`), "наглядно" and
+    /// "наглядний" (`нагляд`), "небезпека" and "небезпечний" (`безпек`,
+    /// `безпечн`), "ідентифікатор" (`ідентиф`); none is in a Help text.
+    const UK_FORBIDDEN: Forbidden = Forbidden {
+        words: &[],
+        starts: &[],
+        parts: &[
+            "анонім",
+            "ідентиф",
+            "ідентичн",
+            "особистіст",
+            "посвідчен",
+            "хова",
+            "розпізна",
+            "впізна",
+            "захис",
+            "захищ",
+            "респіратор",
+            "медичн",
+            "хірургічн",
+            "спостереж",
+            "стеж",
+            "нагляд",
+            "маскув",
+            "камуфляж",
+            "паранджа",
+            "чадр",
+            "вуал",
+            "інкогніто",
+            "таємн",
+            "конфіденційн",
+            "приватн",
+            "безпечн",
+            "хову",
+            "утаї",
+            "утаю",
+            "невидим",
+            "маскує",
+            "маскую",
+            "маскован",
+            "оберіга",
+            "оберег",
+            "охорон",
+            "убезпеч",
+            "безпек",
+            "знеособ",
+            "персональні дан",
+            "персональних дан",
+            "персональним дан",
+            "персональними дан",
+            "особисті дан",
+            "особистих дан",
+            "особистим дан",
+            "особистими дан",
+            "упізна",
+            "спостеріг",
+            "слідку",
+            "шпиг",
+            "моніторинг",
+            "моніторит",
+            "протигаз",
+            "недоторканн",
+            "секрет",
+            "прикритт",
+            "слідков",
         ],
         innocent: &[],
     };
@@ -3630,6 +3849,8 @@ mod tests {
             | Locale::PtBr
             | Locale::Pl
             | Locale::Id
+            | Locale::Ru
+            | Locale::Uk
             | Locale::Pseudo => text.to_lowercase(),
         }
     }
@@ -3714,7 +3935,37 @@ mod tests {
         assert!(!forbidden_problems(Locale::Id, &indonesian).is_empty());
         let indonesian = texts(&["Garim menutupi wajah dengan masker."]);
         assert!(forbidden_problems(Locale::Id, &indonesian).is_empty());
+        for (locale, sentence) in CYRILLIC_FORBIDDEN_SENTENCES {
+            let found = forbidden_problems(*locale, &texts(&[sentence]));
+            assert_eq!(found.len(), 1, "{locale:?} {sentence}: {found:?}");
+        }
+        let russian = texts(&["Garim прикрывает лицо маской."]);
+        assert!(forbidden_problems(Locale::Ru, &russian).is_empty());
+        let ukrainian = texts(&["Garim прикриває обличчя маскою."]);
+        assert!(forbidden_problems(Locale::Uk, &ukrainian).is_empty());
     }
+
+    /// Russian and Ukrainian sentences that each make one claim the guard
+    /// must catch once: the everyday forms of hiding and protecting, and
+    /// each language's first glossary row.
+    const CYRILLIC_FORBIDDEN_SENTENCES: &[(Locale, &str)] = &[
+        (Locale::Ru, "Garim защищает лицо."),
+        (Locale::Ru, "Garim прячет лицо."),
+        (Locale::Ru, "Garim скроет лицо."),
+        (Locale::Ru, "Garim скрывает лицо."),
+        (Locale::Ru, "Скройте лицо с Garim."),
+        (Locale::Ru, "Garim обезличивает изображение."),
+        (Locale::Ru, "Garim оберегает лицо."),
+        (Locale::Ru, "Garim обезопасит вас."),
+        (Locale::Ru, "Garim держит лицо в тайне."),
+        (Locale::Uk, "Garim приховує обличчя."),
+        (Locale::Uk, "Garim ховає обличчя."),
+        (Locale::Uk, "Garim захищає обличчя."),
+        (Locale::Uk, "Garim маскує обличчя."),
+        (Locale::Uk, "Garim знеособлює зображення."),
+        (Locale::Uk, "Garim оберігає обличчя."),
+        (Locale::Uk, "Garim убезпечує вас."),
+    ];
 
     /// The Turkish guard reads Turkish's own stems in Turkish lower case,
     /// where `I` is `ı` and `İ` is `i`, so an upper-case forbidden word is
@@ -4236,6 +4487,288 @@ mod tests {
         "pengawas",
     ];
 
+    const RU_MUST_CATCH: &[&str] = &[
+        "скрой",
+        "скройте",
+        "скрыть",
+        "скрывать",
+        "скрывает",
+        "скрыл",
+        "скрытый",
+        "скрытие",
+        "скроет",
+        "скрою",
+        "скроют",
+        "скроешь",
+        "сокрытие",
+        "сокрыть",
+        "сокроет",
+        "прятать",
+        "прячет",
+        "прячут",
+        "прячь",
+        "спрятать",
+        "спрячет",
+        "спрятанный",
+        "утаить",
+        "укрыть",
+        "укроет",
+        "невидимый",
+        "маскировка",
+        "камуфляж",
+        "инкогнито",
+        "защита",
+        "защитить",
+        "защитит",
+        "защищает",
+        "защищать",
+        "защищён",
+        "защищенный",
+        "защищая",
+        "защитный",
+        "охрана",
+        "охранять",
+        "оберегает",
+        "анонимный",
+        "анонимность",
+        "анонимизация",
+        "обезличить",
+        "обезличивание",
+        "идентификация",
+        "идентифицирует",
+        "личность",
+        "личные данные",
+        "персональные данные",
+        "опознать",
+        "опознаёт",
+        "установить личность",
+        "распознавать",
+        "распознать",
+        "распознаёт",
+        "распознает",
+        "распознавание",
+        "распознан",
+        "узнать",
+        "узнаёт",
+        "узнаваемый",
+        "наблюдение",
+        "наблюдает",
+        "слежка",
+        "следить",
+        "следит",
+        "следят",
+        "следи",
+        "следите",
+        "следил",
+        "следящий",
+        "слежу",
+        "отслеживать",
+        "отследить",
+        "надзор",
+        "надзирать",
+        "шпион",
+        "мониторинг",
+        "мониторить",
+        "респиратор",
+        "медицинская",
+        "хирургическая",
+        "ffp2",
+        "противогаз",
+        "защитная маска",
+        "конфиденциальность",
+        "конфиденциален",
+        "приватность",
+        "безопасность",
+        "безопасен",
+        "безопасна",
+        "неприкосновенность",
+        "обезопасить",
+        "обезопасит",
+        "тайна",
+        "тайный",
+        "втайне",
+        "секрет",
+        "секретный",
+        "маскирует",
+        "маскировать",
+        "замаскированный",
+        "обезличивает",
+        "тайне",
+        "прячьте",
+        "прячущий",
+        "спрячу",
+        "спрячь",
+        "утаивает",
+        "утаит",
+        "укрывает",
+        "укрытый",
+        "защищен",
+        "защищённый",
+        "защищу",
+        "охраняет",
+        "надзирает",
+        "мониторит",
+        "отследи",
+        "проследи",
+        "следим",
+        "следишь",
+        "отследим",
+        "проследим",
+        "предохраняет",
+    ];
+    const RU_MUST_PASS: &[&str] = &[
+        "маска",
+        "маски",
+        "маску",
+        "маской",
+        "маске",
+        "Сохранить",
+        "следующий",
+        "наследие",
+        "последний",
+        "исследование",
+        "скромный",
+        "скролл",
+        "откроет",
+        "закроет",
+        "прикроет",
+        "монитор",
+        "мониторы",
+        "признаёт",
+        "контролировать",
+        "прокторинг",
+        "прокторинга",
+        "прокторингу",
+        "неприкрытым",
+        "прикрыто",
+        "прикрытыми",
+    ];
+
+    const UK_MUST_CATCH: &[&str] = &[
+        "ховати",
+        "ховає",
+        "ховай",
+        "сховати",
+        "сховає",
+        "схований",
+        "приховати",
+        "приховує",
+        "приховують",
+        "приховувати",
+        "приховування",
+        "прихований",
+        "приховуючи",
+        "переховувати",
+        "заховати",
+        "утаїти",
+        "утаює",
+        "невидимий",
+        "маскувати",
+        "маскує",
+        "маскую",
+        "маскують",
+        "маскуючи",
+        "маскування",
+        "замаскувати",
+        "замаскований",
+        "маскований",
+        "камуфляж",
+        "інкогніто",
+        "захист",
+        "захистити",
+        "захищає",
+        "захищати",
+        "захищений",
+        "захисний",
+        "оберігає",
+        "оберігати",
+        "оберегти",
+        "охорона",
+        "охороняти",
+        "охороняє",
+        "убезпечити",
+        "убезпечує",
+        "безпека",
+        "безпеки",
+        "безпеку",
+        "анонімний",
+        "анонімність",
+        "знеособити",
+        "знеособлення",
+        "ідентифікація",
+        "ідентифікувати",
+        "особистість",
+        "посвідчення особи",
+        "особисті дані",
+        "персональні дані",
+        "розпізнавати",
+        "розпізнає",
+        "розпізнавання",
+        "розпізнаю",
+        "впізнати",
+        "впізнає",
+        "упізнати",
+        "упізнає",
+        "упізнаваний",
+        "спостереження",
+        "спостерігати",
+        "спостерігає",
+        "спостерігаючи",
+        "стежити",
+        "стеження",
+        "відстежувати",
+        "слідкувати",
+        "слідкує",
+        "слідкування",
+        "нагляд",
+        "наглядати",
+        "шпигун",
+        "шпигувати",
+        "моніторинг",
+        "моніторити",
+        "респіратор",
+        "медична",
+        "хірургічна",
+        "протигаз",
+        "захисна маска",
+        "приватність",
+        "конфіденційність",
+        "безпечний",
+        "недоторканність",
+        "секрет",
+        "секретний",
+        "таємниця",
+        "таємно",
+        "знеособлює",
+        "невидимим",
+        "спостерігають",
+        "моніторить",
+        "відслідковує",
+        "відслідковувати",
+    ];
+    const UK_MUST_PASS: &[&str] = &[
+        "маска",
+        "маски",
+        "маску",
+        "маскою",
+        "масці",
+        "масок",
+        "маскам",
+        "забезпечення",
+        "програмне",
+        "зберегти",
+        "зберігати",
+        "моніторі",
+        "монітори",
+        "слідом",
+        "прокторинг",
+        "прокторинга",
+        "прокторингу",
+        "прикритим",
+        "прикриті",
+        "прикрите",
+    ];
+
     /// The texts among `texts` that `locale`'s own lists catch nothing in
     /// (English's words left out, so that only the language's entries count).
     fn uncaught<'a>(locale: Locale, texts: &[&'a str]) -> Vec<&'a str> {
@@ -4247,12 +4780,12 @@ mod tests {
             .collect()
     }
 
-    /// Every audited form of the seven translated languages is caught by
+    /// Every audited form of the nine translated languages is caught by
     /// that language's own lists, and none of the audit's innocent words is.
     /// Every failing text of every language is collected before it fails.
     #[test]
     fn the_audited_forms_are_caught_and_the_innocent_words_pass() {
-        let languages: [(Locale, &[&str], &[&str]); 7] = [
+        let languages: [(Locale, &[&str], &[&str]); 9] = [
             (Locale::De, DE_MUST_CATCH, DE_MUST_PASS),
             (Locale::Fr, FR_MUST_CATCH, FR_MUST_PASS),
             (Locale::Es, ES_MUST_CATCH, ES_MUST_PASS),
@@ -4260,6 +4793,8 @@ mod tests {
             (Locale::Pl, PL_MUST_CATCH, PL_MUST_PASS),
             (Locale::Tr, TR_MUST_CATCH, TR_MUST_PASS),
             (Locale::Id, ID_MUST_CATCH, ID_MUST_PASS),
+            (Locale::Ru, RU_MUST_CATCH, RU_MUST_PASS),
+            (Locale::Uk, UK_MUST_CATCH, UK_MUST_PASS),
         ];
         let mut wrong = Vec::new();
         for (locale, must_catch, must_pass) in languages {
@@ -4531,16 +5066,21 @@ mod tests {
         assert!(lost.is_empty(), "{lost:#?}");
     }
 
-    /// Every entry of the seven translated lists can be found at all: a
+    /// Every entry of every language's lists can be found at all: a
     /// `words`, `starts` or `parts` entry used as a text gives a finding
     /// that names that entry (an entry in upper case, or a word or start
     /// with a space, never matches anything), and a `words`, `starts` or
     /// `innocent` entry is made of word characters only, since those
-    /// kinds are compared with single words.
+    /// kinds are compared with single words. A `parts` entry is held to
+    /// its written shape ([`part_shape_problems`]), and no entry of any
+    /// kind holds a combining mark: the texts are compared as written, so
+    /// a decomposed accent in an entry would match no composed letter.
     #[test]
     fn every_entry_finds_itself() {
         let mut wrong = Vec::new();
         for locale in [
+            Locale::En,
+            Locale::Ko,
             Locale::De,
             Locale::Fr,
             Locale::Es,
@@ -4548,6 +5088,8 @@ mod tests {
             Locale::Pl,
             Locale::Tr,
             Locale::Id,
+            Locale::Ru,
+            Locale::Uk,
         ] {
             let own = forbidden(locale);
             for entry in own.words.iter().chain(own.starts).chain(own.parts) {
@@ -4561,8 +5103,32 @@ mod tests {
                     wrong.push(format!("{locale:?} {entry:?} is not one word"));
                 }
             }
+            let every = own.words.iter().chain(own.starts).chain(own.parts);
+            for entry in every.chain(own.innocent) {
+                if entry.chars().any(|c| ('\u{300}'..='\u{36f}').contains(&c)) {
+                    wrong.push(format!("{locale:?} {entry:?} holds a combining mark"));
+                }
+            }
+            wrong.extend(part_shape_problems(own.parts).map(|p| format!("{locale:?} {p}")));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The `parts` entries that are not written as the guard reads text:
+    /// alphanumeric characters, single spaces (the text's whitespace is
+    /// collapsed to one space before parts are looked for), `-`, `'` and
+    /// `’`, with no space at either end.
+    fn part_shape_problems<'a>(parts: &'a [&'a str]) -> impl Iterator<Item = String> + 'a {
+        let allowed = |c: char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '’');
+        parts
+            .iter()
+            .filter(move |part| {
+                !part.chars().all(allowed)
+                    || part.starts_with(' ')
+                    || part.ends_with(' ')
+                    || part.contains("  ")
+            })
+            .map(|part| format!("{part:?} is not one spaced phrase"))
     }
 
     /// The names of the files among `files` (name, text) that hold a
@@ -4785,6 +5351,44 @@ mod tests {
                     // Setup is shown in English for this language: Inno Setup
                     // ships Indonesian.isl only among its unofficial files.
                     "Install",
+                ],
+            },
+            // Russian marks «so». The terms and their sources are the
+            // translators' `quotes.txt`.
+            Locale::Ru => Quotes {
+                open: '«',
+                close: '»',
+                // macOS 26.6.2 loctable, table "ru": SecurityPrivacyExtension.appex
+                // Localizable.loctable "System software from the following
+                // developers was blocked from loading. …" -> "Загрузка
+                // системного ПО перечисленных ниже разработчиков была
+                // заблокирована. …" (quoted in the form that agrees with
+                // "загрузка").
+                alert_blocked: Some("заблокирована"),
+                platform: &[
+                    // Inno Setup Russian.isl (jrsoftware/issrc main,
+                    // Files/Languages/Russian.isl, official):
+                    // ButtonInstall=&Установить.
+                    "Установить",
+                    // Microsoft ru-ru support, Windows 11 and 10: Меню "Пуск".
+                    "Пуск",
+                ],
+            },
+            // Ukrainian marks «so». The terms and their sources are the
+            // translators' `quotes.txt`.
+            Locale::Uk => Quotes {
+                open: '«',
+                close: '»',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (uk), "System software from developer
+                // “%@” was blocked from loading." -> "Завантаження системного
+                // програмного забезпечення від розробника «%@» заблоковано."
+                alert_blocked: Some("заблоковано"),
+                platform: &[
+                    // Inno Setup Ukrainian.isl (jrsoftware/issrc main,
+                    // Files/Languages/Ukrainian.isl, official):
+                    // ButtonInstall=&Встановити.
+                    "Встановити",
                 ],
             },
         }
@@ -5387,6 +5991,36 @@ mod tests {
         assert_eq!(resolve(LanguageChoice::System, &tags), Locale::Pl);
     }
 
+    /// A Russian or Ukrainian system gets that language whatever its
+    /// region or form, and between the two the system's order decides. A
+    /// neighbouring language Garim does not ship (Belarusian, Kazakh,
+    /// Bulgarian) is skipped, never served by another language: the next
+    /// language the system lists decides, or English.
+    #[test]
+    fn resolve_finds_russian_and_ukrainian() {
+        let cases: [(&[&str], Locale); 15] = [
+            (&["ru"], Locale::Ru),
+            (&["ru-RU"], Locale::Ru),
+            (&["ru-UA"], Locale::Ru),
+            (&["ru-KZ"], Locale::Ru),
+            (&["ru-BY"], Locale::Ru),
+            (&["ru_RU.UTF-8"], Locale::Ru),
+            (&["uk"], Locale::Uk),
+            (&["uk-UA"], Locale::Uk),
+            (&["uk-UA", "ru-UA"], Locale::Uk),
+            (&["ru-UA", "uk-UA"], Locale::Ru),
+            (&["be"], Locale::En),
+            (&["kk"], Locale::En),
+            (&["bg"], Locale::En),
+            (&["be", "uk"], Locale::Uk),
+            (&["be-BY", "ru-BY"], Locale::Ru),
+        ];
+        for (tags, expected) in cases {
+            let found = resolve(LanguageChoice::System, &system(tags));
+            assert_eq!(found, expected, "{tags:?}");
+        }
+    }
+
     /// Every language but the pseudo locale is shipped, once, and its tag
     /// and its choice lead back to it.
     #[test]
@@ -5400,7 +6034,9 @@ mod tests {
             | Locale::PtBr
             | Locale::Pl
             | Locale::Tr
-            | Locale::Id => true,
+            | Locale::Id
+            | Locale::Ru
+            | Locale::Uk => true,
             Locale::Pseudo => false,
         };
         // Every variant by hand: `must_ship` cannot be left incomplete, and
@@ -5416,6 +6052,8 @@ mod tests {
             Locale::Pl,
             Locale::Tr,
             Locale::Id,
+            Locale::Ru,
+            Locale::Uk,
             Locale::Pseudo,
         ];
         for locale in every {
@@ -5489,7 +6127,7 @@ mod tests {
         assert_eq!(LanguageChoice::default(), LanguageChoice::System);
     }
 
-    const LANGUAGE_NAMES: [(&str, &str); 9] = [
+    const LANGUAGE_NAMES: [(&str, &str); 11] = [
         ("language-name-de", "Deutsch"),
         ("language-name-en", "English"),
         ("language-name-es", "Español"),
@@ -5498,7 +6136,9 @@ mod tests {
         ("language-name-ko", "한국어"),
         ("language-name-pl", "Polski"),
         ("language-name-pt-br", "Português (Brasil)"),
+        ("language-name-ru", "Русский"),
         ("language-name-tr", "Türkçe"),
+        ("language-name-uk", "Українська"),
     ];
 
     /// Each language is named in its own language whatever the window's

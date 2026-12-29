@@ -9072,6 +9072,9 @@ mod tests {
         let unit = match locale {
             // French systems show megabytes as "Mo" (mégaoctet).
             Locale::Fr => "Mo",
+            // Russian and Ukrainian write the unit in Cyrillic: М (U+041C)
+            // and Б (U+0411), "МБ".
+            Locale::Ru | Locale::Uk => "\u{41C}\u{411}",
             Locale::En
             | Locale::Ko
             | Locale::De

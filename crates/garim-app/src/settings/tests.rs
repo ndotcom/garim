@@ -369,7 +369,9 @@ fn variant_counts() -> [(usize, usize); 13] {
         | LanguageChoice::PtBr
         | LanguageChoice::Pl
         | LanguageChoice::Tr
-        | LanguageChoice::Id => 10,
+        | LanguageChoice::Id
+        | LanguageChoice::Ru
+        | LanguageChoice::Uk => 12,
     };
     let guide = |it: Guide| match it {
         Guide::Pending | Guide::Done => 2,
@@ -630,8 +632,10 @@ fn file_names_match_the_module_doc() {
         ("language", "ko"),
         ("language", "pl"),
         ("language", "pt-BR"),
+        ("language", "ru"),
         ("language", "system"),
         ("language", "tr"),
+        ("language", "uk"),
         ("margin", "generous"),
         ("margin", "snug"),
         ("margin", "very-generous"),
