@@ -156,7 +156,7 @@ Exit codes:
 | --- | --- |
 | 0 | Installed. |
 | 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Inno Setup refuses such a machine before Garim's code runs, with one message for both causes; each Setup puts in its place Garim's sentence naming the processor and the Windows it needs (`installer-needs-x64`, `installer-needs-arm64`), shown in a box or, with `/SUPPRESSMSGBOXES`, written to the log that `/LOG` names. `-Only Compile` runs the other architecture's Setup in each of Setup's languages and checks that sentence in its log. Also a second Setup started while one is running, in a silent run (below). |
-| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`, which turns closing on), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs; a silent run never downloads it, below), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). In an update started by Garim (below) also `update-arguments`, `host-not-asked` and `host-stayed`; there a refusal that comes after Garim's event was set (`host-stayed`, or `in-use` from the last probe) comes after Garim was asked to close, which is the one change such a refusal makes, and Setup then starts Garim again with `failed` or `in-use`. Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
+| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`, which turns closing on), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs; a silent run never downloads it, below), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). In an update started by Garim (below) also `update-arguments`, `host-not-asked` and `host-stayed`; there a refusal that comes after Garim's event was set (`host-stayed`, or `in-use` from the last probe) comes after Garim was asked to close, which is the one change such a refusal makes, and Setup then starts Garim again with `failed`, `in-use` or `held-by-garim`. Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
 | 2 | In a run with a window, the user left the page that says what Setup does (below) with Cancel, also after Back from a refused Preparing page, or the runtime page (below), before a press, after a failed press or after a successful one: Inno Setup's code for "The user clicked Cancel in the wizard before the actual installation started" (its help, "Setup Exit Codes"). Nothing of Garim's was installed; Microsoft's runtime, if the button installed it, stays. Cancel on the Preparing page of a refusal gives 7, above. |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. In an update started by Garim this comes after Garim was asked to close, and Garim is started again with `failed`. |
 
@@ -694,16 +694,25 @@ non-elevated desktop process of an administrator account with approval
 set to no prompt, calling `ExecAsOriginalUser` from `DeinitializeSetup`
 after an install and after a refusal: the program ran at medium
 integrity, as the same user. The token is `installed` when the install
-step completed, `in-use` when the last probe refused, and `failed`
-otherwise: Garim did not end within the bound (Garim's side is to exit
-quietly when it finds its own instance still running, ADR-0029; that
-side is not part of Setup), the copy or the registration failed (exit 5
-or 4), or the user pressed Cancel on the progress window of a `/SILENT`
-run (exit 2 or 5). When the event
+step completed; `held-by-garim` when the last probe refused and Garim's
+own process is among the holders it found in the user's session
+(`garim-holders: garim`: a capture process that has not ended, or a
+Garim a reader started meanwhile; ADR-0029's amendment of 2026-12-29;
+Garim is looked for before any other name, and another program may hold
+a file too); `in-use` when the last probe refused without Garim among
+them; and `failed` for anything else: Garim did not end within the
+bound (Garim's side is to exit quietly when it finds its own instance
+still running, ADR-0029; that side is not part of Setup), the copy or
+the registration failed (exit 5 or 4), or the user pressed Cancel on
+the progress window of a `/SILENT` run (exit 2 or 5). When the event
 was not set (a refusal before it, a Garim that had gone, or outside the
 mode) nothing is started. A start that fails or raises starts nothing and
 logs `garim-update: start-failed`. No log line of the mode names a
-process id or a path.
+process id or a path. In the state `held-by-garim` reports, the
+uninstaller and a Setup run by hand name Garim as the holder too, and
+their sentence's advice (quit Garim from its tray icon) cannot be
+followed when only a capture process is left, which has no tray icon
+(ADR-0029's amendment records it).
 
 With Windows 11's Administrator protection on, the mode works, because
 Garim's event grants the user's log-on session full access and the token
@@ -728,7 +737,11 @@ bound raised.
 two versions and in one whose registration fails), which makes the event,
 prints `ready` and `signalled`, and, started with `--update-outcome=`,
 writes what it was started with to a file the test names (the test
-value `UpdateRecord`). The test values `FirstProcessIs` (stands in for
+value `UpdateRecord`). Started with `--child <milliseconds>`, it also
+starts a child from its own file that stands for Garim's capture process
+(ADR-0032) and prints `child <pid>` after `ready`: the child stays that
+long after its host has ended, or, with `--child-first`, the host ends it
+before it ends itself. The test values `FirstProcessIs` (stands in for
 `/SPAWNWND=`, which a Setup started from the tests' elevated shell does
 not have; Garim is then started in Setup's own process, at high
 integrity) and `HostExitBoundMs` (a shorter bound) are read only by test
@@ -764,9 +777,10 @@ What the mode cannot do, or does not know:
 - A program that opens Garim Camera after the filters' probe and before
   Garim has closed, or during the wait: Garim closes on the signal, a
   meeting shows "Garim is not running", and the last probe refuses
-  `in-use`: nothing is installed and Garim comes back with `in-use`. The
-  filters' probe is the last thing before the signal to keep that time
-  short.
+  `in-use`: nothing is installed and Garim comes back with `in-use` (or
+  `held-by-garim` when the filter has started Garim again meanwhile and
+  the probe finds it among the holders). The filters' probe is the last
+  thing before the signal to keep that time short.
 - A Setup started already elevated has no mode (above): Garim tells the
   user to run the installer.
 - A standard user who approves the prompt with an administrator's
