@@ -56,10 +56,9 @@ fn main() -> ExitCode {
         .filter(|(_, outcome)| matches!(outcome, garim_app::harden::Outcome::Failed(_)))
         .count();
     let log = match garim_app::platform::SYSTEM {
-        garim_app::platform::System::Windows => garim_app::log_file::LogSlot::new(
-            garim_app::settings::config_dir().map(|dir| dir.join("logs")),
-            failed_steps,
-        ),
+        garim_app::platform::System::Windows => {
+            garim_app::log_file::LogSlot::new(garim_app::log_file::directory(), failed_steps)
+        }
         _ => garim_app::log_file::LogSlot::off(),
     };
     garim_app::start::logging(log.clone());
@@ -918,10 +917,8 @@ mod tests {
             ".filter(|(_, outcome)| matches!(outcome, garim_app::harden::Outcome::Failed(_)))",
             ".count();",
             "let log = match garim_app::platform::SYSTEM {",
-            "garim_app::platform::System::Windows => garim_app::log_file::LogSlot::new(",
-            "garim_app::settings::config_dir().map(|dir| dir.join(\"logs\")),",
-            "failed_steps,",
-            "),",
+            "garim_app::platform::System::Windows => {",
+            "garim_app::log_file::LogSlot::new(garim_app::log_file::directory(), failed_steps)",
             "_ => garim_app::log_file::LogSlot::off(),",
             "};",
             "garim_app::start::logging(log.clone());",
@@ -929,6 +926,31 @@ mod tests {
             "let environment = garim_app::platform::settle_start_environment();",
         ];
         assert_only(&lines, &allowed, "`main` before the lock step");
+    }
+
+    /// The log slot and the Version screen's folder row take the folder
+    /// from one function, and the opener asks the shell only through the
+    /// directory check, so the folder opened is the folder written.
+    #[test]
+    fn the_log_folder_written_and_opened_comes_from_one_function() {
+        for ending in ["\n", "\r\n"] {
+            let main = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            assert_eq!(
+                main.matches("LogSlot::new(garim_app::log_file::directory(),")
+                    .count(),
+                1,
+                "main.rs"
+            );
+            let opener =
+                compact_outside_tests(&with_ending(include_str!("platform/windows.rs"), ending));
+            assert_eq!(
+                opener
+                    .matches("super::folder_to_open(crate::log_file::directory())")
+                    .count(),
+                1,
+                "platform/windows.rs"
+            );
+        }
     }
 
     /// `take_instance_lock` up to `instance::acquire(` holds only the
@@ -1466,6 +1488,9 @@ mod tests {
         // `Option<bool>` twice.
         ("platform/windows.rs", "took=?next.took", 1),
         ("platform/windows.rs", "held=?next.held", 1),
+        // `Address` (fieldless) on the line for a log folder that is not
+        // there; never the folder's path.
+        ("platform/windows.rs", "kind=?address", 1),
         // `Raised` in both calls (output and inference threads): two
         // `RaiseStep`s (fieldless, or an `i32` code).
         ("pipeline/mod.rs", "?raised", 2),
