@@ -34,6 +34,12 @@ from their own git forks, which `rust.md` and `deny.toml` forbid here.
   driver shows the "Garim is not running" frame. Never a raw frame, and
   never a frame on disk (invariant 4 names crash dumps).
 - The camera is released within one second of the last consumer leaving.
+  [2026-12-29, ADR-0032: this becomes "Garim's processes have released
+  the camera within five seconds of the stop's start, or the surfaces say
+  that it is unreleased": Garim does not see the device or its light, and
+  measured ordinary closes took 0.4 to 1.7 s. It holds from the change
+  that builds ADR-0032; until then the sentence above is not met when a
+  driver does not answer.]
   (The Windows backend states two exceptions for the device, not the
   picture: ADR-0016, amendment of 2026-12-02 on the drop and close.)
 
