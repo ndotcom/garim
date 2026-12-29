@@ -1557,6 +1557,7 @@ name = "garim-capture"
 version = "0.0.0"
 dependencies = [
  "block2 0.6.2",
+ "core-foundation 0.10.1",
  "criterion",
  "dispatch2",
  "garim-capture",
@@ -1569,6 +1570,7 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "proptest",
+ "security-framework",
  "thiserror 2.0.26",
  "tracing",
  "uoctl",
