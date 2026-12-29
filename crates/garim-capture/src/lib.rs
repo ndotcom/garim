@@ -24,6 +24,7 @@ mod capture;
 )]
 mod choose;
 mod convert;
+mod ends;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod handoff;
@@ -55,9 +56,10 @@ pub use windows::media_foundation_libraries_loaded;
 
 pub use capture::{
     Access, ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics,
-    OnArrival, RateRange, ReopenCause, Reopener, WhenGone,
+    END_FINAL_BOUND, EndState, Ending, Ends, OnArrival, RateRange, ReopenCause, Reopener, WhenGone,
 };
 pub use convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
+pub use ends::end_by_dropping_on_a_thread;
 pub use handoff::{FrameReceiver, PooledFrame, output_for};
 // Each system exports the same names: `SystemCapture`, `camera_diagnostics`,
 // `serve_main_thread_until` and `capture_now` (the one clock reading its

@@ -10,6 +10,7 @@
 
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use garim_core::{FrameSize, StageError};
 
@@ -39,8 +40,9 @@ pub trait Capture {
     /// that while a reopen's call is in flight or its thread cannot finish
     /// (ADR-0016), released when its thread finishes. Handles still held
     /// stay valid; their memory is freed when the last one drops. A drop
-    /// never panics.
-    type Camera: Send;
+    /// never panics. [`Ends::end`] closes it without waiting and says
+    /// whether the close has returned (ADR-0032).
+    type Camera: Ends;
 
     /// The cameras present now. Allocates; not for the frame path.
     fn devices(&self) -> Result<Vec<Device>, StageError>;
@@ -140,6 +142,74 @@ pub trait Capture {
     /// `notify` is dropped and nothing is ever reported.
     fn on_arrival(&self, notify: OnArrival) {
         drop(notify);
+    }
+}
+
+/// What is known of an ending ([`Ending::state`]) at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndState {
+    /// The close is under way and [`END_FINAL_BOUND`] has not passed.
+    Ending,
+    /// The close has returned on the system that owns the device: the
+    /// camera's hold on it is gone.
+    Ended,
+    /// The close has not returned within [`END_FINAL_BOUND`], or the
+    /// backend knows it never will (a panic, a leak). It can still become
+    /// `Ended` unless the backend knows it never will.
+    NotEnded,
+}
+
+/// A camera that can be ended with an outcome (ADR-0032). Dropping it
+/// instead is still safe, and is never evidence that the device was
+/// released.
+///
+/// On Windows an `open` that timed out returns an error and no camera,
+/// while its owner thread goes on and may still open the device, then
+/// close it, leak it or hang: nothing holds an [`Ending`] for it, so no
+/// outcome is reported for that device.
+pub trait Ends: Send + 'static {
+    /// Starts ending the camera and returns at once, without waiting for
+    /// the close. From the call on no frame is published. `now` is the
+    /// moment [`END_FINAL_BOUND`] is counted from.
+    fn end(self: Box<Self>, now: Instant) -> Box<dyn Ending>;
+}
+
+/// An ending under way. `state` never blocks and may be asked for as long
+/// as the caller likes: `NotEnded` can later become `Ended`, unless the
+/// backend knows it never will. Dropping it stops the watching and
+/// nothing else.
+pub trait Ending: Send {
+    /// What is known at `now`: `Ending` before [`END_FINAL_BOUND`] has
+    /// passed since the `now` given to [`Ends::end`], `NotEnded` from then
+    /// on, `Ended` as soon as the close is known to have returned.
+    fn state(&mut self, now: Instant) -> EndState;
+}
+
+/// ADR-0032: after this long from the `now` given to [`Ends::end`], an
+/// ending that has not ended is said to be [`EndState::NotEnded`].
+pub const END_FINAL_BOUND: Duration = Duration::from_secs(5);
+
+/// The camera of a system that opens nothing real (a test's listing): it
+/// holds no device, so it is ended at once.
+impl Ends for () {
+    fn end(self: Box<Self>, _now: Instant) -> Box<dyn Ending> {
+        Box::new(AlreadyEnded)
+    }
+}
+
+/// Never made, so never ended.
+impl Ends for std::convert::Infallible {
+    fn end(self: Box<Self>, _now: Instant) -> Box<dyn Ending> {
+        match *self {}
+    }
+}
+
+/// An ending that is over before it is watched.
+pub(crate) struct AlreadyEnded;
+
+impl Ending for AlreadyEnded {
+    fn state(&mut self, _now: Instant) -> EndState {
+        EndState::Ended
     }
 }
 
@@ -390,6 +460,15 @@ pub(crate) mod tests {
         Listing(Ok(Vec::new())).on_arrival(Box::new(move || drop(Arc::clone(&held))));
         // The callback was dropped, not kept: only the test holds `kept`.
         assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
+    #[test]
+    fn the_unit_camera_is_ended_at_once() {
+        // An arbitrary origin; no assertion rests on the clock.
+        let now = Instant::now();
+        let mut ending = Box::new(()).end(now);
+        assert_eq!(ending.state(now), EndState::Ended);
+        assert_eq!(ending.state(now + END_FINAL_BOUND), EndState::Ended);
     }
 
     #[test]

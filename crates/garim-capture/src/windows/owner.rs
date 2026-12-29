@@ -1114,19 +1114,43 @@ pub(crate) struct Owner {
     /// camera's drop sets it first of all. Also `Shared`'s and `Reopen`'s
     /// `closed`.
     pub(crate) close_asked: Arc<AtomicBool>,
-    /// Signalled when the close sequence has ended (or the thread is gone).
-    pub(crate) closed: Receiver<()>,
+    /// Signalled with how the close sequence ended; disconnected when the
+    /// thread is gone without sending. `None` once an end has taken it.
+    pub(crate) closed: Option<Receiver<Closed>>,
 }
 
 impl Owner {
-    /// Asks the owner thread to close and waits up to `bound` for it to
-    /// finish; on expiry the thread is left to finish on its own. Whether
-    /// it finished in time. Never blocks longer than `bound`.
-    pub(crate) fn close_within(&self, bound: Duration) -> bool {
+    /// Asks the owner thread to close, without waiting and without
+    /// receiving, so a signal already sent stays for whoever reads it.
+    pub(crate) fn ask_to_close(&self) {
         self.close_asked.store(true, SeqCst);
         let _ = self.commands.try_send(Command::Close);
-        self.closed.recv_timeout(bound).is_ok()
     }
+
+    /// Asks the owner thread to close and waits up to `bound` for its
+    /// signal, of either outcome; on expiry the thread is left to finish on
+    /// its own. Whether it finished in time; `true` at once when an end has
+    /// taken the signal (the end watches it instead). Never blocks longer
+    /// than `bound`.
+    pub(crate) fn close_within(&self, bound: Duration) -> bool {
+        self.ask_to_close();
+        let Some(closed) = &self.closed else {
+            return true;
+        };
+        closed.recv_timeout(bound).is_ok()
+    }
+}
+
+/// How the owner's close sequence ended, as its `closed` signal says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Closed {
+    /// The owner released and shut down its objects, in order, and the
+    /// guard; it does not mean the device is off.
+    Released,
+    /// The objects, Media Foundation, the apartment and the guard were
+    /// forgotten, not shut down (a drain that did not hold); the owner
+    /// thread then ends, so no `Released` follows.
+    Leaked,
 }
 
 /// The devices listed now (the product's is [`listed`]).
@@ -1187,7 +1211,7 @@ pub(crate) struct Job {
     pub(crate) inbox: Receiver<Command>,
     pub(crate) close_asked: Arc<AtomicBool>,
     pub(crate) answer: SyncSender<Result<Configured, StageError>>,
-    pub(crate) closed: SyncSender<()>,
+    pub(crate) closed: SyncSender<Closed>,
     pub(crate) trace: Trace,
     pub(crate) reopen: Arc<Reopen>,
     pub(crate) seams: Seams,
@@ -1255,7 +1279,7 @@ pub(crate) fn serve(mut job: Job) {
         }
         Err(error) => {
             // Closed before the answer, so the guard is free when it comes.
-            close(
+            let closed = close(
                 parts,
                 started,
                 job.guard.take(),
@@ -1263,21 +1287,24 @@ pub(crate) fn serve(mut job: Job) {
                 &job.trace,
             );
             let _ = job.answer.send(Err(error));
-            let _ = job.closed.try_send(());
+            let _ = job.closed.try_send(closed);
             return;
         }
     };
     // On every way serving ends, so a request left set reads as nothing
     // under way.
     job.reopen.end();
-    match served {
+    let closed = match served {
         Served::Closed => {
             let bound = job.seams.flush_bound;
-            close(parts, started, job.guard.take(), bound, &job.trace);
+            close(parts, started, job.guard.take(), bound, &job.trace)
         }
-        Served::Leaked => std::mem::forget((started, job.guard.take())),
-    }
-    let _ = job.closed.try_send(());
+        Served::Leaked => {
+            std::mem::forget((started, job.guard.take()));
+            Closed::Leaked
+        }
+    };
+    let _ = job.closed.try_send(closed);
 }
 
 /// Opens `job.id`: the device of that exact link, never another.
@@ -1679,14 +1706,14 @@ fn release_built(parts: &mut Parts, trace: &Trace) {
 /// activation object, Media Foundation, the apartment and the guard when
 /// the drain does not hold within `bound`, and at once when a reopen's
 /// drain was cut short by a panic (a reader in `draining`: whether its
-/// flush is still in flight is unknown).
+/// flush is still in flight is unknown). Says which of the two it did.
 pub(crate) fn close(
     mut parts: Parts,
     started: Started,
     guard: Option<OpenGuard>,
     bound: Duration,
     trace: &Trace,
-) {
+) -> Closed {
     drop(parts.shared.take_publisher());
     trace.note(Step::TakePublisher);
     let drained = parts.draining.is_none() && stop_session(&mut parts, bound, trace);
@@ -1694,10 +1721,11 @@ pub(crate) fn close(
         tracing::warn!("the camera did not flush in time; its objects are leaked, not shut down");
         leak(&mut parts, trace);
         std::mem::forget((started, guard));
-        return;
+        return Closed::Leaked;
     }
     release_parts(&mut parts, trace);
     drop(started);
     drop(guard);
     trace.note(Step::ReleaseGuard);
+    Closed::Released
 }
