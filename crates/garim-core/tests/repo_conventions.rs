@@ -11873,3 +11873,427 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
     assert_eq!(imports, expected_imports, "{imports:?}");
     Ok(())
 }
+
+/// The configuration that runs the CoreML test binary's tests one at a time,
+/// as `.config/nextest.toml` ends with it.
+const SERIAL_GROUP_CONFIGURATION: &str = "\
+# Tests that must not run at the same time as each other. nextest starts
+# every test as its own process; a group's `max-threads = 1` runs its tests
+# one at a time.
+[test-groups]
+# Processes that predict through CoreML share Metal's shader cache, one
+# directory per user for executables without a bundle. One of these tests
+# crashed in that cache's code during a whole run (SIGBUS in
+# MTLCompilerFSCache, 2026-12-29); the likely cause is two such processes
+# on the cache at once.
+coreml = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary_id(garim-vision::coreml_session)'
+test-group = 'coreml'
+";
+
+/// The group's one line, and the override's two, as [`nextest_lines`] gives
+/// them.
+const COREML_GROUP_LINE: &str = "coreml={max-threads=1}";
+const COREML_FILTER_LINE: &str = "filter='binary_id(garim-vision::coreml_session)'";
+const COREML_TEST_GROUP_LINE: &str = "test-group='coreml'";
+
+/// The lines of a nextest configuration that carry something: trimmed
+/// (which also drops a `\r`), without empty and `#` comment lines, and with
+/// every space and tab removed. Text only: a comment after a value stays
+/// part of its line, and a value split over lines is not joined.
+fn nextest_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.replace([' ', '\t'], ""))
+        .collect()
+}
+
+/// The lines of the table whose header is at `at`, up to the next header
+/// (a line starting `[`) or the end.
+fn table_lines(lines: &[String], at: usize) -> Vec<String> {
+    lines[at + 1..]
+        .iter()
+        .take_while(|line| !line.starts_with('['))
+        .cloned()
+        .collect()
+}
+
+/// What keeps the CoreML test binary's tests from running one at a time
+/// under `text`, a whole `.config/nextest.toml`; empty when nothing does.
+/// The rule is about the whole file, so that nothing can stand before or
+/// beside the override: one `[test-groups]` table holding exactly
+/// `coreml = { max-threads = 1 }`; one override table in any profile, and
+/// it is `[[profile.default.overrides]]` holding exactly the filter of the
+/// binary and its group (so no `platform`, retries or timeouts there, and
+/// no second override); no inline `overrides = [...]`; and `test-group` on
+/// no other line. One spelling is accepted (single quotes, as written).
+/// Text matching after [`nextest_lines`]: TOML that means the same in
+/// another layout is rejected, which errs on the safe side. A key written
+/// with a Unicode escape (deliberate obfuscation) is not seen.
+fn serial_group_faults(text: &str) -> Vec<String> {
+    let lines = nextest_lines(text);
+    let mut faults = Vec::new();
+    let headers = |wanted: fn(&str) -> bool| -> Vec<usize> {
+        (0..lines.len()).filter(|&at| wanted(&lines[at])).collect()
+    };
+    match headers(|line| line == "[test-groups]").as_slice() {
+        [at] if table_lines(&lines, *at) == [COREML_GROUP_LINE] => {}
+        [_] => faults.push(format!(
+            "the [test-groups] table must hold exactly the line `{COREML_GROUP_LINE}`"
+        )),
+        _ => faults.push(format!(
+            "expected exactly one `[test-groups]` table holding `{COREML_GROUP_LINE}`"
+        )),
+    }
+    let overrides = headers(|line| line.starts_with('[') && line.contains("overrides"));
+    match overrides.as_slice() {
+        [at] if lines[*at] == "[[profile.default.overrides]]" => {
+            let mut table = table_lines(&lines, *at);
+            table.sort();
+            if table != [COREML_FILTER_LINE, COREML_TEST_GROUP_LINE] {
+                faults.push(format!(
+                    "the override must hold exactly `{COREML_FILTER_LINE}` and \
+                     `{COREML_TEST_GROUP_LINE}`, found {table:?}"
+                ));
+            }
+        }
+        _ => faults.push(format!(
+            "expected exactly one override table, `[[profile.default.overrides]]`, \
+             found {:?}",
+            overrides.iter().map(|&at| &lines[at]).collect::<Vec<_>>()
+        )),
+    }
+    for line in lines.iter().filter(|line| line.starts_with("overrides=")) {
+        faults.push(format!("an inline override list: `{line}`"));
+    }
+    let mut groups: Vec<&str> = lines
+        .iter()
+        .filter(|line| line.contains("test-group"))
+        .map(String::as_str)
+        .collect();
+    groups.sort_unstable();
+    if groups != ["[test-groups]", COREML_TEST_GROUP_LINE] {
+        faults.push(format!(
+            "`test-group` must appear only on `[test-groups]` and \
+             `{COREML_TEST_GROUP_LINE}`, found {groups:?}"
+        ));
+    }
+    faults
+}
+
+#[test]
+fn the_serial_group_check_rejects_a_loosened_configuration() {
+    let correct = SERIAL_GROUP_CONFIGURATION;
+    assert_eq!(serial_group_faults(correct), Vec::<String>::new());
+    let crlf = correct.replace('\n', "\r\n");
+    assert_eq!(serial_group_faults(&crlf), Vec::<String>::new());
+    let edited = |from: &str, to: &str| {
+        assert!(correct.contains(from), "{from}");
+        correct.replace(from, to)
+    };
+    let loosened = [
+        edited("max-threads = 1", "max-threads = 2"),
+        edited("filter = 'binary_id(", "filter = 'not binary_id("),
+        edited("coreml_session)'", "coreml_session) & test(x)'"),
+        edited("[[profile.default.overrides]]", "[[profile.ci.overrides]]"),
+        format!("{correct}\n[[profile.ci.overrides]]\nfilter = 'all()'\ntest-group = '@global'\n"),
+        edited(
+            "[[profile.default.overrides]]",
+            "[[profile.default.overrides]]\nfilter = 'package(garim-vision)'\n\
+             test-group = 'other'\n\n[[profile.default.overrides]]",
+        ),
+        edited(
+            "test-group = 'coreml'",
+            "test-group = 'coreml'\nplatform = 'cfg(target_os = \"linux\")'",
+        ),
+        edited("[test-groups]\n", "").replace("coreml = { max-threads = 1 }\n", ""),
+        correct.replace('\'', "\""),
+        format!("{correct}\n[profile.ci]\noverrides = [{{ filter = 'all()', retries = 2 }}]\n"),
+        // Caught only by the `test-group` rule: a quoted key over lines.
+        format!(
+            "{correct}\n[profile.ci]\n\"overrides\" = [\n  \
+             {{ filter = 'all()', test-group = '@global' }},\n]\n"
+        ),
+    ];
+    for text in loosened {
+        assert!(!serial_group_faults(&text).is_empty(), "accepted:\n{text}");
+    }
+}
+
+/// The CoreML test binary's tests run one at a time: processes that predict
+/// through CoreML share Metal's shader cache; one of these tests crashed in
+/// that cache's code during a whole run, the likely cause being two such
+/// processes on the cache at once. The file ends with
+/// [`SERIAL_GROUP_CONFIGURATION`], so the self-test's fixture cannot drift
+/// from it. Not covered: `cargo test`, which runs a binary's tests as
+/// threads of one process (the likely cause is across processes).
+#[test]
+fn the_coreml_test_binary_runs_one_test_at_a_time() -> Result<(), Box<dyn std::error::Error>> {
+    // `source` resolves from `crates/garim-core/src`.
+    let configuration = source("../../../.config/nextest.toml")?.replace('\r', "");
+    assert!(
+        format!("{configuration}\n").ends_with(SERIAL_GROUP_CONFIGURATION),
+        ".config/nextest.toml must end with SERIAL_GROUP_CONFIGURATION, comments included"
+    );
+    let faults = serial_group_faults(&configuration);
+    assert!(
+        faults.is_empty(),
+        ".config/nextest.toml must end with the `coreml` test group and its one \
+         override exactly as this test writes them. This check refuses on purpose \
+         a second test group, any other override (for retries or timeouts too), a \
+         `platform` key and double quotes; if one is wanted, change this test \
+         knowingly. Faults: {faults:#?}"
+    );
+    Ok(())
+}
+
+/// Whether a Rust file's `text` reaches CoreML: outside `//` comment lines
+/// it names `CoreMl` (bare, so a variant imported and used alone counts)
+/// or calls `multiclass_preparation(` (a `use` list naming it without the
+/// parenthesis does not count). Text matching: a test that drives the
+/// product's segmenter source with a real multiclass file reaches CoreML
+/// through product code and names neither (none does today; the example
+/// `fake_video` pins the landscape model).
+fn reaches_coreml(text: &str) -> bool {
+    let code = without_comment_lines(text);
+    code.contains(COREML_WORD) || code.contains(PREPARATION_CALL)
+}
+
+// The two needles of `reaches_coreml`, built so that this file, which the
+// walk of `a_file_that_reaches_coreml_is_in_the_serial_group_or_listed`
+// reads too, does not name them outside comments.
+const COREML_WORD: &str = concat!("Core", "Ml");
+const PREPARATION_CALL: &str = concat!("multiclass_preparation", "(");
+
+/// `text`'s lines outside `//` comment lines, trimmed (which drops a `\r`).
+fn trimmed_code_lines(text: &str) -> Vec<String> {
+    without_comment_lines(text)
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+/// The indices of the `lines` that contain `needle`.
+fn lines_with(lines: &[String], needle: &str) -> Vec<usize> {
+    (0..lines.len())
+        .filter(|&at| lines[at].contains(needle))
+        .collect()
+}
+
+/// The lines among `lines` that call `name` as a free function: `name(`
+/// with no identifier character before it, so `real_replay(` is not a call
+/// of `replay`. A turbofish call (`name::<T>(`) is not seen.
+fn calls_of(lines: &[String], name: &str) -> Vec<String> {
+    let call = format!("{name}(");
+    lines
+        .iter()
+        .filter(|line| {
+            line.match_indices(&call).any(|(at, _)| {
+                line[..at]
+                    .chars()
+                    .last()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The CoreML test binary itself: nothing to check here, since test A
+/// (`the_coreml_test_binary_runs_one_test_at_a_time`) puts its tests in the
+/// serial group.
+fn in_the_serial_group(_text: &str) -> Vec<String> {
+    Vec::new()
+}
+
+/// Why `pipeline_segmenter.rs` may reach CoreML outside the serial group,
+/// asserted on its text: its one preparation is given a file that is not
+/// the model (`b"not the bundled multiclass model"`, held by `damaged`),
+/// and the product's build ends at the model's hash check (`segment.rs`,
+/// `verified_model`) before any session is made. Text matching: it ties
+/// the bytes to the source by names and nearness, not by meaning.
+fn pipeline_segmenter_faults(text: &str) -> Vec<String> {
+    let lines = trimmed_code_lines(text);
+    let mut faults = Vec::new();
+    if !lines_with(&lines, COREML_WORD).is_empty() {
+        faults.push(format!("names `{COREML_WORD}`"));
+    }
+    let calls = lines_with(&lines, PREPARATION_CALL);
+    let [call] = calls.as_slice() else {
+        return vec![format!(
+            "expected one `{PREPARATION_CALL}`, found {calls:?}"
+        )];
+    };
+    match lines_with(&lines, "MulticlassSource {").as_slice() {
+        [at] if lines
+            .get(at + 1)
+            .is_some_and(|next| next == "model: damaged.0.clone(),") => {}
+        found => faults.push(format!(
+            "expected one `MulticlassSource {{` followed by `model: damaged.0.clone(),`, \
+             found at {found:?}"
+        )),
+    }
+    let bytes = lines
+        .iter()
+        .position(|line| line == "b\"not the bundled multiclass model\",");
+    match (lines_with(&lines, "let damaged = ").as_slice(), bytes) {
+        ([held], Some(bytes)) if *held < bytes && bytes - *held <= 5 => {}
+        found => faults.push(format!(
+            "expected one `let damaged = ` within five lines above the bytes \
+             `b\"not the bundled multiclass model\",`, found {found:?}"
+        )),
+    }
+    if !lines[call + 1..]
+        .iter()
+        .any(|line| line == "Some(multiclass),")
+    {
+        faults.push("no `Some(multiclass),` after the preparation's call".to_owned());
+    }
+    faults
+}
+
+/// Why `replay_measure` may reach CoreML outside the serial group, asserted
+/// on its text: its one preparation is built before `mod tests {`, and its
+/// tests build a replay (with its preparation) but never run it: after that
+/// line no call of `replay_with` (which runs a replay's preparation), of
+/// `replay` or of `measure` (the way to it from `run`), and `.preparation`
+/// read only as `.preparations` or `.preparation.is_some()`. Not asserted:
+/// calls of `run(`, which its tests make with arguments the parser refuses
+/// and for another function of that name. Not covered: the built tool run by
+/// a person or a session while tests run shares Metal's cache with them.
+fn replay_measure_faults(text: &str) -> Vec<String> {
+    let lines = trimmed_code_lines(text);
+    let mut faults = Vec::new();
+    if !lines_with(&lines, COREML_WORD).is_empty() {
+        faults.push(format!("names `{COREML_WORD}`"));
+    }
+    let calls = lines_with(&lines, PREPARATION_CALL);
+    let tests = lines_with(&lines, "mod tests {");
+    let ([call], [tests]) = (calls.as_slice(), tests.as_slice()) else {
+        return vec![format!(
+            "expected one `{PREPARATION_CALL}` and one `mod tests {{`, \
+             found {calls:?} and {tests:?}"
+        )];
+    };
+    if call > tests {
+        faults.push(format!("`{PREPARATION_CALL}` stands inside `mod tests {{`"));
+    }
+    let in_tests = &lines[*tests..];
+    for name in ["replay_with", "replay", "measure"] {
+        for line in calls_of(in_tests, name) {
+            faults.push(format!("a test calls `{name}`: `{line}`"));
+        }
+    }
+    for line in in_tests {
+        let runs = line.match_indices(".preparation").any(|(at, needle)| {
+            let rest = &line[at + needle.len()..];
+            !(rest.starts_with('s') || rest.starts_with(".is_some()"))
+        });
+        if runs {
+            faults.push(format!("a test reads the preparation: `{line}`"));
+        }
+    }
+    faults
+}
+
+/// The faults a file's text shows against the reason it may reach CoreML.
+type ReasonFaults = fn(&str) -> Vec<String>;
+
+/// The test and example files that may reach CoreML, each with the check of
+/// the reason it may.
+const COREML_REACHERS: [(&str, ReasonFaults); 3] = [
+    (
+        "crates/garim-vision/tests/coreml_session.rs",
+        in_the_serial_group,
+    ),
+    (
+        "crates/garim-app/tests/pipeline_segmenter.rs",
+        pipeline_segmenter_faults,
+    ),
+    (
+        "crates/garim-app/examples/replay_measure/main.rs",
+        replay_measure_faults,
+    ),
+];
+
+#[test]
+fn the_coreml_reach_check_sees_calls_and_not_comments() {
+    assert!(!reaches_coreml(
+        "use garim_app::pipeline::{\n    multiclass_preparation,\n};\n"
+    ));
+    let (word, call) = (COREML_WORD, PREPARATION_CALL);
+    assert!(reaches_coreml(&format!(
+        "let prepare = {call}None, Some(source));\n"
+    )));
+    assert!(reaches_coreml(&format!(
+        "let provider = Provider::{word} {{ cache }};\n"
+    )));
+    // A variant imported elsewhere and used alone.
+    assert!(reaches_coreml(&format!(
+        "let provider = {word} {{ cache }};\n"
+    )));
+    assert!(!reaches_coreml(&format!(
+        "    // Provider::{word} through {call}...)\n"
+    )));
+}
+
+/// Every test and example file (under `crates/*/tests/` and
+/// `crates/*/examples/`, recursively) that reaches CoreML ([`reaches_coreml`])
+/// is the binary of the serial group or listed in [`COREML_REACHERS`] with
+/// its reason asserted. Not scanned: unit tests under `src/`, which use fake
+/// builds. Not covered: `cargo test`, which runs a binary's tests as threads
+/// of one process.
+#[test]
+fn a_file_that_reaches_coreml_is_in_the_serial_group_or_listed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&crates)? {
+        let crate_dir = entry?.path();
+        for part in ["tests", "examples"] {
+            let dir = crate_dir.join(part);
+            if dir.is_dir() {
+                rust_files(&dir, &[], &mut files)?;
+            }
+        }
+    }
+    let mut reaching = Vec::new();
+    let mut faults = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file)?;
+        if !reaches_coreml(&text) {
+            continue;
+        }
+        let parts: Vec<String> = file
+            .strip_prefix(&crates)?
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let path = format!("crates/{}", parts.join("/"));
+        match COREML_REACHERS.iter().find(|(listed, _)| *listed == path) {
+            Some((_, reason_faults)) => {
+                faults.extend(
+                    reason_faults(&text)
+                        .into_iter()
+                        .map(|f| format!("{path}: {f}")),
+                );
+            }
+            None => faults.push(format!(
+                "{path}: a test or example that predicts through CoreML shares Metal's \
+                 shader cache with every other such process: add its binary to the \
+                 `coreml` test group in `.config/nextest.toml` and to this test, or \
+                 list it here with the reason it builds no session"
+            )),
+        }
+        reaching.push(path);
+    }
+    assert!(
+        reaching.iter().any(|path| path == COREML_REACHERS[0].0),
+        "the walk did not find the CoreML test binary: {reaching:?}"
+    );
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
