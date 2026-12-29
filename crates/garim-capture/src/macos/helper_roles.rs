@@ -9,7 +9,7 @@
 //! exit before it returns, so the child's outcome is its own and not the
 //! effect of its host vanishing. Every receive has one long, finite wait.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::{BufRead, BufReader, Lines, Read, Write};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::os::fd::AsRawFd;
@@ -37,8 +37,10 @@ use crate::macos::rendezvous::{
     join,
 };
 use crate::macos::spawn::{self, ChildProcess, SpawnPlan};
+use crate::process::child::{EXIT_CHANNEL_ENDED, EXIT_REFUSED};
 use crate::process::fake::{FakeBackend, FakeClock, FakeSystem};
 use crate::process::host::ProcessCapture;
+use crate::process::reader::ask_to_open;
 use crate::process::ring::init;
 use crate::process::seams::{Backend, Exited, PeerGone, Put, Receiver, Sender, Wake};
 
@@ -403,6 +405,15 @@ pub const STATUS_KILLED: &str = "status: killed";
 pub const STATUS_OTHER: &str = "status: other";
 /// No status of the child was seen.
 pub const STATUS_UNKNOWN: &str = "status: unknown";
+/// The host's backend started the child, met it and sent its request to
+/// open, through the neutral sending of the request.
+pub const ASKED: &str = "host: started and asked";
+/// Begins the line with what a relayed child wrote to its pipe.
+pub const RELAY_PREFIX: &str = "relay: ";
+/// A second take of the inherited ends was refused.
+pub const SECOND_TAKE_REFUSED: &str = "the second take was refused";
+/// A second take of the inherited ends was given.
+pub const SECOND_TAKE_GIVEN: &str = "the second take was given";
 /// Begins the line with the descriptors the child found open.
 pub const FDS_PREFIX: &str = "fds:";
 /// The child exited leaving the 16 bytes unread in its pipe.
@@ -496,6 +507,12 @@ pub fn wait_gone(pid: i32, bound: Duration) -> bool {
     spawn::wait_gone(pid, bound)
 }
 
+/// Whether the process `pid` exists now, without waiting (a zombie not
+/// yet reaped counts): for the tests, before they kill a child's host.
+pub fn still_there(pid: i32) -> bool {
+    spawn::still_there(pid)
+}
+
 /// `macos-capture-child [unhardened | gated] <name>`: the capture child
 /// over a fake camera, which delivers three pictures once it is open;
 /// `gated` makes the camera's open never return. The name comes last, as
@@ -554,8 +571,8 @@ pub fn deaf_child(args: &[String], out: &mut dyn Write) -> ExitCode {
     let Ok(name) = CString::new(name.as_str()) else {
         return ended(out, Err(Failed));
     };
-    let Ok((_sender, mut receiver, mut wake)) = pipe::from_inherited() else {
-        spawn::exit_now(2)
+    let Ok((_sender, mut receiver, mut wake)) = pipe::inherited_for_helper() else {
+        spawn::exit_now(EXIT_REFUSED)
     };
     let value = match backend::read_spawn_value(&mut receiver, &mut wake) {
         Ok(value) => value,
@@ -569,7 +586,7 @@ pub fn deaf_child(args: &[String], out: &mut dyn Write) -> ExitCode {
     let mut bytes = [0; 64];
     loop {
         match receiver.take(&mut bytes) {
-            Err(PeerGone) => spawn::exit_now(1),
+            Err(PeerGone) => spawn::exit_now(EXIT_CHANNEL_ENDED),
             Ok(0) => {
                 wake.wait(LONG);
             }
@@ -583,6 +600,7 @@ struct HostArgs {
     exe: CString,
     leading: Vec<CString>,
     stop_after_start: bool,
+    ask_after_start: bool,
     hold: bool,
     step: bool,
     impatient: bool,
@@ -606,6 +624,7 @@ fn host_args(args: &[String]) -> Result<HostArgs, Failed> {
         exe,
         leading,
         stop_after_start: has("host:stop-after-start"),
+        ask_after_start: has("host:ask-after-start"),
         hold: has("host:hold"),
         step: has("host:step"),
         impatient: has("host:impatient"),
@@ -614,14 +633,15 @@ fn host_args(args: &[String]) -> Result<HostArgs, Failed> {
 }
 
 /// `macos-process-host <child exe> [host:step | host:impatient |
-/// host:hold | host:stop-after-start] <child role> [child word…]`: a
+/// host:hold | host:stop-after-start | host:ask-after-start] <child role>
+/// [child word…]`: a
 /// `ProcessCapture` over the real backend, on a fake clock that moves 1 ms
 /// on every read (and [`LARGE_STEP`] more under `host:step`). By default
 /// it opens, takes the frames, ends the camera and prints its ending's
 /// state at the end's instant, past the ask bound and past the final
 /// bound. `host:hold` opens on a thread and waits for its input to close;
 /// `host:stop-after-start` calls the backend's start alone and waits the
-/// same. `host:impatient` meets with no patience. It prints the child's
+/// same; `host:ask-after-start` also sends the request to open. `host:impatient` meets with no patience. It prints the child's
 /// pid, and where the open failed, the child's status.
 pub fn process_host(args: &[String], out: &mut dyn Write) -> ExitCode {
     let outcome = host_process(args, out);
@@ -650,8 +670,8 @@ fn host_process(args: &[String], out: &mut dyn Write) -> Result<(), Failed> {
         START_PATIENCE
     };
     let backend = MacBackend::new(asked.exe, asked.leading, policy, patience);
-    if asked.stop_after_start {
-        return start_and_hold(&backend, out);
+    if asked.stop_after_start || asked.ask_after_start {
+        return start_and_hold(&backend, asked.ask_after_start, out);
     }
     let capture = ProcessCapture::new(backend, FakeSystem::new(), clock.as_clock(), READY_BOUND);
     if asked.hold {
@@ -667,12 +687,27 @@ fn say_pid(out: &mut dyn Write) -> Result<i32, Failed> {
     Ok(pid)
 }
 
-fn start_and_hold(backend: &MacBackend, out: &mut dyn Write) -> Result<(), Failed> {
+/// The backend's start alone, and with `ask` the request to open sent by
+/// the neutral half's own sending; then holds the child until the input
+/// closes. With `ask`, the line [`ASKED`] says the child exists, was met
+/// and was sent `Start`, the id and `Open`; it does not say the child's
+/// camera was entered (no record comes before `Opened`).
+fn start_and_hold(backend: &MacBackend, ask: bool, out: &mut dyn Write) -> Result<(), Failed> {
+    const START_VALUE: u64 = 1;
     let size = frame_size()?;
-    let started = backend
-        .start(size, &|words| init(words, size, 1))
+    let mut started = backend
+        .start(size, &|words| init(words, size, START_VALUE))
         .map_err(|_| Failed)?;
-    say(out, STARTED);
+    if ask {
+        let asking = (size, NonZeroU32::MIN);
+        let device = FakeSystem::device();
+        if !ask_to_open(&mut started.sender, START_VALUE, &device, asking) {
+            return Err(Failed);
+        }
+        say(out, ASKED);
+    } else {
+        say(out, STARTED);
+    }
     say_pid(out)?;
     wait_input_closed()?;
     drop(started);
@@ -796,11 +831,19 @@ fn child_descriptors(args: &[String], out: &mut dyn Write) -> Result<(), Failed>
     let exe = CString::new(arg(args, 0)?)?;
     // Held open across the spawn, inheritable by a plain `exec`.
     let _inheritable = spawn::inheritable_null()?;
+    let text = relayed(&exe, c"--role=macos-fds")?;
+    say(out, &format!("{FDS_PREFIX}{text}"));
+    Ok(())
+}
+
+/// Spawns `exe` with `role` and the two pipes, and returns what the child
+/// wrote to its pipe up to its end.
+fn relayed(exe: &CStr, role: &CStr) -> Result<String, Failed> {
     let (sender, child_read) = pipe::to_child()?;
     let (child_write, mut receiver, mut wake) = pipe::from_child()?;
     let child = Held(spawn::spawn(&SpawnPlan {
-        exe: &exe,
-        args: &[c"--role=macos-fds"],
+        exe,
+        args: &[role],
         to_child: child_read.as_raw_fd(),
         from_child: child_write.as_raw_fd(),
     })?);
@@ -818,23 +861,69 @@ fn child_descriptors(args: &[String], out: &mut dyn Write) -> Result<(), Failed>
     }
     drop(sender);
     child.0.wait(LONG);
-    say(out, &format!("{FDS_PREFIX}{}", String::from_utf8(text)?));
-    Ok(())
+    Ok(String::from_utf8(text)?)
+}
+
+/// `macos-relay-host <exe> <role>`: spawns `exe` in `role` with the two
+/// pipes and prints what that child wrote to its pipe.
+pub fn relay_host(args: &[String], out: &mut dyn Write) -> ExitCode {
+    let outcome = (|| {
+        let exe = CString::new(arg(args, 0)?)?;
+        let role = CString::new(format!("--role={}", arg(args, 1)?))?;
+        say(out, &format!("{RELAY_PREFIX}{}", relayed(&exe, &role)?));
+        Ok(())
+    })();
+    ended(out, outcome)
+}
+
+/// `macos-inherit-twice`: takes its inherited ends, tries again, and
+/// writes to its pipe whether the second take was refused.
+pub fn inherit_twice(_args: &[String], out: &mut dyn Write) -> ExitCode {
+    let outcome = pipe::inherited_for_helper().map_err(Failed::from).and_then(
+        |(mut sender, _receiver, _wake)| {
+            let line = if pipe::inherited_for_helper().is_err() {
+                SECOND_TAKE_REFUSED
+            } else {
+                SECOND_TAKE_GIVEN
+            };
+            (sender.put(line.as_bytes()) == Put::Done)
+                .then_some(())
+                .ok_or(Failed)
+        },
+    );
+    ended(out, outcome)
+}
+
+/// `macos-bare-spawn <exe>`: spawns `exe` as `macos-capture-child`, with a
+/// name nobody checked in and nothing at descriptors 3 and 4, and prints
+/// its status.
+pub fn bare_spawn(args: &[String], out: &mut dyn Write) -> ExitCode {
+    let outcome = (|| {
+        let exe = CString::new(arg(args, 0)?)?;
+        let name = CString::new(format!("{NAME_PREFIX}.{}", "0".repeat(32)))?;
+        let role = c"--role=macos-capture-child";
+        let child = Held(spawn::spawn_without_ends(&exe, &[role, &name])?);
+        if !child.0.wait(LONG) {
+            return Err(Failed);
+        }
+        say(out, status_line(spawn::wait_status_of(child.0.pid(), LONG)));
+        Ok(())
+    })();
+    ended(out, outcome)
 }
 
 /// `macos-fds`: lists the descriptors open in it before it opens anything
 /// itself, and writes them to its host's pipe.
 pub fn fds(_args: &[String], out: &mut dyn Write) -> ExitCode {
     let open = spawn::open_descriptors();
-    let outcome =
-        pipe::from_inherited()
-            .map_err(Failed::from)
-            .and_then(|(mut sender, _receiver, _wake)| {
-                let text: String = open.iter().map(|fd| format!(" {fd}")).collect();
-                (sender.put(text.as_bytes()) == Put::Done)
-                    .then_some(())
-                    .ok_or(Failed)
-            });
+    let outcome = pipe::inherited_for_helper().map_err(Failed::from).and_then(
+        |(mut sender, _receiver, _wake)| {
+            let text: String = open.iter().map(|fd| format!(" {fd}")).collect();
+            (sender.put(text.as_bytes()) == Put::Done)
+                .then_some(())
+                .ok_or(Failed)
+        },
+    );
     ended(out, outcome)
 }
 

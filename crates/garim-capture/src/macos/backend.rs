@@ -2,8 +2,9 @@
 //! The capture process's backend on macOS (ADR-0032): the host's start of
 //! a child over two pipes, a Mach memory entry and the rendezvous, and
 //! the child's side from its two inherited descriptors to the neutral
-//! loop. Safe code only: the system calls are `pipe`'s, `spawn`'s and
-//! `mach`'s.
+//! loop. The system calls are `pipe`'s, `spawn`'s and `mach`'s; the one
+//! block here that needs the caller's promise is the child's take of its
+//! inherited descriptors.
 //!
 //! The host writes the ring's header into the memory before the child
 //! exists. The child's 16-byte spawn value goes raw on the host's pipe
@@ -163,8 +164,9 @@ impl Backend for MacBackend {
     ) -> Result<Started<Self>, StartError> {
         let (region, entry) = MacBackend::region(size, init)?;
         // Made for each start: Security's requirement object is not
-        // `Send`, so a backend shared between threads cannot keep it. It
-        // costs a few milliseconds of the start.
+        // `Send`, so a backend shared between threads cannot keep it.
+        // Making it was measured at 2 to 42 ms on the development Mac
+        // (the rendezvous's own measurement).
         let own = OwnIdentity::of_this_process().map_err(|_| StartError)?;
         let endpoint = Endpoint::open().map_err(|_| StartError)?;
         let value = SpawnValue::fresh().map_err(|_| StartError)?;
@@ -257,7 +259,11 @@ pub(crate) fn serve<S: Capture>(system: &S, hardened: bool, name: &CStr) -> ! {
     if !hardened {
         exit_now(EXIT_REFUSED)
     }
-    let Ok((sender, mut receiver, mut wake)) = pipe::from_inherited() else {
+    // SAFETY: `serve` is the capture child's entry and this is its first
+    // use of descriptors 3 and 4, which its starter handed it; nothing
+    // else in the process owns them.
+    let inherited = unsafe { pipe::from_inherited() };
+    let Ok((sender, mut receiver, mut wake)) = inherited else {
         exit_now(EXIT_REFUSED)
     };
     let value = match read_spawn_value(&mut receiver, &mut wake) {

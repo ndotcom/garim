@@ -50,6 +50,12 @@ fn main() -> ExitCode {
         Some("macos-bare-start") => helper_roles::bare_start(rest, &mut out),
         #[cfg(target_os = "macos")]
         Some("macos-unchecked-start") => helper_roles::unchecked_start(rest, &mut out),
+        #[cfg(target_os = "macos")]
+        Some("macos-relay-host") => helper_roles::relay_host(rest, &mut out),
+        #[cfg(target_os = "macos")]
+        Some("macos-inherit-twice") => helper_roles::inherit_twice(rest, &mut out),
+        #[cfg(target_os = "macos")]
+        Some("macos-bare-spawn") => helper_roles::bare_spawn(rest, &mut out),
         #[cfg(windows)]
         Some("windows-child-silent") => windows_helper_roles::child_silent(rest, &mut out),
         #[cfg(windows)]

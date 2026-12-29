@@ -34,7 +34,7 @@ use std::ffi::{CStr, c_char};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libc::pid_t;
 
@@ -109,6 +109,9 @@ struct Inner {
     changed: Condvar,
     #[cfg(test)]
     kills: std::sync::atomic::AtomicU64,
+    /// The timeouts the waits for a reap were handed.
+    #[cfg(test)]
+    reap_waits: Mutex<Vec<Duration>>,
 }
 
 /// A started child: the one owner of its pid. No `Debug`; the pid is
@@ -126,7 +129,10 @@ impl Inner {
 
     /// The blocking reap on a thread of its own, with no lock held; the
     /// state becomes `Reaping` only when the thread exists (a state stuck
-    /// in `Reaping` with no thread would refuse every later start).
+    /// in `Reaping` with no thread would refuse every later start). The
+    /// thread is made while the caller holds the state lock: a bounded
+    /// system call, not a wait, and it keeps the made-or-not decision and
+    /// the state change in one step.
     fn start_reaper(self: &Arc<Inner>, life: &mut Life) -> bool {
         let inner = Arc::clone(self);
         let work = Box::new(move || {
@@ -167,6 +173,8 @@ impl ChildProcess {
                 changed: Condvar::new(),
                 #[cfg(test)]
                 kills: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                reap_waits: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -189,18 +197,33 @@ impl ChildProcess {
         self.inner.pid
     }
 
-    /// After the exit event: the state judged again under the lock.
-    fn after_exit_event(&self, timeout: Duration) -> bool {
+    /// After the exit event: the state judged again under the lock, and
+    /// the reap waited for at most `left()`.
+    fn after_exit_event(&self, left: impl Fn() -> Duration) -> bool {
         let mut life = lock(&self.inner.life);
         if *life == Life::Running && !self.inner.start_reaper(&mut life) {
             return self.inner.probe(&mut life);
         }
+        self.wait_reaped(life, left())
+    }
+
+    /// Waits on the condition variable, at most `timeout`, while a reap
+    /// thread reaps.
+    fn wait_reaped(&self, life: MutexGuard<'_, Life>, timeout: Duration) -> bool {
+        #[cfg(test)]
+        lock(&self.inner.reap_waits).push(timeout);
         let (life, _) = self
             .inner
             .changed
             .wait_timeout_while(life, timeout, |life| *life == Life::Reaping)
             .unwrap_or_else(PoisonError::into_inner);
         *life == Life::Reaped
+    }
+
+    /// The timeouts handed to the waits for a reap, for the tests.
+    #[cfg(test)]
+    pub(crate) fn reap_waits(&self) -> Vec<Duration> {
+        lock(&self.inner.reap_waits).clone()
     }
 }
 
@@ -209,16 +232,30 @@ impl Exited for ChildProcess {
         self.inner.probe(&mut lock(&self.inner.life))
     }
 
-    /// At most `timeout`, twice it when a signal interrupts the event's
-    /// wait.
+    /// At most `timeout` in all: the clock is read once here, and each
+    /// later wait (the exit event's, then the reap's) gets only what is
+    /// left. A child already being reaped is waited for on the condition
+    /// variable alone: after its reap the pid may name another process,
+    /// whose exit event must not be asked for.
     fn wait(&self, timeout: Duration) -> bool {
-        if self.has_exited() {
-            return true;
+        let entered = Instant::now();
+        let left = || timeout.saturating_sub(entered.elapsed());
+        let mut life = lock(&self.inner.life);
+        let state = *life;
+        match state {
+            Life::Reaped => return true,
+            Life::Reaping => return self.wait_reaped(life, left()),
+            Life::Running => {
+                if self.inner.probe(&mut life) {
+                    return true;
+                }
+            }
         }
-        match self.inner.ops.exit_event(self.inner.pid, timeout) {
+        drop(life);
+        match self.inner.ops.exit_event(self.inner.pid, left()) {
             Event::TimedOut => false,
             Event::Unavailable => self.has_exited(),
-            Event::Exited => self.after_exit_event(timeout),
+            Event::Exited => self.after_exit_event(left),
         }
     }
 
@@ -310,9 +347,9 @@ fn timespec(timeout: Duration) -> libc::timespec {
     }
 }
 
-/// Waits at most `timeout` (twice it on a signal) for `pid`'s exit event
-/// in a kqueue of this call. Also for a process that is not a child: it
-/// signals and reaps nothing.
+/// Waits at most `timeout` for `pid`'s exit event in a kqueue of this
+/// call (a retry after a signal gets only what is left). Also for a
+/// process that is not a child: it signals and reaps nothing.
 fn exit_event_of(pid: i32, timeout: Duration) -> Event {
     // SAFETY: makes a new descriptor or fails; no memory is passed.
     let kq = unsafe { libc::kqueue() };
@@ -329,8 +366,9 @@ fn exit_event_of(pid: i32, timeout: Duration) -> Event {
         data: 0,
         udata: std::ptr::null_mut(),
     };
-    let wait = timespec(timeout);
+    let entered = Instant::now();
     for _ in 0..2 {
+        let wait = timespec(timeout.saturating_sub(entered.elapsed()));
         let mut event = change;
         // SAFETY: one change and room for one event, as the counts say;
         // `wait` lives for the call; `kq` is owned here.
@@ -387,11 +425,16 @@ fn checked(code: i32) -> io::Result<()> {
 struct FileActions(libc::posix_spawn_file_actions_t);
 
 impl FileActions {
-    fn new() -> io::Result<FileActions> {
+    /// Actions that open `/dev/null` on 0, 1 and 2.
+    fn with_null_streams() -> io::Result<FileActions> {
         let mut actions = std::ptr::null_mut();
         // SAFETY: a valid out-pointer for the actions object.
         checked(unsafe { libc::posix_spawn_file_actions_init(&mut actions) })?;
-        Ok(FileActions(actions))
+        let mut actions = FileActions(actions);
+        actions.open(0, c"/dev/null", libc::O_RDONLY)?;
+        actions.open(1, c"/dev/null", libc::O_WRONLY)?;
+        actions.open(2, c"/dev/null", libc::O_WRONLY)?;
+        Ok(actions)
     }
 
     fn open(&mut self, fd: RawFd, path: &CStr, flags: i32) -> io::Result<()> {
@@ -450,18 +493,26 @@ impl Drop for Attributes {
 pub(crate) fn spawn(plan: &SpawnPlan<'_>) -> io::Result<ChildProcess> {
     let reads = above_targets(plan.to_child)?;
     let writes = above_targets(plan.from_child)?;
-    let mut actions = FileActions::new()?;
-    actions.open(0, c"/dev/null", libc::O_RDONLY)?;
-    actions.open(1, c"/dev/null", libc::O_WRONLY)?;
-    actions.open(2, c"/dev/null", libc::O_WRONLY)?;
+    let mut actions = FileActions::with_null_streams()?;
     actions.dup2(reads.as_raw_fd(), CHILD_READS)?;
     actions.dup2(writes.as_raw_fd(), CHILD_WRITES)?;
+    spawn_with(plan.exe, plan.args, &actions)
+}
+
+/// `exe` with `args` under `actions`, the host's environment and the
+/// attributes that close every other descriptor.
+fn spawn_with(exe: &CStr, args: &[&CStr], actions: &FileActions) -> io::Result<ChildProcess> {
     let attributes = Attributes::closing_the_rest()?;
-    let mut argv: Vec<*mut c_char> = Vec::with_capacity(plan.args.len() + 2);
-    argv.push(plan.exe.as_ptr().cast_mut());
-    argv.extend(plan.args.iter().map(|arg| arg.as_ptr().cast_mut()));
+    let mut argv: Vec<*mut c_char> = Vec::with_capacity(args.len() + 2);
+    argv.push(exe.as_ptr().cast_mut());
+    argv.extend(args.iter().map(|arg| arg.as_ptr().cast_mut()));
     argv.push(std::ptr::null_mut());
     let mut pid: pid_t = 0;
+    // No attribute resets signals, so the child inherits the calling
+    // thread's mask and every ignored signal: harmless here, since no
+    // Garim code blocks a signal and the one it ignores is the runtime's
+    // SIGPIPE, which the child's runtime ignores too; handled signals
+    // (`harden`'s fatal ones) return to their defaults at the exec.
     // SAFETY: `_NSGetEnviron` returns the process's environment pointer,
     // valid while no thread changes the environment; `argv` is a
     // null-terminated array of C strings that outlive the call; the
@@ -470,7 +521,7 @@ pub(crate) fn spawn(plan: &SpawnPlan<'_>) -> io::Result<ChildProcess> {
     let code = unsafe {
         libc::posix_spawn(
             &mut pid,
-            plan.exe.as_ptr(),
+            exe.as_ptr(),
             &actions.0,
             &attributes.0,
             argv.as_ptr(),
@@ -480,6 +531,14 @@ pub(crate) fn spawn(plan: &SpawnPlan<'_>) -> io::Result<ChildProcess> {
     checked(code)?;
     record_spawn(pid);
     Ok(ChildProcess::new(pid, Arc::new(System)))
+}
+
+/// As [`spawn`], with nothing at [`CHILD_READS`] and [`CHILD_WRITES`]:
+/// for the helper role that starts a capture child as any other program
+/// could, sure that no descriptor of its own lands there.
+#[cfg(feature = "helper")]
+pub(crate) fn spawn_without_ends(exe: &CStr, args: &[&CStr]) -> io::Result<ChildProcess> {
+    spawn_with(exe, args, &FileActions::with_null_streams()?)
 }
 
 /// Ends this process at once with `code`: no exit handlers, no buffers
@@ -497,8 +556,8 @@ fn record_reap(_pid: pid_t, _status: Option<i32>) {}
 
 #[cfg(any(test, feature = "helper"))]
 pub(crate) use watch::{
-    inheritable_null, open_descriptors, record_reap, record_spawn, wait_gone, wait_spawned,
-    wait_status_of, wait_waitable,
+    inheritable_null, open_descriptors, record_reap, record_spawn, still_there, wait_gone,
+    wait_spawned, wait_status_of, wait_waitable,
 };
 
 /// What the tests and the helper's roles see of children: each spawn's
@@ -605,6 +664,16 @@ mod watch {
         }
         // SAFETY: `fcntl` returned a new descriptor nothing else owns.
         Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+    }
+
+    /// Whether a process `pid` exists now (it may be a zombie not yet
+    /// reaped): a signal of number zero, which checks and sends nothing.
+    /// Never waits.
+    pub(crate) fn still_there(pid: i32) -> bool {
+        // SAFETY: signal zero delivers nothing; the call only checks that
+        // the process exists and may be signalled.
+        let found = unsafe { libc::kill(pid, 0) } == 0;
+        found || super::errno() == libc::EPERM
     }
 
     /// The descriptors open in this process among 0 to 255.

@@ -21,11 +21,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use garim_capture::helper_roles::{
-    CHECKER_ADMITTED, CHECKER_NO_SUCH_PEER, CHECKER_NO_SWAP, CHECKER_REFUSED, CHILD_JOINED,
+    ASKED, CHECKER_ADMITTED, CHECKER_NO_SUCH_PEER, CHECKER_NO_SWAP, CHECKER_REFUSED, CHILD_JOINED,
     CHILD_MAPPED_NOTHING, CHILD_NOT_ADMITTED, CHILD_REFUSED, CHILD_WRITTEN, END_BY_ITSELF,
     FDS_PREFIX, FRAMES_CROSSED, HOST_ADMITTED, HOST_NOBODY_CAME, IDENTITY_PREFIX, OPEN_NOT_STARTED,
-    OPEN_TIMED_OUT, OPENED, PATTERN_SEEN, PID_PREFIX, STATUS_EXITED_2, STATUS_KILLED,
-    UNCHECKED_ANSWERED, VALUE_UNREAD, wait_gone,
+    OPEN_TIMED_OUT, OPENED, PATTERN_SEEN, PID_PREFIX, RELAY_PREFIX, SECOND_TAKE_REFUSED, STARTED,
+    STATUS_EXITED_2, STATUS_KILLED, UNCHECKED_ANSWERED, VALUE_UNREAD, still_there, wait_gone,
 };
 
 const HELPER: &str = env!("CARGO_BIN_EXE_capture-helper");
@@ -294,8 +294,9 @@ fn a_start_whose_child_never_asks_fails_and_the_child_is_ended() {
     assert!(has(&lines, STATUS_KILLED), "{lines:?}");
 }
 
-/// Starts a host role that holds its child, reads its lines up to `last`
-/// (and the pid), kills the host, and says whether the child went.
+/// Starts a host role that holds its child, reads its lines until `last`
+/// and the pid have come, checks without waiting that the child is still
+/// there, kills the host, and says whether the child went.
 fn child_goes_with_its_killed_host(host_words: &[&str], last: &str) -> bool {
     let child = Command::new(HELPER)
         .arg("--role=macos-process-host")
@@ -308,50 +309,39 @@ fn child_goes_with_its_killed_host(host_words: &[&str], last: &str) -> bool {
     let stdout = host.0.stdout.take().unwrap();
     let mut lines = BufReader::new(stdout).lines();
     let mut seen = Vec::new();
-    while !has(&seen, last) {
+    while !(has(&seen, last) && seen.iter().any(|l| l.starts_with(PID_PREFIX))) {
         seen.push(lines.next().unwrap().unwrap());
     }
     let pid = pid_in(&seen);
+    assert!(
+        still_there(pid),
+        "the child was gone before its host: {seen:?}"
+    );
     host.0.kill().unwrap();
     host.0.wait().unwrap();
     wait_gone(pid, LONG)
 }
 
+/// Killed while streaming; while its camera's open does not return,
+/// after it was started, met and sent its request; and after the start
+/// alone, before any record.
 #[test]
 fn a_child_whose_host_is_killed_exits() {
     let streaming = [helper_text(), "host:hold", "macos-capture-child"];
     assert!(child_goes_with_its_killed_host(&streaming, FRAMES_CROSSED));
-    let gated = [helper_text(), "host:hold", "macos-capture-child", "gated"];
-    assert!(child_goes_with_its_killed_host_at_pid(&gated));
+    let gated = [
+        helper_text(),
+        "host:ask-after-start",
+        "macos-capture-child",
+        "gated",
+    ];
+    assert!(child_goes_with_its_killed_host(&gated, ASKED));
     let before_records = [
         helper_text(),
         "host:stop-after-start",
         "macos-capture-child",
     ];
-    assert!(child_goes_with_its_killed_host_at_pid(&before_records));
-}
-
-/// As [`child_goes_with_its_killed_host`], killing at the pid's line.
-fn child_goes_with_its_killed_host_at_pid(host_words: &[&str]) -> bool {
-    let child = Command::new(HELPER)
-        .arg("--role=macos-process-host")
-        .args(host_words)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut host = Reaped(child);
-    let stdout = host.0.stdout.take().unwrap();
-    let mut lines = BufReader::new(stdout).lines();
-    let pid = loop {
-        let line = lines.next().unwrap().unwrap();
-        if let Some(pid) = line.strip_prefix(PID_PREFIX) {
-            break pid.parse().unwrap();
-        }
-    };
-    host.0.kill().unwrap();
-    host.0.wait().unwrap();
-    wait_gone(pid, LONG)
+    assert!(child_goes_with_its_killed_host(&before_records, STARTED));
 }
 
 /// An unhardened child exits 2 before it reads its pipe: the 16 bytes
@@ -363,21 +353,27 @@ fn an_unhardened_child_ends_itself_before_it_meets_anyone() {
     assert!(has(&lines, VALUE_UNREAD), "{lines:?}");
 }
 
-/// The helper started by hand in the child's role, as any program could:
-/// it is handed no descriptor 3 or 4.
+/// The helper started in the child's role as any program could, with no
+/// descriptor at 3 or 4: through the spawn's own machinery, so that no
+/// descriptor of this test process (a jobserver's pipe) can land there.
 #[test]
 fn a_child_started_by_hand_with_no_pipes_exits_2() {
-    let name = "me.netwalk.garim.capture.00000000000000000000000000000000";
-    let child = Command::new(HELPER)
-        .arg("--role=macos-capture-child")
-        .arg(name)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut child = Reaped(child);
-    assert_eq!(child.0.wait().unwrap().code(), Some(2));
+    let lines = run(helper(), "macos-bare-spawn", &[helper()]);
+    assert!(has(&lines, STATUS_EXITED_2), "{lines:?}");
+}
+
+/// The inherited ends are taken once: a second take is refused.
+#[test]
+fn the_inherited_ends_are_taken_only_once() {
+    let lines = run_words(
+        helper(),
+        "macos-relay-host",
+        &[helper_text(), "macos-inherit-twice"],
+    );
+    assert!(
+        has(&lines, &format!("{RELAY_PREFIX}{SECOND_TAKE_REFUSED}")),
+        "{lines:?}"
+    );
 }
 
 /// The copy answers the original child's request with memory, unchecked:

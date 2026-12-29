@@ -53,7 +53,8 @@ fn a_full_pipe_says_full_and_writes_nothing() {
     while sender.put(&record(1)) == Put::Done {
         put += 1;
     }
-    assert!(put > 0);
+    // The figure `FrameNotify::frame`'s comment states (macOS 26.6.2).
+    assert_eq!(put, 1024);
     assert_eq!(drain(&mut receiver).len(), put * RECORD_BYTES);
     // A record longer than the pipe's atomic write is never written in part.
     assert_eq!(sender.put(&[2; libc::PIPE_BUF + 1]), Put::Full);

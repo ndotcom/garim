@@ -12,7 +12,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::macos::pipe::{self, PipeReceiver, PipeSender, PipeWake};
 use crate::macos::spawn::{
@@ -213,12 +213,31 @@ struct Scripted {
     released: Mutex<bool>,
     release: Condvar,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// The exit event waits for [`Scripted::allow_the_event`].
+    event_gated: bool,
+    event_calls: AtomicU64,
+    /// Each event's timeout, and when the event was entered (read inside
+    /// the seam, after the wait under test began).
+    events: Mutex<Vec<(Duration, Instant)>>,
+    entered: Condvar,
+    event_allowed: Mutex<bool>,
+    allowed: Condvar,
 }
 
 impl Scripted {
     fn release(&self) {
         *self.released.lock().unwrap() = true;
         self.release.notify_all();
+    }
+
+    /// Waits until the exit event was entered; then lets it say `Exited`.
+    fn allow_the_event(&self) -> Instant {
+        let events = self.events.lock().unwrap();
+        drop(self.entered.wait_while(events, |e| e.is_empty()).unwrap());
+        let allowed_at = Instant::now();
+        *self.event_allowed.lock().unwrap() = true;
+        self.allowed.notify_all();
+        allowed_at
     }
 
     fn join(&self) {
@@ -237,7 +256,14 @@ impl ProcessOps for Scripted {
         }
     }
 
-    fn exit_event(&self, _pid: i32, _timeout: Duration) -> Event {
+    fn exit_event(&self, _pid: i32, timeout: Duration) -> Event {
+        self.event_calls.fetch_add(1, Ordering::SeqCst);
+        self.events.lock().unwrap().push((timeout, Instant::now()));
+        self.entered.notify_all();
+        if self.event_gated {
+            let allowed = self.event_allowed.lock().unwrap();
+            drop(self.allowed.wait_while(allowed, |a| !*a).unwrap());
+        }
         Event::Exited
     }
 
@@ -297,4 +323,44 @@ fn a_reap_thread_that_cannot_be_made_leaves_the_child_running() {
     assert!(child.wait(Duration::ZERO));
     assert!(child.has_exited());
     assert_eq!(ops.reapers.load(Ordering::SeqCst), 0);
+}
+
+/// The exit event's wait and then the reap's (a reap that never returns)
+/// share one timeout: what the second is given is at most what was left
+/// once the first had used its part. Ordered clock reads only: the event's
+/// entry is read inside the seam, the allowing instant after it.
+#[test]
+fn a_wait_is_given_no_more_than_its_timeout_in_all() {
+    let ops = Arc::new(Scripted {
+        event_gated: true,
+        ..Scripted::default()
+    });
+    let child = Arc::new(ChildProcess::with_ops(SCRIPTED_PID, ops.clone()));
+    let timeout = Duration::from_millis(200);
+    let waiting = Arc::clone(&child);
+    let waiter = thread::spawn(move || waiting.wait(timeout));
+    let allowed_at = ops.allow_the_event();
+    assert!(!waiter.join().unwrap());
+    let (first, entered_at) = ops.events.lock().unwrap()[0];
+    let second = child.reap_waits()[0];
+    assert!(first <= timeout, "{first:?}");
+    let used = allowed_at - entered_at;
+    assert!(used + second <= timeout, "{used:?} + {second:?}");
+    ops.release();
+    ops.join();
+}
+
+/// After its reap the pid may name another process: a wait that finds
+/// the reap under way waits for the reap, not for an exit event.
+#[test]
+fn a_wait_that_finds_reaping_asks_for_no_exit_event() {
+    let ops = Arc::new(Scripted::default());
+    let child = ChildProcess::with_ops(SCRIPTED_PID, ops.clone());
+    assert!(!child.wait(Duration::ZERO));
+    assert_eq!(ops.reapers.load(Ordering::SeqCst), 1);
+    assert!(!child.wait(Duration::ZERO));
+    assert_eq!(ops.event_calls.load(Ordering::SeqCst), 1);
+    ops.release();
+    ops.join();
+    assert!(child.has_exited());
 }

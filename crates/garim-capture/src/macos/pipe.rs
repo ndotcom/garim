@@ -3,8 +3,12 @@
 //! `pipe(2)` per direction, and the wake that waits on it with `poll`
 //! (ADR-0032).
 //!
-//! Every end made here is close-on-exec and non-blocking, set by `fcntl`
-//! directly after `pipe` (macOS has no `pipe2`). The ends meant for the
+//! Every end made here is close-on-exec, set by `fcntl` directly after
+//! `pipe` (macOS has no `pipe2`). In the instant between the two calls a
+//! process the host started for anything else could inherit an end; what
+//! it could then read or write is this channel's records and the 16-byte
+//! spawn value, never the frame memory, which only the rendezvous hands
+//! over. The host's own ends are also non-blocking. The ends meant for the
 //! child are close-on-exec in the host too: a process the host started
 //! for anything else must never inherit the write end of the child's pipe,
 //! or the host would not see the child's end of file. The spawn hands
@@ -198,15 +202,20 @@ static TAKEN: AtomicBool = AtomicBool::new(false);
 /// close-on-exec and non-blocking. Fails when called again, or when either
 /// is missing or not a pipe of that direction (a start by a program that
 /// handed nothing).
-pub(crate) fn from_inherited() -> io::Result<(PipeSender, PipeReceiver, PipeWake)> {
+///
+/// # Safety
+///
+/// Only in a capture child, as its first use of descriptors 3 and 4,
+/// which its starter handed it and nothing else in the process owns: the
+/// owners made here close them when dropped.
+pub(crate) unsafe fn from_inherited() -> io::Result<(PipeSender, PipeReceiver, PipeWake)> {
     check_inherited(CHILD_READS, CHILD_WRITES)?;
     if TAKEN.swap(true, Ordering::SeqCst) {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
-    // SAFETY: the two fixed numbers are open pipe ends (checked above)
-    // that the spawn put there for this process's capture role; nothing in
-    // this process owns them before this one call (the flag above), so
-    // each gets exactly one owner.
+    // SAFETY: the two fixed numbers are open pipe ends (checked above);
+    // the caller promises nothing else owns them, and the flag above makes
+    // this the one call that takes them, so each gets exactly one owner.
     let (read, write) = unsafe {
         (
             OwnedFd::from_raw_fd(CHILD_READS),
@@ -219,6 +228,15 @@ pub(crate) fn from_inherited() -> io::Result<(PipeSender, PipeReceiver, PipeWake
     }
     let (receiver, wake) = receiving(read)?;
     Ok((PipeSender { fd: write }, receiver, wake))
+}
+
+/// [`from_inherited`] for the test helper's roles.
+#[cfg(feature = "helper")]
+pub(crate) fn inherited_for_helper() -> io::Result<(PipeSender, PipeReceiver, PipeWake)> {
+    // SAFETY: each helper role is a process entry, started by a test or a
+    // role through `spawn` with the two ends at 3 and 4; nothing in the
+    // role's process owns them before this call.
+    unsafe { from_inherited() }
 }
 
 impl AsRawFd for PipeSender {
@@ -395,8 +413,9 @@ impl<S: Sender> FrameNotify<S> {
 impl<S: Sender> Notify for FrameNotify<S> {
     fn frame(&mut self) {
         let put = lock(&self.sender).put(&Record::FramePublished.encode());
-        // A full pipe holds over a thousand unread records: the host has
-        // stopped reading. Dropping the notice would leave the ring's wake
+        // A full pipe holds 1024 unread records (64 KiB, measured on
+        // macOS 26.6.2 by `a_full_pipe_says_full_and_writes_nothing`): the
+        // host has stopped reading. Dropping the notice would leave the ring's wake
         // word set with no record on its way, so the child ends as it does
         // for every other record on a full channel.
         if put != Put::Done {
