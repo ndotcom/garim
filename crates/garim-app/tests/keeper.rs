@@ -268,6 +268,8 @@ enum EndScript {
     Held(Release),
     /// Never `Ended`.
     Never,
+    /// Every poll panics: a backend whose `state` breaks the trait's word.
+    Panics,
     /// Whatever the cell says, whatever `now` is: a backend with no bound
     /// of its own, to show that the keeper has none either.
     Told(Arc<Mutex<EndState>>),
@@ -313,6 +315,7 @@ impl Ending for RigEnding {
             EndScript::AfterPolls(polls) => self.polls > *polls,
             EndScript::Held(release) => release.released(),
             EndScript::Never => false,
+            EndScript::Panics => panic!("scripted ending state panic"),
             EndScript::Told(state) => return *state.lock().unwrap(),
         };
         if ended {
@@ -1815,6 +1818,8 @@ fn end_panics_rig() -> Rig {
 /// A panic in `end` does not stop the stop (the loop is joined), but
 /// nothing is known of the close, so the device is not taken as released:
 /// the end is overdue at once and for good, and no loop starts again.
+/// The keeper's thread is left polling an ending that never ends until the
+/// test process exits; under nextest each test is its own process.
 #[test]
 fn a_camera_whose_end_panics_is_not_released_and_nothing_starts() {
     let mut rig = end_panics_rig();
@@ -1840,7 +1845,9 @@ fn a_camera_whose_end_panics_is_not_released_and_nothing_starts() {
 }
 
 /// A quit after a panic in `end` waits for an end that never comes and
-/// gives up at the interface thread's bound.
+/// gives up at the interface thread's bound. The keeper's thread is left
+/// polling an ending that never ends until the test process exits; under
+/// nextest each test is its own process.
 #[test]
 fn a_quit_after_a_panicking_end_reports_still_stopping() {
     let rig = end_panics_rig();
@@ -1851,6 +1858,38 @@ fn a_quit_after_a_panicking_end_reports_still_stopping() {
     let outcome = rig.answers(|keeper| keeper.quit_and_wait(SHORT));
     assert_eq!(outcome, QuitOutcome::StillStopping);
     assert!(!rig.keeper().thread_ended());
+}
+
+/// A panic in an ending's `state` (the trait promises only that it never
+/// blocks) leaves nothing known of the device: the end is overdue for good,
+/// the keeper's thread goes on turning, nothing starts, and a quit gives up
+/// at its bound. The keeper's thread is left polling an ending that never
+/// ends until the test process exits; under nextest each test is its own
+/// process.
+#[test]
+fn an_ending_whose_state_panics_is_overdue_and_the_keeper_turns_on() {
+    let rig = rig_with_faults(Faults {
+        end_script: EndScript::Panics,
+        ..Faults::default()
+    });
+    rig.show();
+    rig.running(1);
+    rig.keeper().not_shown();
+    let view = rig.wait(|view| view.status.is_none());
+    assert_eq!(
+        (view.phase, view.camera_end),
+        (Phase::Stopping, CameraEnd::Overdue)
+    );
+    rig.show();
+    rig.turns(3);
+    let view = rig.view();
+    assert_eq!(
+        (view.phase, view.camera_end),
+        (Phase::Stopping, CameraEnd::Overdue)
+    );
+    assert_eq!(rig.starts(), 1, "a loop started after the panic");
+    let outcome = rig.answers(|keeper| keeper.quit_and_wait(SHORT));
+    assert_eq!(outcome, QuitOutcome::StillStopping);
 }
 
 #[test]

@@ -166,8 +166,9 @@
 //! itself is recorded only then, with the counts of the turn it died in).
 //! A quit waits for a pending end with no bound of its own; the interface
 //! thread's wait ([`Keeper::quit_and_wait`]) has one. So it reads as
-//! Microsoft's service states (no request is taken in `STOP_PENDING`, and
-//! the next state is `STOPPED`) and systemd's `deactivating`. The flag
+//! Microsoft's service states ("Service State Transitions": a service that
+//! reports `STOP_PENDING` is sent no further control request, and its next
+//! state is `STOPPED`). The flag
 //! comes before the close so that what the loop reads
 //! from the closed feed is taken for the stop, not for a fault: it is
 //! dropped at the loop's check before the hand-over and reaches neither
@@ -993,8 +994,9 @@ pub enum QuitOutcome {
     /// ended too, and the source was dropped.
     Stopped,
     /// The bound ran out with the thread still inside a start or a stop, or
-    /// waiting for a camera's end that has not come; it goes on alone, and the process may end with it (the driver's
-    /// "not running" picture covers that, ADR-0012 rule 1).
+    /// waiting for a camera's end that has not come; it goes on alone, and
+    /// the process may end with it (the driver's "not running" picture
+    /// covers that, ADR-0012 rule 1).
     StillStopping,
 }
 
@@ -3384,7 +3386,7 @@ fn stop(shared: &Shared, running: Current, after: After) -> Option<Pending> {
     pipeline.request_stop();
     let mut ending = end_of(camera, asked_at);
     tracing::info!("loop stop: the camera's end was asked");
-    let first = ending.state((shared.now)());
+    let first = state_of(&mut ending, (shared.now)());
     if first == EndState::Ended {
         ended_now(shared, asked_at);
     } else {
@@ -3394,7 +3396,7 @@ fn stop(shared: &Shared, running: Current, after: After) -> Option<Pending> {
     drop((reopening, reopen));
     let join_ms = timed_ms(shared, || pipeline.stop());
     tracing::info!(join_ms, "loop stop: pipeline joined");
-    let second = poll_after_join(shared, &mut *ending, first, asked_at);
+    let second = poll_after_join(shared, &mut ending, first, asked_at);
     let (kept_handle, kept_settings) = finish_stop(shared, &handle.status(), second);
     drop((kept_handle, kept_settings, handle));
     (second != EndState::Ended).then_some(Pending {
@@ -3408,7 +3410,7 @@ fn stop(shared: &Shared, running: Current, after: After) -> Option<Pending> {
 /// none when the first already said `Ended`.
 fn poll_after_join(
     shared: &Shared,
-    ending: &mut dyn Ending,
+    ending: &mut Box<dyn Ending>,
     first: EndState,
     asked_at: Instant,
 ) -> EndState {
@@ -3416,7 +3418,7 @@ fn poll_after_join(
         EndState::Ended => EndState::Ended,
         EndState::Ending | EndState::NotEnded => {
             let now = (shared.now)();
-            let second = ending.state(now);
+            let second = state_of(ending, now);
             if second == EndState::Ended {
                 tracing::info!(end_ms = since_ms(asked_at, now), "the camera ended");
             }
@@ -3568,7 +3570,7 @@ impl After {
 /// and the record it wrote, if any, is returned.
 fn poll_pending(shared: &Shared, pending: &mut Option<Pending>, now: Instant) -> Option<Failed> {
     let mut stopped = pending.take()?;
-    let state = stopped.ending.state(now);
+    let state = state_of(&mut stopped.ending, now);
     if state != EndState::Ended {
         publish_end(shared, camera_end_of(state));
         *pending = Some(stopped);
@@ -3643,10 +3645,24 @@ fn end_of(camera: Box<dyn Ends>, now: Instant) -> Box<dyn Ending> {
     })
 }
 
-/// An ending of which nothing is known: `end` itself panicked, so the
-/// backend's word on its close is lost. It says `NotEnded` from its first
-/// poll and for good, as the capture trait says of a close that panicked:
-/// the device is never taken as released.
+/// Asks `ending` for its state at `now`. The capture trait promises only
+/// that `state` never blocks, not that it never panics, and the keeper's
+/// thread must outlive a backend's fault: a panic is logged (no payload),
+/// the ending is replaced by [`Unknown`] so that it is not asked again, and
+/// the answer is `NotEnded`, now and for good, since a device whose close
+/// is unknown is never taken as released and nothing may be opened on it.
+fn state_of(ending: &mut Box<dyn Ending>, now: Instant) -> EndState {
+    catch_unwind(AssertUnwindSafe(|| ending.state(now))).unwrap_or_else(|_| {
+        tracing::error!("asking the camera's ending for its state panicked");
+        *ending = Box::new(Unknown);
+        EndState::NotEnded
+    })
+}
+
+/// An ending of which nothing is known: `end` itself, or an earlier
+/// `state`, panicked, so the backend's word on its close is lost. It says
+/// `NotEnded` from its first poll and for good, as the capture trait says
+/// of a close that panicked: the device is never taken as released.
 struct Unknown;
 
 impl Ending for Unknown {
