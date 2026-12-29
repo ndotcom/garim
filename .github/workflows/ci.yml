@@ -879,8 +879,16 @@ jobs:
       # in run-all.sh by a `case` line added with it. Every script runs with
       # no standard input; the step fails at the end if any failed, and when
       # none is found. A script that prints `::error::` while exiting 0
-      # annotates the run but does not fail it. Its limit follows the job's
-      # rule: 17 minutes on 2026-12-29, so 25 (issue #1071).
+      # annotates the run but does not fail it.
+      # The scripts run at the same time (run-all.sh starts all of them at
+      # once and prints each one's output whole, in name order): a script
+      # must share nothing with another (no fixed path, port, volume name or
+      # global setting), and a bound on elapsed time in one must hold with
+      # the others running. INT and QUIT are ignored on entry to a script
+      # and to what it starts (a shell script cannot trap them), so a test
+      # that stops a process sends TERM or HUP.
+      # Its limit follows the job's rule: 17 minutes on 2026-12-29, so 25
+      # (issue #1071).
       - name: the macOS scripts' tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         timeout-minutes: 25
