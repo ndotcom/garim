@@ -259,6 +259,14 @@ impl Drop for Closes {
     }
 }
 
+/// Closed at the call, so ended at once.
+impl garim_capture::Ends for Closes {
+    fn end(self: Box<Self>, now: Instant) -> Box<dyn garim_capture::Ending> {
+        drop(self);
+        garim_capture::Ends::end(Box::new(()), now)
+    }
+}
+
 /// The shared count, and whether an unknown count keeps the loop.
 struct CountSignals(Arc<Mutex<ReaderCount>>, bool);
 
@@ -37591,28 +37599,64 @@ fn a_starting_loop_asks_for_the_camera_pace() {
         .expect("sent");
 }
 
-/// A [`ReadingSource`] whose loops' cameras, when closed, wait for the
-/// test's word (or [`GUARD`], so a test that fails does not hang): a stop
-/// is held in `Stopping` until the test sends on the gate.
-struct HeldStop(ReadingSource, Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+/// A [`ReadingSource`] whose loops' cameras close at their `end`, but whose
+/// endings say `Ended` only once the test sends on the gate or drops its
+/// sender (which a test that leaves early does): a stop stays `Stopping`
+/// past its join until then, while the keeper's thread turns on. Before
+/// that an ending says `Ending` until the backend's bound from the `now`
+/// given to `end` and `NotEnded` from then on, by the `now` the keeper
+/// passes, so a test of that bound moves the keeper's clock, never waits.
+struct HeldEnd(ReadingSource, Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
 
-/// Waits for the gate before it is dropped with the camera it holds.
-struct StopGate(Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
-
-impl Drop for StopGate {
-    fn drop(&mut self) {
-        if let Ok(gate) = self.0.lock() {
-            let _ = gate.recv_timeout(GUARD);
-        }
+impl LoopSource for HeldEnd {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        let mut started = self.0.start_loop(settings, false, None)?;
+        started.camera = Box::new(HeldCamera(started.camera, Arc::clone(&self.1)));
+        Ok(started)
     }
 }
 
-impl LoopSource for HeldStop {
-    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
-        let mut started = self.0.start_loop(settings, false, None)?;
-        // The gate drops first, so the camera closes only once it opened.
-        started.camera = Box::new((StopGate(Arc::clone(&self.1)), started.camera));
-        Ok(started)
+/// A camera whose ending waits for [`HeldEnd`]'s gate.
+struct HeldCamera(
+    Box<dyn garim_capture::Ends>,
+    Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+);
+
+impl garim_capture::Ends for HeldCamera {
+    fn end(self: Box<Self>, now: Instant) -> Box<dyn garim_capture::Ending> {
+        let HeldCamera(camera, gate) = *self;
+        Box::new(HeldEnding {
+            camera: garim_capture::Ends::end(camera, now),
+            gate,
+            asked_at: now,
+            released: false,
+        })
+    }
+}
+
+/// [`HeldCamera`]'s ending: `Ended` once the gate let it go and the
+/// camera's own ending says so.
+struct HeldEnding {
+    camera: Box<dyn garim_capture::Ending>,
+    gate: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    asked_at: Instant,
+    released: bool,
+}
+
+impl garim_capture::Ending for HeldEnding {
+    fn state(&mut self, now: Instant) -> garim_capture::EndState {
+        use garim_capture::EndState;
+        if !self.released {
+            let gate = self.gate.lock().expect("the gate");
+            self.released = !matches!(gate.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        }
+        if self.released && self.camera.state(now) == EndState::Ended {
+            EndState::Ended
+        } else if now.saturating_duration_since(self.asked_at) >= garim_capture::END_FINAL_BOUND {
+            EndState::NotEnded
+        } else {
+            EndState::Ending
+        }
     }
 }
 
@@ -37630,51 +37674,24 @@ fn no_reader_source() -> ReadingSource {
     }
 }
 
-/// A [`HeldStop`] on a source with no reader, and the gate its stops wait
+/// A [`HeldEnd`] on a source with no reader, and the gate its endings wait
 /// for.
-fn held_stop() -> (HeldStop, std::sync::mpsc::Sender<()>) {
+fn held_end() -> (HeldEnd, std::sync::mpsc::Sender<()>) {
     let (gate, held) = std::sync::mpsc::channel();
-    let source = HeldStop(no_reader_source(), Arc::new(Mutex::new(held)));
+    let source = HeldEnd(no_reader_source(), Arc::new(Mutex::new(held)));
     (source, gate)
-}
-
-/// As [`HeldStop`], but no time opens the gate: a stop's camera's end
-/// waits until the test sends on it or drops its sender (which a test
-/// that leaves early does), so a test of the keeper's bound for that end
-/// never races a real clock.
-struct HeldEnd(ReadingSource, Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
-
-/// Waits for [`HeldEnd`]'s gate, with no bound, before it is dropped with
-/// the camera it holds.
-struct EndGate(Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
-
-impl Drop for EndGate {
-    fn drop(&mut self) {
-        if let Ok(gate) = self.0.lock() {
-            let _ = gate.recv();
-        }
-    }
-}
-
-impl LoopSource for HeldEnd {
-    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
-        let mut started = self.0.start_loop(settings, false, None)?;
-        // The gate drops first, so the camera closes only once it opened.
-        started.camera = Box::new((EndGate(Arc::clone(&self.1)), started.camera));
-        Ok(started)
-    }
 }
 
 /// A shown app with no tray whose loop runs with no reader and was asked
 /// to stop when the window went to Settings; the stop is held in
 /// `Stopping` until the returned gate is sent on.
 fn stopping() -> (egui::Context, App, std::sync::mpsc::Sender<()>) {
-    let (source, gate) = held_stop();
+    let (source, gate) = held_end();
     stopping_on(spawn(Box::new(source), settings()), gate)
 }
 
-/// [`stopping`] on `keeper`, whose source is a [`HeldStop`] or a
-/// [`HeldEnd`] that waits for `gate`.
+/// [`stopping`] on `keeper`, whose source is a [`HeldEnd`] that waits for
+/// `gate`.
 fn stopping_on(
     keeper: Keeper,
     gate: std::sync::mpsc::Sender<()>,
@@ -37724,8 +37741,7 @@ fn stopping_on_a_clock() -> (egui::Context, App, std::sync::mpsc::Sender<()>, Cl
         pass_lease: RIG_LEASE,
         ..Timing::default()
     };
-    let (gate, held) = std::sync::mpsc::channel();
-    let source = HeldEnd(no_reader_source(), Arc::new(Mutex::new(held)));
+    let (source, gate) = held_end();
     let camera = crate::keeper::CameraChoice::Automatic;
     let keeper = Keeper::spawn_with(Box::new(source), settings(), camera, timing)
         .expect("the keeper starts");
@@ -37735,11 +37751,13 @@ fn stopping_on_a_clock() -> (egui::Context, App, std::sync::mpsc::Sender<()>, Cl
     (ctx, app, gate, clock)
 }
 
-/// [`stopping_on_a_clock`] with the clock moved to the keeper's bound for
-/// the camera's end: the end is overdue and the phase still `Stopping`.
+/// [`stopping_on_a_clock`] with the clock moved to the backend's bound for
+/// the camera's end and a turn of the keeper's that polled the ending past
+/// it: the end is overdue and the phase still `Stopping`.
 fn overdue_stop() -> (egui::Context, App, std::sync::mpsc::Sender<()>) {
     let (ctx, app, gate, clock) = stopping_on_a_clock();
-    clock.set(clock.now() + crate::keeper::END_BOUND);
+    clock.set(clock.now() + garim_capture::END_FINAL_BOUND);
+    assert!(app.keeper.wait_for_turn(GUARD), "the keeper did not turn");
     let view = app.keeper.view();
     assert_eq!(
         (view.phase, view.camera_end),
@@ -37784,7 +37802,8 @@ fn a_camera_reader_run_is_busy_while_the_cameras_end_is_overdue() {
 /// The interface thread warns once that the camera's end has not
 /// returned: not while it is only awaited, once at the first pass that
 /// reads it overdue, and not again while it stays so. The keeper's clock is
-/// the test's, so the bound is crossed without a real wait.
+/// the test's, so the bound is crossed without a real wait; a turn of the
+/// keeper's then polls the ending past it.
 #[test]
 fn the_overdue_end_is_logged_once() {
     let (ctx, mut app, gate, clock) = stopping_on_a_clock();
@@ -37794,7 +37813,8 @@ fn the_overdue_end_is_logged_once() {
         logic(&ctx, &mut app, Some(true), false);
     });
     assert_eq!(count(&awaited), 0, "{awaited:?}");
-    clock.set(clock.now() + crate::keeper::END_BOUND);
+    clock.set(clock.now() + garim_capture::END_FINAL_BOUND);
+    assert!(app.keeper.wait_for_turn(GUARD), "the keeper did not turn");
     let ((), overdue) = crate::test_log::warnings_during(|| {
         for _ in 0..3 {
             logic(&ctx, &mut app, Some(true), false);
