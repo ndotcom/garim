@@ -705,6 +705,16 @@ that weakens one needs an ADR and explicit user approval.
   or bus that is not a local Unix socket is not used. `clippy.toml` disallows the std net
   types elsewhere, and the HTTP client's entry points from the change that
   adds the client; do not widen that list.
+- Camera frames leave the host's process in one case only: they come
+  to it from the capture process it started itself (ADR-0032; ADR-0010's
+  amendment of 2026-12-29), through shared memory without a name; never
+  to a file, never to another process. That process opens no camera when
+  its dumps and error reports cannot be switched off, and on macOS none
+  before it has validated its host's code signature. A fault of it (it
+  cannot be started, it dies, a frame's header does not fit) gives the
+  neutral frame. (maintainer, 2026-12-29: "승인함"; entered by the
+  coordinator; wording to be reviewed by them; not built at this
+  writing.)
 - ONNX Runtime's own telemetry is off: the one function that may
   initialise it (the CI control `scripts/ort_create_env.py` aside,
   ADR-0007) loads the library only when `ORT_DISABLE_TELEMETRY` and
@@ -847,6 +857,13 @@ that weakens one needs an ADR and explicit user approval.
    directory's mode has no group or other bit at all, and its path holds
    no `..`; access control lists are not read. A log line gives counts
    only, never a name or a path.
+   On Windows Garim writes a log outside the config dir:
+   `%LOCALAPPDATA%\Garim\logs` (ADR-0032; maintainer, 2026-12-29:
+   "승인함"; entered by the coordinator; wording to be reviewed by
+   them): on by default, at most three files of 1 MB, written by the
+   host alone; fixed words and numbers only, never a pixel, a landmark,
+   a path under the user's folder or a name. The Version screen has a
+   row that opens the folder. Not built at this writing.
    One more place holds files that Garim causes to be written outside
    the config dir, on macOS, while the background effect's multiclass
    model is used: Garim's own cache directory, `<the user's cache
