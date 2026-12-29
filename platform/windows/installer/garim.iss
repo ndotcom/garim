@@ -66,8 +66,8 @@
 ; (host-not-asked, host-stayed), and probes all three files as above.
 ; Garim closes itself when its event is set; Setup closes nothing. When it
 ; has set the event, Setup starts {app}\garim-app.exe
-; --update-outcome=installed|in-use|failed at its end, through Inno
-; Setup's non-elevated first process (StartGarimAfterUpdate).
+; --update-outcome=installed|in-use|held-by-garim|failed at its end,
+; through Inno Setup's non-elevated first process (StartGarimAfterUpdate).
 
 #if VER < EncodeVer(6,7,1)
   #error Inno Setup 6.7.1 or later is required
@@ -359,6 +359,9 @@ const
   UpdateEventPrefix = 'Local\me.netwalk.garim.update-';
   UpdateEventDigits = 32;
   UpdateOutcomeArgument = '--update-outcome=';
+  // HolderSentence's log value for a holder that is Garim itself, which
+  // the update mode's last probe compares (UpdateHeldByGarim).
+  HolderGarim = 'garim';
   // How long Garim is given to end once asked: Mozilla's updater waits as
   // long for its parent (PARENT_WAIT, updater.cpp L88-91 at 916acd6c), and
   // Restart Manager's shutdown allows a program as much before it forces
@@ -439,7 +442,9 @@ var
   // started again at the end; the last probe refused after that; the
   // install step completed (ssPostInstall). RefusalToken cannot tell the
   // end of the run the second: it is cleared when the page changes.
-  UpdateAsked, UpdateLastProbeHeld, InstallDone: Boolean;
+  // UpdateHeldByGarim: the last probe's holder was Garim itself
+  // (HolderSentence's log value).
+  UpdateAsked, UpdateLastProbeHeld, UpdateHeldByGarim, InstallDone: Boolean;
 
 // Setup is a 32-bit program, so pointers are Cardinal.
 function GetNamedSecurityInfoW(ObjectName: String; ObjectType: Integer; SecurityInfo: Cardinal;
@@ -1460,7 +1465,7 @@ begin
       else begin
         Name := CleanName(Holders[I].Name);
         if HolderIsGarim(Holders[I]) then begin
-          LogValue := 'garim';
+          LogValue := HolderGarim;
           Result := CustomMessage('InUseGarim');
           Exit;
         end;
@@ -1837,9 +1842,10 @@ begin
   // The update mode, after every check that needs nothing free: the two
   // filters are probed while Garim still runs, so that a held filter
   // refuses before Garim is asked to close. Garim is not expected to hold
-  // a filter: it lists cameras through Media Foundation (not measured while
-  // it captures); a program that does hold one is named by the Garim that
-  // stays, not here. Then Garim is asked to close
+  // a filter: its host lists cameras through Media Foundation and its
+  // capture process opens them through it (neither measured for the
+  // filters' files while it captures); a program that does hold one is
+  // named by the Garim that stays, not here. Then Garim is asked to close
   // and waited for; the last probe below finds its file free, or a
   // program that holds it.
   if UpdateMode then begin
@@ -1865,8 +1871,10 @@ begin
     Log('garim-refusal: in-use');
     Result := HolderSentence(Holders);
     Log('garim-holders: ' + Holders);
-    if UpdateMode then
+    if UpdateMode then begin
       UpdateLastProbeHeld := True;
+      UpdateHeldByGarim := Holders = HolderGarim;
+    end;
   end;
 end;
 
@@ -2897,8 +2905,13 @@ begin
 end;
 
 // In the update mode, once Garim was asked to close: starts Garim again
-// with what happened, installed, in-use (the last probe found a file held)
-// or failed (anything else: Garim did not end in time, the copy or the
+// with what happened, installed, held-by-garim (the last probe refused
+// and Garim's own process is among the holders it found in the user's
+// session: a capture process that has not ended, or a Garim a reader
+// started meanwhile; ADR-0029's amendment of 2026-12-29; HolderSentence
+// looks for Garim before any other name, and another program may hold a
+// file too), in-use (the last probe refused without Garim among them) or
+// failed (anything else: Garim did not end in time, the copy or the
 // registration failed, or the run was cancelled), so the user is told.
 // CopyStarted is no sign of an install: it is set when the copy begins.
 // The start goes through Inno Setup's non-elevated first process, which
@@ -2920,6 +2933,8 @@ var
 begin
   if InstallDone then
     Token := 'installed'
+  else if UpdateHeldByGarim then
+    Token := 'held-by-garim'
   else if UpdateLastProbeHeld then
     Token := 'in-use'
   else
