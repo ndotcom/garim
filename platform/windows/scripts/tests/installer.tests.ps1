@@ -455,11 +455,15 @@ $script:RecordDirs = New-Object Collections.Generic.List[string]
 function New-UpdateEventName { return 'Local\me.netwalk.garim.update-' + [guid]::NewGuid().ToString('N') }
 
 # Starts the stand-in $Exe waiting for a new event; returns (Process, Event)
-# once it has printed "ready", that is once the event exists.
-function Start-StandIn([string]$Exe, [switch]$Stay) {
+# once it has printed "ready", that is once the event exists. With $Child
+# (the stand-in's "--child" arguments, for example '10000' or
+# '60000 --child-first') it also starts a child from its own file, which
+# stands for a capture process (ADR-0032), and returns it as Child.
+function Start-StandIn([string]$Exe, [switch]$Stay, [string]$Child) {
     $eventName = New-UpdateEventName
     $arguments = "--event $eventName"
     if ($Stay) { $arguments += ' --stay' }
+    if ($Child) { $arguments += " --child $Child" }
     $info = New-Object Diagnostics.ProcessStartInfo($Exe, $arguments)
     $info.UseShellExecute = $false
     $info.RedirectStandardOutput = $true
@@ -471,7 +475,43 @@ function Start-StandIn([string]$Exe, [switch]$Stay) {
     if (-not $line.Wait($HolderLimit)) { throw "stand-in ${Exe}: not ready within $($HolderLimit / 1000) s" }
     if ($line.Result -ne 'ready') { throw "stand-in ${Exe}: '$($line.Result)' instead of ready" }
     Say "  stand-in $(Split-Path -Leaf $Exe): process $($process.Id), session $($process.SessionId)"
-    return [pscustomobject]@{ Process = $process; Event = $eventName }
+    $result = [pscustomobject]@{ Process = $process; Event = $eventName; Child = $null }
+    if ($Child) { $result.Child = Open-StandInChild $Exe $process }
+    return $result
+}
+
+# Reads the stand-in's "child <pid>" line and returns that process, tracked
+# in $script:StandIns, only when it is the child: it runs from $Exe and did
+# not start before its host. The host keeps its child's handle until it
+# exits, so the id is the child's while the line is read; the check is a
+# second, independent confirmation before a process found by id is ever
+# tracked, since the tests never end a process on an id alone.
+function Open-StandInChild([string]$Exe, $Parent) {
+    $line = $Parent.StandardOutput.ReadLineAsync()
+    if (-not $line.Wait($HolderLimit)) { throw "stand-in ${Exe}: no child line within $($HolderLimit / 1000) s" }
+    if ($line.Result -notmatch '^child (\d+)$') { throw "stand-in ${Exe}: '$($line.Result)' instead of child <pid>" }
+    $id = [int]$Matches[1]
+    $child = $null
+    try {
+        $child = [Diagnostics.Process]::GetProcessById($id)
+        $null = $child.Handle # keeps the exit code readable after the exit
+        $isChild = [string]::Equals($child.Path, $Exe, [StringComparison]::OrdinalIgnoreCase) -and
+        $child.StartTime -ge $Parent.StartTime
+    } catch { $isChild = $false }
+    if (-not $isChild) {
+        if ($child) { $child.Dispose() }
+        throw "stand-in ${Exe}: its child $id is not running from it"
+    }
+    $script:StandIns.Add($child)
+    Say "  its child: process $id"
+    return $child
+}
+
+# Throws unless the stand-in's child has ended within $Within milliseconds
+# with exit $Code (0: it lingered and left by itself; 6: its host ended it).
+function Assert-ChildEnded($StandIn, [int]$Within, [int]$Code) {
+    if (-not $StandIn.Child.WaitForExit($Within)) { throw "the stand-in's child still runs after $Within ms" }
+    if ($StandIn.Child.ExitCode -ne $Code) { throw "the stand-in's child ended with exit $($StandIn.Child.ExitCode), not $Code" }
 }
 
 # Throws unless the stand-in printed "signalled" (Setup set its event).
@@ -2635,9 +2675,9 @@ function Invoke-FullRun {
     # installer\README.md, is where the level is Medium).
 
     # Installs the lower stand-in Setup and starts the installed stand-in.
-    function Start-InstalledStandIn([switch]$Stay) {
+    function Start-InstalledStandIn([switch]$Stay, [string]$Child) {
         Assert-ExitCode 0 (Invoke-Setup $standInLow.Setup)
-        return Start-StandIn $installedHost -Stay:$Stay
+        return Start-StandIn $installedHost -Stay:$Stay -Child $Child
     }
 
     # Runs $Setup in the update mode with the two switches; FirstProcessIs
@@ -2838,6 +2878,67 @@ function Invoke-FullRun {
         if ($written.Argument -cne '--update-outcome=in-use') { throw "Garim was started with $($written.Argument)" }
         Stop-Holders
         Assert-State Installed $standInLow.Version $standInLow.FileList
+    }
+
+    # Garim's capture process (ADR-0032) runs from garim-app.exe too: the
+    # stand-in's child stands for it. Garim ends it before it ends itself,
+    # so Setup sees what the plain update shows (a guard: it passes on a
+    # Setup without the fourth outcome too).
+    Invoke-Test 'an_update_with_a_capture_process_that_ends_first_installs' {
+        $running = Start-InstalledStandIn -Child '60000 --child-first'
+        $record = New-UpdateRecord
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-ExitCode 0 $run
+        Assert-Signalled $running
+        Assert-Ended $running
+        Assert-ChildEnded $running 5000 6
+        Assert-State Installed $standInHigh.Version $standInHigh.FileList
+        Assert-LogHas $run.Log 'garim-test-start: installed$'
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=installed') { throw "Garim was started with $($written.Argument)" }
+    }
+
+    # The last probe looks at about 0, 1, 2, 3 and 4 s after the host's end;
+    # the child leaves 1 s after it: the first round finds the host's file
+    # held and a later one free, and the update installs.
+    Invoke-Test 'a_capture_process_that_outlives_the_host_briefly_is_waited_out' {
+        $running = Start-InstalledStandIn -Child '1000'
+        $record = New-UpdateRecord
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-ExitCode 0 $run
+        Assert-Signalled $running
+        Assert-Ended $running
+        Assert-State Installed $standInHigh.Version $standInHigh.FileList
+        Assert-LogHas $run.Log 'garim-test-start: installed$'
+        Assert-LogHas $run.Log 'garim-test-probe: round 1 held$'
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=installed') { throw "Garim was started with $($written.Argument)" }
+        Assert-ChildEnded $running 10000 0
+    }
+
+    # A child that stays past the last probe holds garim-app.exe: Setup
+    # names Garim and starts it again with the fourth outcome (ADR-0029's
+    # amendment). In session 0 Setup names no holder, so the outcome stays
+    # in-use there by design and the test has nothing to prove.
+    $heldByGarimTest = 'a_capture_process_that_stays_refuses_as_held_by_garim'
+    if ($ownSession -eq 0) {
+        Skip-Test $heldByGarimTest 'session 0: Setup names no holder'
+    } else {
+        Invoke-Test $heldByGarimTest {
+            $running = Start-InstalledStandIn -Child '10000'
+            $record = New-UpdateRecord
+            $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+            Assert-Refused 'in-use' $run
+            Assert-Holders $run 'garim'
+            Assert-Signalled $running
+            Assert-Ended $running
+            Assert-LogHas $run.Log 'garim-test-start: held-by-garim$'
+            $written = Wait-UpdateRecord $record
+            if ($written.Argument -cne '--update-outcome=held-by-garim') { throw "Garim was started with $($written.Argument)" }
+            # It leaves by itself after its ten seconds; nothing was copied.
+            Assert-ChildEnded $running 20000 0
+            Assert-State Installed $standInLow.Version $standInLow.FileList
+        }
     }
 
     # A start that read CopyStarted, which is set when the copy begins,

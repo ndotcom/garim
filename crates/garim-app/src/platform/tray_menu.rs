@@ -298,6 +298,19 @@ mod tests {
         assert_eq!(line, format!("{}&&{}", ascii(100), ascii(99)));
     }
 
+    /// The not-released sentence is the tray's whole tooltip while the
+    /// camera's end is overdue; Windows cuts a tooltip at this length, so
+    /// in every shipped language it must fit uncut.
+    #[test]
+    fn the_not_released_sentence_fits_the_tooltip_in_every_language() {
+        use crate::i18n::{Locale, Strings};
+        for locale in Locale::SHIPPED {
+            let sentence = Strings::new(locale).label("state-strip-camera-not-released");
+            let units = sentence.encode_utf16().count();
+            assert!(units <= TOOLTIP_UNITS, "{locale:?}: {units} units");
+        }
+    }
+
     #[test]
     fn a_left_release_opens_and_nothing_else_does() {
         let id = TrayIconId::new("garim");

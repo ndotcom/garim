@@ -41,9 +41,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use garim_app::keeper::{
-    CameraChoice, Keeper, Listing, LockHandle, LoopSignals, LoopSource, LoopView, NeedsShown,
-    PASS_LEASE, Phase, QuitOutcome, READER_START_SPACING, RetryCause, RetryHandle, START_ALLOWANCE,
-    StartError, Started, TICK, Timing,
+    CameraChoice, CameraEnd, Keeper, Listing, LockHandle, LoopSignals, LoopSource, LoopView,
+    NeedsShown, PASS_LEASE, Phase, QuitOutcome, READER_START_SPACING, RetryCause, RetryHandle,
+    START_ALLOWANCE, StartError, Started, TICK, Timing,
 };
 use garim_app::pipeline::{InferenceState, Limits, SILENT_RUN, Settings};
 use garim_capture::{Access, Device, DeviceId};
@@ -902,6 +902,144 @@ fn stopping_closes_the_camera_before_the_loop_is_joined() {
     assert_eq!(rig.answers(Keeper::view).phase, Phase::Stopping);
 }
 
+// The camera's end: from a stop's first moment until the function that
+// ends the camera returns, the view says the end is awaited, and overdue
+// from the keeper's bound on.
+
+/// The keeper's bound for the camera's end (`keeper::END_BOUND`, private
+/// to the crate), mirrored here for the tests that cross it.
+const END_BOUND: Duration = Duration::from_secs(5);
+
+/// A rig whose every camera's drop waits at `gate`, on `setups`.
+fn end_held_rig(gate: &Gate, setups: Setups) -> Rig {
+    rig_faulty(
+        Arc::new(|_| Attempt::Start),
+        setups,
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            camera_drop_hold: Some(gate.clone()),
+            ..Faults::default()
+        },
+    )
+}
+
+/// The join that follows the camera's end does not keep the end awaited:
+/// with the loop's output still held inside frame 1's cover, one view says
+/// `Stopping` and `NotAwaited` together, so a field cleared only at `Idle`
+/// fails here.
+#[test]
+fn a_stop_publishes_that_the_cameras_end_is_awaited_until_it_returns() {
+    let gate = Gate::default();
+    let mut rig = end_held_rig(&gate, Arc::new(|_| holding_cover()));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.last_feed().deliver(1, 0);
+    rig.last_feed().cover.wait_held(1);
+    rig.keeper().not_shown();
+    gate.wait_entered();
+    let view = rig.answers(Keeper::view);
+    assert_eq!(
+        (view.phase, view.camera_end),
+        (Phase::Stopping, CameraEnd::Awaited)
+    );
+    gate.open();
+    let view = rig.wait(|view| view.camera_end == CameraEnd::NotAwaited);
+    assert_eq!(view.phase, Phase::Stopping, "the join is still held");
+    // Closing the feed ends the held cover, and with it the join.
+    rig.last_feed().close();
+    rig.stopped();
+}
+
+/// Just under the bound the end is awaited, at exactly the bound it is
+/// overdue, and its return clears it.
+#[test]
+fn an_end_that_takes_longer_than_the_bound_is_overdue_and_clears_when_it_returns() {
+    let gate = Gate::default();
+    let rig = end_held_rig(&gate, Arc::new(|_| Setup::default()));
+    rig.show();
+    rig.running(1);
+    rig.keeper().not_shown();
+    gate.wait_entered();
+    rig.advance(END_BOUND - Duration::from_millis(1));
+    assert_eq!(rig.answers(Keeper::view).camera_end, CameraEnd::Awaited);
+    rig.advance(Duration::from_millis(1));
+    assert_eq!(rig.answers(Keeper::view).camera_end, CameraEnd::Overdue);
+    gate.open();
+    let view = rig.wait(|view| view.camera_end == CameraEnd::NotAwaited);
+    assert_ne!(view.phase, Phase::Running);
+    rig.stopped();
+}
+
+/// A pin: the keeper's thread is inside the camera's end, so the window
+/// shown again on another camera starts nothing until the end returns.
+#[test]
+fn no_loop_is_started_while_a_cameras_end_has_not_returned() {
+    let gate = Gate::default();
+    let rig = end_held_rig(&gate, Arc::new(|_| Setup::default()));
+    rig.show();
+    rig.running(1);
+    rig.keeper().not_shown();
+    gate.wait_entered();
+    rig.keeper().set_camera(chosen("other"));
+    rig.show();
+    assert_eq!(rig.answers(Keeper::view).phase, Phase::Stopping);
+    assert_eq!(rig.starts(), 1, "a start while the end is held");
+    gate.open();
+    rig.running(2);
+    assert_eq!(rig.starts(), 2);
+}
+
+/// A loop that ended by itself is stopped as any other: it is not idle,
+/// and its error is not recorded, before its camera's end returned.
+#[test]
+fn a_died_loop_is_not_idle_before_its_cameras_end_returned() {
+    let gate = Gate::default();
+    let mut rig = end_held_rig(
+        &gate,
+        Arc::new(|_| Setup {
+            camera_fails: Some(OUTPUT_FATAL),
+            ..Setup::default()
+        }),
+    );
+    rig.show();
+    rig.feed();
+    gate.wait_entered();
+    let view = rig.answers(Keeper::view);
+    assert_eq!(
+        (view.phase, view.camera_end, view.start_error),
+        (Phase::Stopping, CameraEnd::Awaited, None)
+    );
+    gate.open();
+    // The error is recorded after the stop's own `Idle`: wait for it.
+    let view = rig.wait(|view| view.start_error.is_some());
+    assert_eq!(
+        (view.phase, view.camera_end, view.start_error),
+        (
+            Phase::Idle,
+            CameraEnd::NotAwaited,
+            Some(ended_by_itself(OUTPUT_FATAL))
+        )
+    );
+}
+
+/// A pin: a quit while the camera's end is stuck gives up at its bound,
+/// and ends once the end returns.
+#[test]
+fn a_quit_while_the_cameras_end_is_stuck_reports_still_stopping() {
+    let gate = Gate::default();
+    let rig = end_held_rig(&gate, Arc::new(|_| Setup::default()));
+    rig.show();
+    rig.running(1);
+    rig.keeper().not_shown();
+    gate.wait_entered();
+    let outcome = rig.answers(|keeper| keeper.quit_and_wait(SHORT));
+    gate.open();
+    assert_eq!(outcome, QuitOutcome::StillStopping);
+    assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
+}
+
 #[test]
 fn an_ordinary_stop_publishes_no_capture_error() {
     let closed_hold = Gate::default();
@@ -1046,6 +1184,11 @@ fn a_camera_whose_drop_panics_does_not_stop_the_stop() {
     rig.keeper().not_shown();
     let view = rig.wait(|view| view.phase == Phase::Idle);
     assert_eq!(view.status, None, "the loop was not stopped");
+    assert_eq!(
+        view.camera_end,
+        CameraEnd::NotAwaited,
+        "a panic left it set"
+    );
     assert!(rig.capture_closed());
     rig.show();
     rig.running(2);
@@ -7986,9 +8129,11 @@ fn a_start_that_runs_wakes_the_window_twice() {
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
 }
 
-/// Stopping, then Idle: two writes after the start's two.
+/// Stopping with the camera's end awaited, the end returned (the phase is
+/// still Stopping, but the surfaces stop saying the camera is closing), then
+/// Idle: three writes after the start's two.
 #[test]
-fn a_stop_asked_for_wakes_the_window_twice() {
+fn a_stop_asked_for_wakes_the_window_three_times() {
     let rig = rig();
     let wakes = counted_wake(&rig);
     rig.show();
@@ -7998,14 +8143,15 @@ fn a_stop_asked_for_wakes_the_window_twice() {
     rig.keeper().not_shown();
     rig.stopped();
     rig.turns(2);
-    assert_eq!(wakes.load(Ordering::SeqCst), 4);
+    assert_eq!(wakes.load(Ordering::SeqCst), 2 + 3);
 }
 
-/// A loop that died: the stop's Stopping and Idle, then the record's Idle
-/// with the error (the second Idle turns the row into the error row), after
-/// the start's two. Nothing starts again: the user re-arms such a loop.
+/// A loop that died: the stop's Stopping, the camera's end returned and
+/// Idle, then the record's Idle with the error (the second Idle turns the
+/// row into the error row), after the start's two. Nothing starts again:
+/// the user re-arms such a loop.
 #[test]
-fn a_loop_that_ends_by_itself_wakes_the_window_three_times() {
+fn a_loop_that_ends_by_itself_wakes_the_window_four_times() {
     let mut rig = rig_of(Arc::new(|_| Setup {
         camera_fails: Some(OUTPUT_FATAL),
         ..Setup::default()
@@ -8016,7 +8162,7 @@ fn a_loop_that_ends_by_itself_wakes_the_window_three_times() {
     rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
     rig.turns(2);
     assert_eq!(rig.starts(), 1);
-    assert_eq!(wakes.load(Ordering::SeqCst), 2 + 3);
+    assert_eq!(wakes.load(Ordering::SeqCst), 2 + 4);
 }
 
 /// Settings handed over and a reader count that changes while a loop runs
@@ -8046,7 +8192,8 @@ fn a_change_that_is_not_the_phase_wakes_nobody() {
 
 /// The wake reads the keeper's view, which takes the keeper's lock: called
 /// under that lock it would never return, the keeper would turn no more,
-/// and the waits below would fail at their bound.
+/// and the waits below would fail at their bound. Five wakes: the start's
+/// two and the stop's three, one of them the camera's end returned.
 #[test]
 fn no_wake_is_called_under_the_keepers_lock() {
     let rig = rig();
@@ -8064,7 +8211,7 @@ fn no_wake_is_called_under_the_keepers_lock() {
     rig.keeper().not_shown();
     rig.stopped();
     rig.turns(2);
-    assert_eq!(views.load(Ordering::SeqCst), 4);
+    assert_eq!(views.load(Ordering::SeqCst), 5);
 }
 
 // A camera that answers only timeouts, with no error standing: silent for

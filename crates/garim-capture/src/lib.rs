@@ -65,6 +65,10 @@ mod process;
     reason = "FFI glue to Media Foundation and the library loader, ADR-0013, ADR-0016"
 )]
 mod windows;
+/// Roles of the test helper binary; not an API.
+#[cfg(all(target_os = "macos", feature = "helper"))]
+#[doc(hidden)]
+pub use macos::helper_roles;
 // Test hooks for `tests/delay_load.rs` (test-only feature `fake`).
 #[cfg(all(windows, feature = "fake"))]
 pub use windows::media_foundation_libraries_loaded;

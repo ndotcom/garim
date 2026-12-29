@@ -151,6 +151,7 @@ pub fn facts(
         update_notice: None,
         replaced: view.replaced,
         tray_unconfirmed: false,
+        camera_end: view.camera_end,
     }
 }
 
@@ -932,6 +933,7 @@ mod tests {
             cameras_listed: 0,
             reader_lately: false,
             replaced: Replaced::default(),
+            camera_end: crate::keeper::CameraEnd::NotAwaited,
         }
     }
 

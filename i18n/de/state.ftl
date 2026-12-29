@@ -12,6 +12,12 @@ state-badge-face-covered = Gesicht abgedeckt
 # draft (M6): not yet confirmed by the maintainer
 state-badge-face-covered-with-app = Gesicht abgedeckt · { $app }
 state-badge-resting = Ruht
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-previewing = Vorschau läuft
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-closing-camera = Kamera wird geschlossen
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-camera-not-released = Kamera noch von Garim belegt
 state-badge-setup-needed = Einrichtung nötig
 state-badge-normal-camera = Normale Kamera in Verwendung
 # draft (M6): not yet confirmed by the maintainer
@@ -131,6 +137,8 @@ state-strip-cover-not-started = Das Abdecken von Gesichtern konnte nicht gestart
 state-strip-camera-access-asking = Garim startet, sobald Sie den Zugriff auf die Kamera erlauben
 # draft (camera picker): not yet confirmed by the maintainer
 state-strip-chosen-camera-absent = Die ausgewählte Kamera wurde nicht gefunden. Schließen Sie sie an oder wählen Sie eine andere aus
+# draft (camera's end): not yet confirmed by the maintainer
+state-strip-camera-not-released = Garim belegt die Kamera noch. Wenn Sie Garim beenden, wird sie frei
 # draft (FR-1): not yet confirmed by the maintainer
 state-strip-guide = Wählen Sie Garim Camera in den Kameraeinstellungen Ihrer Meeting-App aus
 # draft (not in Applications): not yet confirmed by the maintainer
