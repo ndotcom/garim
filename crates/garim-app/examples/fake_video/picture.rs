@@ -237,6 +237,14 @@ impl Drop for Feed {
     }
 }
 
+/// Closed at the call, so ended at once.
+impl garim_capture::Ends for Feed {
+    fn end(self: Box<Self>, now: std::time::Instant) -> Box<dyn garim_capture::Ending> {
+        drop(self);
+        garim_capture::Ends::end(Box::new(()), now)
+    }
+}
+
 /// How the still reaches the capture.
 pub enum Pace {
     /// A feeder thread per loop, one frame every tick.

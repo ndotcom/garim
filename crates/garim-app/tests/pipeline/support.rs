@@ -2553,6 +2553,14 @@ impl Drop for ClosesOnDrop {
     }
 }
 
+/// Closed at the call, so ended at once.
+impl garim_capture::Ends for ClosesOnDrop {
+    fn end(self: Box<Self>, now: std::time::Instant) -> Box<dyn garim_capture::Ending> {
+        drop(self);
+        garim_capture::Ends::end(Box::new(()), now)
+    }
+}
+
 fn camera_factory(
     fails: Option<StageError>,
     camera: VirtualCamera,
