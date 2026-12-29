@@ -1687,9 +1687,35 @@ pub(crate) fn close(
     bound: Duration,
     trace: &Trace,
 ) {
+    // Measuring build only: `GARIM_MEASURE_CLOSE` imitates a camera driver
+    // whose close is slow (`slow-5s`), whose flush never completes
+    // (`drain-never`) or whose source never answers `Shutdown`
+    // (`shutdown-hang`). Any other value, or none, closes as the product does.
+    let measure = std::env::var_os("GARIM_MEASURE_CLOSE");
+    let measure = measure.as_deref().and_then(std::ffi::OsStr::to_str);
+    if measure == Some("slow-5s") {
+        tracing::warn!("measure: close slow-5s");
+        std::thread::sleep(Duration::from_secs(5));
+    }
     drop(parts.shared.take_publisher());
     trace.note(Step::TakePublisher);
-    let drained = parts.draining.is_none() && stop_session(&mut parts, bound, trace);
+    let mut drained = parts.draining.is_none() && stop_session(&mut parts, bound, trace);
+    if drained && measure == Some("drain-never") {
+        // The flush did complete; the wait is spent as if it had not, and
+        // the objects are forgotten below exactly as for a real driver.
+        tracing::warn!("measure: close drain-never");
+        std::thread::sleep(bound);
+        drained = false;
+    }
+    if drained && measure == Some("shutdown-hang") {
+        // The drained reader is kept, not released: releasing a reader shuts
+        // its source down itself (see `build_session`), and the device must
+        // stay open. Nothing is shut down and this thread never returns.
+        tracing::warn!("measure: close shutdown-hang");
+        loop {
+            std::thread::park();
+        }
+    }
     if !drained {
         tracing::warn!("the camera did not flush in time; its objects are leaked, not shut down");
         leak(&mut parts, trace);
