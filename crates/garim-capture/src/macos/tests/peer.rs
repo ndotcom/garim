@@ -179,7 +179,7 @@ fn no_file_of_the_backend_names_a_process_by_its_id() {
 
 #[test]
 fn every_unsafe_block_in_the_ffi_files_has_a_safety_line() {
-    for file in ["mach.rs", "peer.rs"] {
+    for file in ["mach.rs", "peer.rs", "pipe.rs", "spawn.rs"] {
         let text = source(Path::new(file));
         assert!(text.contains("unsafe {"), "{file}");
         assert_eq!(unsafe_without_safety(&text), Vec::<usize>::new(), "{file}");
@@ -188,8 +188,75 @@ fn every_unsafe_block_in_the_ffi_files_has_a_safety_line() {
 
 #[test]
 fn the_protocol_and_the_helper_roles_have_no_unsafe() {
-    for file in ["rendezvous.rs", "helper_roles.rs"] {
+    for file in ["rendezvous.rs", "helper_roles.rs", "backend.rs"] {
         let text = source(Path::new(file));
         assert!(!text.lines().any(|line| line.contains("unsafe")), "{file}");
+    }
+}
+
+/// Names of the child's pid and of the calls that signal, reap or watch
+/// it, which only `spawn.rs` (and its tests) may hold. Spelled in pieces,
+/// so that this file does not contain them.
+const PID_OWNER_NAMES: [&str; 4] = [
+    concat!("pid", "_t"),
+    concat!("kill", "("),
+    concat!("waitpid", "("),
+    concat!("EVFILT", "_PROC"),
+];
+
+/// Names by which a process would reap its children by itself.
+const SELF_REAPING_NAMES: [&str; 2] = [concat!("SIG", "CHLD"), concat!("SA_NO", "CLDWAIT")];
+
+/// Whether `line` holds `name` as a name of its own: not as the tail of
+/// a longer name, and not as a method (`child.kill()` of the standard
+/// library's process is not the system call).
+fn names(line: &str, name: &str) -> bool {
+    line.match_indices(name).any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        !before.is_some_and(|c| c == '.' || c == '_' || c.is_ascii_alphanumeric())
+    })
+}
+
+#[test]
+fn a_name_is_found_only_on_its_own() {
+    for end in ["\n", "\r\n"] {
+        let planted = concat!("let a = libc::", "kill", "(pid, 9);");
+        let text = [planted, "child.kill();", "x_kill(1);"]
+            .join(end)
+            .replace("\r\n", "\n");
+        let found: Vec<bool> = text
+            .lines()
+            .map(|line| names(line, PID_OWNER_NAMES[1]))
+            .collect();
+        assert_eq!(found, [true, false, false]);
+    }
+}
+
+#[test]
+fn only_the_spawn_files_name_the_childs_pid_or_signal_it() {
+    let owners = [Path::new("spawn.rs"), Path::new("tests/spawn.rs")];
+    let files = macos_files();
+    assert!(files.iter().any(|f| f.ends_with("spawn.rs")));
+    for file in files.iter().filter(|f| !owners.contains(&f.as_path())) {
+        let text = source(file);
+        for name in PID_OWNER_NAMES {
+            let found = text.lines().any(|line| names(line, name));
+            assert!(!found, "{name} in {}", file.display());
+        }
+    }
+    let spawn = source(owners[0]);
+    for name in PID_OWNER_NAMES {
+        assert!(spawn.lines().any(|line| names(line, name)), "{name}");
+    }
+}
+
+#[test]
+fn no_file_of_the_backend_reaps_children_by_itself() {
+    for file in macos_files() {
+        let text = source(&file);
+        for name in SELF_REAPING_NAMES {
+            let found = text.lines().any(|line| line.contains(name));
+            assert!(!found, "{name} in {}", file.display());
+        }
     }
 }

@@ -34,6 +34,20 @@ fn main() -> ExitCode {
         Some("macos-answer-unchecked") => helper_roles::answer_unchecked(rest, &mut out),
         #[cfg(target_os = "macos")]
         Some("macos-identity") => helper_roles::identity(rest, &mut out),
+        #[cfg(target_os = "macos")]
+        Some("macos-capture-child") => helper_roles::capture_child(rest, &mut out),
+        #[cfg(target_os = "macos")]
+        Some("macos-deaf-child") => helper_roles::deaf_child(rest, &mut out),
+        #[cfg(target_os = "macos")]
+        Some("macos-process-host") => helper_roles::process_host(rest, &mut out),
+        #[cfg(target_os = "macos")]
+        Some("macos-fds-host") => helper_roles::fds_host(rest, &mut out),
+        #[cfg(target_os = "macos")]
+        Some("macos-fds") => helper_roles::fds(rest, &mut out),
+        #[cfg(target_os = "macos")]
+        Some("macos-bare-start") => helper_roles::bare_start(rest, &mut out),
+        #[cfg(target_os = "macos")]
+        Some("macos-unchecked-start") => helper_roles::unchecked_start(rest, &mut out),
         _ => {
             // Where no arm above exists, these are what the roles would use.
             let _ = (rest, &mut out);

@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The capture child's start and its life seen from the host (ADR-0032).
+//!
+//! The child is started with `posix_spawn` under
+//! `POSIX_SPAWN_CLOEXEC_DEFAULT`, so it holds none of the host's
+//! descriptors (the one-instance lock among them) but the ones its file
+//! actions make: `/dev/null` on 0, 1 and 2, the read end of the host's
+//! pipe at [`CHILD_READS`] and the write end of its own at
+//! [`CHILD_WRITES`] (Apple's `posix_spawnattr_setflags(3)`: a descriptor a
+//! file action makes stays open). It is not disclaimed, so it runs under
+//! the host's camera grant, and it stays in the host's process group and
+//! session. Chromium starts its children the same way
+//! (`base/process/launch_mac.cc`).
+//!
+//! One [`ChildProcess`] owns the pid: it alone signals and reaps it, under
+//! one lock, so a pid that was reaped (and may now name another process)
+//! is never signalled. After the exit event a child may not be waitable
+//! yet (Chromium's "zombie death race", `base/process/kill_mac.cc`): its
+//! blocking reap runs on a thread of its own with no lock held, and every
+//! other caller waits on a condition variable for at most its own
+//! timeout. No `waitpid(-1)` and no handler of the child-exit signal exist
+//! here: a host that reaped children by itself would break "our pid until
+//! we reap it".
+
+#![cfg_attr(
+    not(any(test, feature = "helper")),
+    expect(
+        dead_code,
+        reason = "called by the capture mode, which a later change adds"
+    )
+)]
+
+use std::ffi::{CStr, c_char};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use libc::pid_t;
+
+use crate::process::seams::Exited;
+
+/// Where the child finds the read end of the host's pipe to it.
+pub(crate) const CHILD_READS: RawFd = 3;
+/// Where the child finds the write end of its pipe to the host.
+pub(crate) const CHILD_WRITES: RawFd = 4;
+/// The lowest number a source of a `dup2` action is moved to, above
+/// every target.
+const ABOVE_TARGETS: RawFd = 5;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // One state value, written in one statement: a panic elsewhere leaves
+    // nothing half-done.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// What a non-blocking look at the child found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Probe {
+    /// It has not exited.
+    Running,
+    /// It was reaped now (with its raw status), or was not ours to reap
+    /// any more (`ECHILD`: no status).
+    Reaped(Option<i32>),
+}
+
+/// How one wait for the exit event ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Event {
+    /// The process is dead or dying.
+    Exited,
+    /// The timeout passed.
+    TimedOut,
+    /// No event could be waited for (no kqueue).
+    Unavailable,
+}
+
+/// The system steps the life of a child is made of; the product's are
+/// the real calls, a test's are scripted. Pids are the system's numbers.
+pub(crate) trait ProcessOps: Send + Sync {
+    /// The non-blocking reap.
+    fn probe(&self, pid: i32) -> Probe;
+    /// Waits at most `timeout` for the exit event.
+    fn exit_event(&self, pid: i32, timeout: Duration) -> Event;
+    /// The blocking reap; the raw status, or `None` when there was none.
+    fn reap(&self, pid: i32) -> Option<i32>;
+    /// Sends SIGKILL.
+    fn kill(&self, pid: i32);
+    /// Runs `work` on a new thread; false when no thread could be made.
+    fn start_reaper(&self, work: Box<dyn FnOnce() + Send>) -> bool;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Life {
+    Running,
+    /// A reap thread exists and is in its blocking reap.
+    Reaping,
+    Reaped,
+}
+
+struct Inner {
+    pid: pid_t,
+    ops: Arc<dyn ProcessOps>,
+    life: Mutex<Life>,
+    changed: Condvar,
+    #[cfg(test)]
+    kills: std::sync::atomic::AtomicU64,
+}
+
+/// A started child: the one owner of its pid. No `Debug`; the pid is
+/// not handed out outside the tests and the helper's roles.
+pub(crate) struct ChildProcess {
+    inner: Arc<Inner>,
+}
+
+impl Inner {
+    fn reaped(&self, life: &mut Life, status: Option<i32>) {
+        *life = Life::Reaped;
+        record_reap(self.pid, status);
+        self.changed.notify_all();
+    }
+
+    /// The blocking reap on a thread of its own, with no lock held; the
+    /// state becomes `Reaping` only when the thread exists (a state stuck
+    /// in `Reaping` with no thread would refuse every later start).
+    fn start_reaper(self: &Arc<Inner>, life: &mut Life) -> bool {
+        let inner = Arc::clone(self);
+        let work = Box::new(move || {
+            let status = inner.ops.reap(inner.pid);
+            let mut life = lock(&inner.life);
+            inner.reaped(&mut life, status);
+        });
+        let started = self.ops.start_reaper(work);
+        if started {
+            *life = Life::Reaping;
+        }
+        started
+    }
+
+    /// Under the lock, never waiting.
+    fn probe(&self, life: &mut Life) -> bool {
+        match *life {
+            Life::Reaped => true,
+            Life::Reaping => false,
+            Life::Running => match self.ops.probe(self.pid) {
+                Probe::Reaped(status) => {
+                    self.reaped(life, status);
+                    true
+                }
+                Probe::Running => false,
+            },
+        }
+    }
+}
+
+impl ChildProcess {
+    fn new(pid: pid_t, ops: Arc<dyn ProcessOps>) -> ChildProcess {
+        ChildProcess {
+            inner: Arc::new(Inner {
+                pid,
+                ops,
+                life: Mutex::new(Life::Running),
+                changed: Condvar::new(),
+                #[cfg(test)]
+                kills: std::sync::atomic::AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// A child whose system steps are `ops`'s: the tests' seam.
+    #[cfg(test)]
+    pub(crate) fn with_ops(pid: i32, ops: Arc<dyn ProcessOps>) -> ChildProcess {
+        ChildProcess::new(pid, ops)
+    }
+
+    /// How many times a signal was sent.
+    #[cfg(test)]
+    pub(crate) fn kills(&self) -> u64 {
+        self.inner.kills.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The child's pid, for the tests and the helper's roles that watch it.
+    #[cfg(any(test, feature = "helper"))]
+    pub(crate) fn pid(&self) -> i32 {
+        self.inner.pid
+    }
+
+    /// After the exit event: the state judged again under the lock.
+    fn after_exit_event(&self, timeout: Duration) -> bool {
+        let mut life = lock(&self.inner.life);
+        if *life == Life::Running && !self.inner.start_reaper(&mut life) {
+            return self.inner.probe(&mut life);
+        }
+        let (life, _) = self
+            .inner
+            .changed
+            .wait_timeout_while(life, timeout, |life| *life == Life::Reaping)
+            .unwrap_or_else(PoisonError::into_inner);
+        *life == Life::Reaped
+    }
+}
+
+impl Exited for ChildProcess {
+    fn has_exited(&self) -> bool {
+        self.inner.probe(&mut lock(&self.inner.life))
+    }
+
+    /// At most `timeout`, twice it when a signal interrupts the event's
+    /// wait.
+    fn wait(&self, timeout: Duration) -> bool {
+        if self.has_exited() {
+            return true;
+        }
+        match self.inner.ops.exit_event(self.inner.pid, timeout) {
+            Event::TimedOut => false,
+            Event::Unavailable => self.has_exited(),
+            Event::Exited => self.after_exit_event(timeout),
+        }
+    }
+
+    fn terminate(&self) {
+        let life = lock(&self.inner.life);
+        // `Reaping` is entered only once the process is dead or dying, or
+        // by the drop; and the instant after the reap thread's `waitpid`
+        // returned and before it takes the lock, the pid is free already.
+        if *life == Life::Running {
+            #[cfg(test)]
+            self.inner
+                .kills
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.ops.kill(self.inner.pid);
+        }
+    }
+}
+
+impl Drop for ChildProcess {
+    /// A child not yet reaped is reaped by a thread of its own, unless one
+    /// runs already; if none can be made the zombie stays until the host
+    /// ends.
+    fn drop(&mut self) {
+        let mut life = lock(&self.inner.life);
+        if *life == Life::Running {
+            self.inner.start_reaper(&mut life);
+        }
+    }
+}
+
+/// The real system steps.
+struct System;
+
+impl ProcessOps for System {
+    fn probe(&self, pid: i32) -> Probe {
+        let mut status = 0;
+        loop {
+            // SAFETY: `status` is a valid out-pointer; WNOHANG never
+            // blocks; `pid` is this owner's unreaped child (one lock).
+            let got = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            match got {
+                0 => return Probe::Running,
+                got if got == pid => return Probe::Reaped(Some(status)),
+                _ if errno() == libc::EINTR => {}
+                _ if errno() == libc::ECHILD => return Probe::Reaped(None),
+                _ => return Probe::Running,
+            }
+        }
+    }
+
+    fn exit_event(&self, pid: i32, timeout: Duration) -> Event {
+        exit_event_of(pid, timeout)
+    }
+
+    fn reap(&self, pid: i32) -> Option<i32> {
+        let mut status = 0;
+        loop {
+            // SAFETY: `status` is a valid out-pointer; `pid` is this
+            // owner's child, dead or dying, which nobody else reaps.
+            let got = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if got == pid {
+                return Some(status);
+            }
+            if errno() != libc::EINTR {
+                return None;
+            }
+        }
+    }
+
+    fn kill(&self, pid: i32) {
+        // SAFETY: sends a signal only; `pid` is unreaped (the caller holds
+        // the lock in `Running`), so it still names this child.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
+    fn start_reaper(&self, work: Box<dyn FnOnce() + Send>) -> bool {
+        std::thread::Builder::new()
+            .name(String::from("garim-capture-reap"))
+            .spawn(work)
+            .is_ok()
+    }
+}
+
+/// `timeout` as a `timespec`.
+fn timespec(timeout: Duration) -> libc::timespec {
+    libc::timespec {
+        tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
+        tv_nsec: libc::c_long::from(timeout.subsec_nanos()),
+    }
+}
+
+/// Waits at most `timeout` (twice it on a signal) for `pid`'s exit event
+/// in a kqueue of this call. Also for a process that is not a child: it
+/// signals and reaps nothing.
+fn exit_event_of(pid: i32, timeout: Duration) -> Event {
+    // SAFETY: makes a new descriptor or fails; no memory is passed.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Event::Unavailable;
+    }
+    // SAFETY: `kqueue` returned a new descriptor nothing else owns.
+    let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+    let change = libc::kevent {
+        ident: pid.unsigned_abs() as usize,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let wait = timespec(timeout);
+    for _ in 0..2 {
+        let mut event = change;
+        // SAFETY: one change and room for one event, as the counts say;
+        // `wait` lives for the call; `kq` is owned here.
+        let n = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, &mut event, 1, &wait) };
+        match n {
+            0 => return Event::TimedOut,
+            n if n > 0 => {
+                let error = event.flags & libc::EV_ERROR != 0;
+                return if !error || event.data == libc::ESRCH as isize {
+                    Event::Exited
+                } else {
+                    Event::Unavailable
+                };
+            }
+            _ if errno() == libc::ESRCH => return Event::Exited,
+            _ if errno() == libc::EINTR => {}
+            _ => return Event::Unavailable,
+        }
+    }
+    Event::TimedOut
+}
+
+/// What to start: the executable, its arguments after its own name, and
+/// the child's two ends in the host, which become [`CHILD_READS`] and
+/// [`CHILD_WRITES`] in the child.
+pub(crate) struct SpawnPlan<'a> {
+    pub(crate) exe: &'a CStr,
+    pub(crate) args: &'a [&'a CStr],
+    pub(crate) to_child: RawFd,
+    pub(crate) from_child: RawFd,
+}
+
+/// `fd` duplicated at [`ABOVE_TARGETS`] or above, close-on-exec, owned.
+fn above_targets(fd: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: duplicates a descriptor the caller holds open for the call.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, ABOVE_TARGETS) };
+    if copy < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fcntl` returned a new descriptor nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+}
+
+/// Fails with the error code `code` unless it is zero.
+fn checked(code: i32) -> io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code))
+    }
+}
+
+/// The spawn's file actions, destroyed when dropped.
+struct FileActions(libc::posix_spawn_file_actions_t);
+
+impl FileActions {
+    fn new() -> io::Result<FileActions> {
+        let mut actions = std::ptr::null_mut();
+        // SAFETY: a valid out-pointer for the actions object.
+        checked(unsafe { libc::posix_spawn_file_actions_init(&mut actions) })?;
+        Ok(FileActions(actions))
+    }
+
+    fn open(&mut self, fd: RawFd, path: &CStr, flags: i32) -> io::Result<()> {
+        // SAFETY: `self.0` was initialised; `path` is a C string the call
+        // copies.
+        checked(unsafe {
+            libc::posix_spawn_file_actions_addopen(&mut self.0, fd, path.as_ptr(), flags, 0)
+        })
+    }
+
+    fn dup2(&mut self, from: RawFd, to: RawFd) -> io::Result<()> {
+        // SAFETY: `self.0` was initialised; numbers only.
+        checked(unsafe { libc::posix_spawn_file_actions_adddup2(&mut self.0, from, to) })
+    }
+}
+
+impl Drop for FileActions {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was initialised and is destroyed once.
+        unsafe { libc::posix_spawn_file_actions_destroy(&mut self.0) };
+    }
+}
+
+/// The spawn's attributes, destroyed when dropped.
+struct Attributes(libc::posix_spawnattr_t);
+
+impl Attributes {
+    /// Attributes whose only flag is `POSIX_SPAWN_CLOEXEC_DEFAULT`.
+    fn closing_the_rest() -> io::Result<Attributes> {
+        let mut attributes = std::ptr::null_mut();
+        // SAFETY: a valid out-pointer for the attributes object.
+        checked(unsafe { libc::posix_spawnattr_init(&mut attributes) })?;
+        let mut attributes = Attributes(attributes);
+        let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT as libc::c_short;
+        // SAFETY: `attributes.0` was initialised.
+        checked(unsafe { libc::posix_spawnattr_setflags(&mut attributes.0, flags) })?;
+        Ok(attributes)
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was initialised and is destroyed once.
+        unsafe { libc::posix_spawnattr_destroy(&mut self.0) };
+    }
+}
+
+/// Starts the child of `plan`. Its two ends are first duplicated above
+/// every target (a host started with closed standard streams gets low
+/// numbers from `pipe`, and a pair crossed onto 4 and 3 would overwrite
+/// itself); the duplicates are closed here whatever happens, as the
+/// caller closes the originals once this returns: a copy left open would
+/// keep the host from ever seeing the child's end of file. The child gets
+/// the host's environment. Fails with the system's error when anything
+/// cannot be set up or the spawn itself fails.
+pub(crate) fn spawn(plan: &SpawnPlan<'_>) -> io::Result<ChildProcess> {
+    let reads = above_targets(plan.to_child)?;
+    let writes = above_targets(plan.from_child)?;
+    let mut actions = FileActions::new()?;
+    actions.open(0, c"/dev/null", libc::O_RDONLY)?;
+    actions.open(1, c"/dev/null", libc::O_WRONLY)?;
+    actions.open(2, c"/dev/null", libc::O_WRONLY)?;
+    actions.dup2(reads.as_raw_fd(), CHILD_READS)?;
+    actions.dup2(writes.as_raw_fd(), CHILD_WRITES)?;
+    let attributes = Attributes::closing_the_rest()?;
+    let mut argv: Vec<*mut c_char> = Vec::with_capacity(plan.args.len() + 2);
+    argv.push(plan.exe.as_ptr().cast_mut());
+    argv.extend(plan.args.iter().map(|arg| arg.as_ptr().cast_mut()));
+    argv.push(std::ptr::null_mut());
+    let mut pid: pid_t = 0;
+    // SAFETY: `_NSGetEnviron` returns the process's environment pointer,
+    // valid while no thread changes the environment; `argv` is a
+    // null-terminated array of C strings that outlive the call; the
+    // actions and attributes were initialised; `pid` is a valid
+    // out-pointer.
+    let code = unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            plan.exe.as_ptr(),
+            &actions.0,
+            &attributes.0,
+            argv.as_ptr(),
+            *libc::_NSGetEnviron(),
+        )
+    };
+    checked(code)?;
+    record_spawn(pid);
+    Ok(ChildProcess::new(pid, Arc::new(System)))
+}
+
+/// Ends this process at once with `code`: no exit handlers, no buffers
+/// flushed, no report.
+pub(crate) fn exit_now(code: u8) -> ! {
+    // SAFETY: `_exit` takes a number and does not return.
+    unsafe { libc::_exit(i32::from(code)) }
+}
+
+#[cfg(not(any(test, feature = "helper")))]
+fn record_spawn(_pid: pid_t) {}
+
+#[cfg(not(any(test, feature = "helper")))]
+fn record_reap(_pid: pid_t, _status: Option<i32>) {}
+
+#[cfg(any(test, feature = "helper"))]
+pub(crate) use watch::{
+    inheritable_null, open_descriptors, record_reap, record_spawn, wait_gone, wait_spawned,
+    wait_status_of, wait_waitable,
+};
+
+/// What the tests and the helper's roles see of children: each spawn's
+/// pid and each reap's status, in a slot with its own condition variable
+/// (the exit event comes before the reap, so waiting for the event and
+/// then reading would race), and the waits on other processes they need.
+#[cfg(any(test, feature = "helper"))]
+mod watch {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use libc::pid_t;
+
+    use super::{Event, exit_event_of, lock};
+
+    #[derive(Default)]
+    struct Seen {
+        spawned: Vec<pid_t>,
+        reaped: Vec<(pid_t, Option<i32>)>,
+    }
+
+    static SEEN: Mutex<Seen> = Mutex::new(Seen {
+        spawned: Vec::new(),
+        reaped: Vec::new(),
+    });
+    static CHANGED: Condvar = Condvar::new();
+
+    pub(crate) fn record_spawn(pid: pid_t) {
+        lock(&SEEN).spawned.push(pid);
+        CHANGED.notify_all();
+    }
+
+    pub(crate) fn record_reap(pid: pid_t, status: Option<i32>) {
+        lock(&SEEN).reaped.push((pid, status));
+        CHANGED.notify_all();
+    }
+
+    /// The status `pid` was reaped with, waiting at most `bound` for its
+    /// reap; `None` past the bound or when the reap had no status.
+    pub(crate) fn wait_status_of(pid: i32, bound: Duration) -> Option<ExitStatus> {
+        let reaped = |seen: &Seen| seen.reaped.iter().find(|(p, _)| *p == pid).map(|r| r.1);
+        let (seen, _) = CHANGED
+            .wait_timeout_while(lock(&SEEN), bound, |seen| reaped(seen).is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        reaped(&seen).flatten().map(ExitStatus::from_raw)
+    }
+
+    /// The pid of the `n`-th spawn of this process (from 0), waiting at
+    /// most `bound` for it.
+    pub(crate) fn wait_spawned(n: usize, bound: Duration) -> Option<i32> {
+        let (seen, _) = CHANGED
+            .wait_timeout_while(lock(&SEEN), bound, |seen| seen.spawned.len() <= n)
+            .unwrap_or_else(PoisonError::into_inner);
+        seen.spawned.get(n).copied()
+    }
+
+    /// Whether `pid`, any process, is gone (dead or dying) within
+    /// `bound`; signals and reaps nothing.
+    pub(crate) fn wait_gone(pid: i32, bound: Duration) -> bool {
+        exit_event_of(pid, bound) == Event::Exited
+    }
+
+    /// Waits until this process's child `pid` can be reaped, without
+    /// reaping it (`WNOWAIT`), so that the next non-blocking reap finds
+    /// it. False when it is not such a child.
+    pub(crate) fn wait_waitable(pid: i32) -> bool {
+        loop {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let id = pid.unsigned_abs();
+            // SAFETY: `info` is room for one `siginfo_t`; WNOWAIT leaves
+            // the child unreaped for its owner.
+            let got = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    id,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if got == 0 {
+                return true;
+            }
+            if super::errno() != libc::EINTR {
+                return false;
+            }
+        }
+    }
+
+    /// `/dev/null` opened without close-on-exec: what a host could hold
+    /// that a plain `exec` would hand on (a lock, a log), for the role
+    /// that shows the spawn hands on nothing of the kind.
+    pub(crate) fn inheritable_null() -> std::io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let file = std::fs::File::open("/dev/null")?;
+        // Above the child's targets, where no file action of the spawn
+        // would cover it.
+        // SAFETY: duplicates a descriptor owned here; the copy is not
+        // close-on-exec (`F_DUPFD` clears the flag).
+        let copy = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 10) };
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fcntl` returned a new descriptor nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+    }
+
+    /// The descriptors open in this process among 0 to 255.
+    pub(crate) fn open_descriptors() -> Vec<i32> {
+        // SAFETY: reads a descriptor's flags only; fails on a number
+        // nothing is open on.
+        (0..256)
+            .filter(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0)
+            .collect()
+    }
+}
+
+/// Puts `fd` at the number `at`, which must be free in this process, and
+/// closes the original: for the test that forces the child's ends onto
+/// low numbers. Fails when `at` is open.
+#[cfg(test)]
+pub(crate) fn place_at(fd: OwnedFd, at: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: reads a descriptor's flags only.
+    if unsafe { libc::fcntl(at, libc::F_GETFD) } >= 0 {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    // SAFETY: `at` is free (checked above; one test per process), so the
+    // duplicate replaces nothing another owner holds.
+    if unsafe { libc::dup2(fd.as_raw_fd(), at) } != at {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `dup2` made `at` a new descriptor nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(at) })
+}

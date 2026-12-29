@@ -27,8 +27,10 @@ pub type Clock = Arc<dyn Fn() -> CaptureTime + Send + Sync>;
 /// The memory both processes map, seen as words.
 pub trait Region: Send + Sync + 'static {
     /// The ring's words: a sub-slice the backend designates in its mapping,
-    /// 8-byte aligned, exactly `ring::words_for(size)` long, zero-filled at
-    /// the start.
+    /// 8-byte aligned, zero-filled at the start. The host's is exactly
+    /// `ring::words_for(size)` long. The child's may be longer (it maps
+    /// before it knows the size, so whole pages) and is at least that
+    /// long: the ring's writer refuses only one that is too short.
     fn words(&self) -> &[AtomicU64];
 }
 

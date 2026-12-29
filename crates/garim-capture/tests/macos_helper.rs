@@ -14,16 +14,18 @@
 #![cfg(target_os = "macos")]
 #![expect(clippy::unwrap_used, reason = "a failed step fails the test")]
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use garim_capture::helper_roles::{
     CHECKER_ADMITTED, CHECKER_NO_SUCH_PEER, CHECKER_NO_SWAP, CHECKER_REFUSED, CHILD_JOINED,
-    CHILD_MAPPED_NOTHING, CHILD_NOT_ADMITTED, CHILD_REFUSED, CHILD_WRITTEN, HOST_ADMITTED,
-    HOST_NOBODY_CAME, IDENTITY_PREFIX, PATTERN_SEEN, UNCHECKED_ANSWERED,
+    CHILD_MAPPED_NOTHING, CHILD_NOT_ADMITTED, CHILD_REFUSED, CHILD_WRITTEN, END_BY_ITSELF,
+    FDS_PREFIX, FRAMES_CROSSED, HOST_ADMITTED, HOST_NOBODY_CAME, IDENTITY_PREFIX, OPEN_NOT_STARTED,
+    OPEN_TIMED_OUT, OPENED, PATTERN_SEEN, PID_PREFIX, STATUS_EXITED_2, STATUS_KILLED,
+    UNCHECKED_ANSWERED, VALUE_UNREAD, wait_gone,
 };
 
 const HELPER: &str = env!("CARGO_BIN_EXE_capture-helper");
@@ -223,4 +225,176 @@ fn two_copies_made_in_one_process_have_their_own_directories() {
     let first = ResignedCopy::make("twice");
     let second = ResignedCopy::make("twice");
     assert_ne!(first.dir, second.dir);
+}
+// The capture child's life: the real backend between two processes, with
+// a fake camera in the child. A child whose host is killed is watched by
+// its pid through a process event (the host is gone, so nobody here can
+// reap it: launchd does).
+
+/// Runs `exe` in `role` with string arguments; its lines once it exited
+/// successfully.
+fn run_words(exe: &Path, role: &str, args: &[&str]) -> Vec<String> {
+    let paths: Vec<&Path> = args.iter().map(Path::new).collect();
+    run(exe, role, &paths)
+}
+
+/// A wait that only a broken implementation reaches the end of.
+const LONG: Duration = Duration::from_secs(30);
+
+fn helper_text() -> &'static str {
+    HELPER
+}
+
+fn pid_in(lines: &[String]) -> i32 {
+    lines
+        .iter()
+        .find_map(|l| l.strip_prefix(PID_PREFIX))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn a_child_process_opens_and_its_frames_cross() {
+    let lines = run_words(
+        helper(),
+        "macos-process-host",
+        &[helper_text(), "macos-capture-child"],
+    );
+    assert!(has(&lines, OPENED), "{lines:?}");
+    assert!(has(&lines, FRAMES_CROSSED), "{lines:?}");
+    let ends: Vec<&String> = lines.iter().filter(|l| l.starts_with("end: ")).collect();
+    assert_eq!(ends, [END_BY_ITSELF; 3], "{lines:?}");
+}
+
+#[test]
+fn a_child_that_does_not_answer_is_terminated() {
+    let lines = run_words(
+        helper(),
+        "macos-process-host",
+        &[helper_text(), "host:step", "macos-deaf-child"],
+    );
+    assert!(has(&lines, OPEN_TIMED_OUT), "{lines:?}");
+    assert!(has(&lines, STATUS_KILLED), "{lines:?}");
+}
+
+#[test]
+fn a_start_whose_child_never_asks_fails_and_the_child_is_ended() {
+    let lines = run_words(
+        helper(),
+        "macos-process-host",
+        &[
+            helper_text(),
+            "host:impatient",
+            "macos-deaf-child",
+            "no-join",
+        ],
+    );
+    assert!(has(&lines, OPEN_NOT_STARTED), "{lines:?}");
+    assert!(has(&lines, STATUS_KILLED), "{lines:?}");
+}
+
+/// Starts a host role that holds its child, reads its lines up to `last`
+/// (and the pid), kills the host, and says whether the child went.
+fn child_goes_with_its_killed_host(host_words: &[&str], last: &str) -> bool {
+    let child = Command::new(HELPER)
+        .arg("--role=macos-process-host")
+        .args(host_words)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut host = Reaped(child);
+    let stdout = host.0.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut seen = Vec::new();
+    while !has(&seen, last) {
+        seen.push(lines.next().unwrap().unwrap());
+    }
+    let pid = pid_in(&seen);
+    host.0.kill().unwrap();
+    host.0.wait().unwrap();
+    wait_gone(pid, LONG)
+}
+
+#[test]
+fn a_child_whose_host_is_killed_exits() {
+    let streaming = [helper_text(), "host:hold", "macos-capture-child"];
+    assert!(child_goes_with_its_killed_host(&streaming, FRAMES_CROSSED));
+    let gated = [helper_text(), "host:hold", "macos-capture-child", "gated"];
+    assert!(child_goes_with_its_killed_host_at_pid(&gated));
+    let before_records = [
+        helper_text(),
+        "host:stop-after-start",
+        "macos-capture-child",
+    ];
+    assert!(child_goes_with_its_killed_host_at_pid(&before_records));
+}
+
+/// As [`child_goes_with_its_killed_host`], killing at the pid's line.
+fn child_goes_with_its_killed_host_at_pid(host_words: &[&str]) -> bool {
+    let child = Command::new(HELPER)
+        .arg("--role=macos-process-host")
+        .args(host_words)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut host = Reaped(child);
+    let stdout = host.0.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let pid = loop {
+        let line = lines.next().unwrap().unwrap();
+        if let Some(pid) = line.strip_prefix(PID_PREFIX) {
+            break pid.parse().unwrap();
+        }
+    };
+    host.0.kill().unwrap();
+    host.0.wait().unwrap();
+    wait_gone(pid, LONG)
+}
+
+/// An unhardened child exits 2 before it reads its pipe: the 16 bytes
+/// its starter wrote are still there after its exit.
+#[test]
+fn an_unhardened_child_ends_itself_before_it_meets_anyone() {
+    let lines = run(helper(), "macos-bare-start", &[helper()]);
+    assert!(has(&lines, STATUS_EXITED_2), "{lines:?}");
+    assert!(has(&lines, VALUE_UNREAD), "{lines:?}");
+}
+
+/// The helper started by hand in the child's role, as any program could:
+/// it is handed no descriptor 3 or 4.
+#[test]
+fn a_child_started_by_hand_with_no_pipes_exits_2() {
+    let name = "me.netwalk.garim.capture.00000000000000000000000000000000";
+    let child = Command::new(HELPER)
+        .arg("--role=macos-capture-child")
+        .arg(name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = Reaped(child);
+    assert_eq!(child.0.wait().unwrap().code(), Some(2));
+}
+
+/// The copy answers the original child's request with memory, unchecked:
+/// the child's check refuses it and the child exits 2. That its camera
+/// was never opened follows from the code (the child exits before its
+/// loop), not from this test.
+#[test]
+fn a_child_whose_answer_comes_from_another_build_exits_2() {
+    let copy = ResignedCopy::make("unchecked-start");
+    let lines = run(&copy.exe, "macos-unchecked-start", &[helper()]);
+    assert!(has(&lines, UNCHECKED_ANSWERED), "{lines:?}");
+    assert!(has(&lines, STATUS_EXITED_2), "{lines:?}");
+}
+
+#[test]
+fn the_child_holds_only_its_five_descriptors() {
+    let lines = run(helper(), "macos-fds-host", &[helper()]);
+    let expected = format!("{FDS_PREFIX} 0 1 2 3 4");
+    assert!(has(&lines, &expected), "{lines:?}");
 }

@@ -11,16 +11,36 @@
 
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Lines, Read, Write};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
+use std::num::{NonZeroU8, NonZeroU32};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, Stage, StageError};
+
+use crate::capture::{
+    Capture, CaptureRequest, DeviceId, END_ASK_BOUND, END_FINAL_BOUND, EndState, Ends, Haste, How,
+    WhenGone,
+};
+use crate::convert::{ColourRange, Plane, SourcePicture, SourcePlanes};
+use crate::handoff::FrameReceiver;
+use crate::macos::backend::{self, MacBackend, PolicyMaker, START_PATIENCE};
 use crate::macos::mach::{self, Mapping, MemoryEntry};
 use crate::macos::peer::{OwnIdentity, PeerError};
+use crate::macos::pipe;
 use crate::macos::rendezvous::{
-    Endpoint, Patience, REQUEST_ID, RendezvousError, SpawnValue, answer_with_memory, join,
+    Endpoint, NAME_PREFIX, Patience, REQUEST_ID, RendezvousError, SpawnValue, answer_with_memory,
+    join,
 };
+use crate::macos::spawn::{self, ChildProcess, SpawnPlan};
+use crate::process::fake::{FakeBackend, FakeClock, FakeSystem};
+use crate::process::host::ProcessCapture;
+use crate::process::ring::init;
+use crate::process::seams::{Backend, Exited, PeerGone, Put, Receiver, Sender, Wake};
 
 /// The host admitted its child.
 pub const HOST_ADMITTED: &str = "host: admitted";
@@ -342,4 +362,547 @@ pub fn identity(_args: &[String], out: &mut dyn Write) -> ExitCode {
         .map(|own| say(out, &format!("{IDENTITY_PREFIX}{}", own.code_hash_hex())))
         .map_err(Failed::from);
     ended(out, outcome)
+}
+
+// The capture child's life (two processes over the real backend, with a
+// fake camera in the child): roles of the slice that fills the process
+// seams for macOS.
+
+/// The host's open returned.
+pub const OPENED: &str = "host: opened";
+/// The host's open failed at the ready bound.
+pub const OPEN_TIMED_OUT: &str = "host: the open timed out";
+/// The host's open could start or meet no child.
+pub const OPEN_NOT_STARTED: &str = "host: no child was started";
+/// The host's open failed otherwise.
+pub const OPEN_FAILED: &str = "host: the open failed otherwise";
+/// Every frame the host took was the fake's picture, the last at the
+/// last picture's capture time.
+pub const FRAMES_CROSSED: &str = "host: the frames crossed whole and in time";
+/// A frame the host took was not the fake's picture, or none came.
+pub const FRAMES_WRONG: &str = "host: the frames did not cross";
+/// The backend's start alone returned a child.
+pub const STARTED: &str = "host: started";
+/// An ending's state: under way.
+pub const END_ENDING: &str = "end: ending";
+/// An ending's state: ended, the child exited when asked.
+pub const END_BY_ITSELF: &str = "end: ended by itself";
+/// An ending's state: ended, a child was terminated.
+pub const END_TERMINATED: &str = "end: ended, terminated";
+/// An ending's state: not ended within the final bound.
+pub const END_NOT_ENDED: &str = "end: not ended";
+/// Begins the line with the child's pid.
+pub const PID_PREFIX: &str = "pid: ";
+/// The child exited with 1.
+pub const STATUS_EXITED_1: &str = "status: exited 1";
+/// The child exited with 2.
+pub const STATUS_EXITED_2: &str = "status: exited 2";
+/// The child was killed by SIGKILL.
+pub const STATUS_KILLED: &str = "status: killed";
+/// The child ended in another way.
+pub const STATUS_OTHER: &str = "status: other";
+/// No status of the child was seen.
+pub const STATUS_UNKNOWN: &str = "status: unknown";
+/// Begins the line with the descriptors the child found open.
+pub const FDS_PREFIX: &str = "fds:";
+/// The child exited leaving the 16 bytes unread in its pipe.
+pub const VALUE_UNREAD: &str = "bare: the 16 bytes are still in the pipe";
+/// The pipe did not hold the 16 bytes after the child's exit.
+pub const VALUE_TAKEN: &str = "bare: the pipe does not hold the 16 bytes";
+
+/// The frames' size: a row of eight bytes' multiple, as the ring needs.
+const FRAME_WIDTH: u32 = 8;
+const FRAME_HEIGHT: u32 = 4;
+/// The fake picture's one pixel, B, G, R, A.
+const PIXEL: [u8; 4] = [0x11, 0x22, 0x33, 0xFF];
+/// The child's pictures' capture times, all below the host clock's start
+/// (the host refuses a frame from its future). In the product both
+/// processes read the one system clock; two fake clocks are arranged so
+/// by hand.
+const PICTURE_TIMES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+];
+const HOST_START: Duration = Duration::from_secs(1000);
+/// The host's ready bound, as in the product.
+const READY_BOUND: Duration = Duration::from_secs(15);
+/// What the host's clock moves on every read under `host:step`, so that
+/// the ready bound passes after a few reads.
+const LARGE_STEP: Duration = Duration::from_secs(1);
+/// At most this many silent waits of [`LONG`] for a frame.
+const FRAME_WAITS: usize = 4;
+
+fn frame_size() -> Result<FrameSize, Failed> {
+    FrameSize::new(FRAME_WIDTH, FRAME_HEIGHT).map_err(Failed::from)
+}
+
+fn request(size: FrameSize) -> CaptureRequest {
+    CaptureRequest {
+        output_size: size,
+        fps: NonZeroU32::MIN,
+        consumers: NonZeroU8::MIN,
+        when_gone: WhenGone::NotFound,
+    }
+}
+
+/// A child this role holds; killed and waited for when dropped.
+struct Held(ChildProcess);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.terminate();
+        self.0.wait(LONG);
+    }
+}
+
+fn status_line(status: Option<ExitStatus>) -> &'static str {
+    match status.map(|s| (s.code(), s.signal())) {
+        None => STATUS_UNKNOWN,
+        Some((Some(1), _)) => STATUS_EXITED_1,
+        Some((Some(2), _)) => STATUS_EXITED_2,
+        Some((_, Some(libc::SIGKILL))) => STATUS_KILLED,
+        Some(_) => STATUS_OTHER,
+    }
+}
+
+fn end_line(state: EndState) -> &'static str {
+    match state {
+        EndState::Ending => END_ENDING,
+        EndState::Ended(How::ByItself) => END_BY_ITSELF,
+        EndState::Ended(How::Terminated) => END_TERMINATED,
+        EndState::NotEnded => END_NOT_ENDED,
+    }
+}
+
+fn open_line(error: StageError) -> &'static str {
+    match error.stage {
+        Stage::Capture(CaptureErrorKind::Timeout) => OPEN_TIMED_OUT,
+        Stage::Capture(CaptureErrorKind::ProcessNotStarted) => OPEN_NOT_STARTED,
+        _ => OPEN_FAILED,
+    }
+}
+
+/// Waits for this process's standard input to close.
+fn wait_input_closed() -> Result<(), Failed> {
+    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+    Ok(())
+}
+
+/// Whether the process `pid`, any process, is gone (dead or dying) within
+/// `bound`: for the tests, which watch a child their host left behind.
+/// Signals and reaps nothing.
+pub fn wait_gone(pid: i32, bound: Duration) -> bool {
+    spawn::wait_gone(pid, bound)
+}
+
+/// `macos-capture-child [unhardened | gated] <name>`: the capture child
+/// over a fake camera, which delivers three pictures once it is open;
+/// `gated` makes the camera's open never return. The name comes last, as
+/// the backend appends it. Ends by `exit_now`, never by returning.
+pub fn capture_child(args: &[String], out: &mut dyn Write) -> ExitCode {
+    let Some((name, modes)) = args.split_last() else {
+        return ended(out, Err(Failed));
+    };
+    let Ok(name) = CString::new(name.as_str()) else {
+        return ended(out, Err(Failed));
+    };
+    let has = |mode: &str| modes.iter().any(|m| m == mode);
+    let system = if has("gated") {
+        FakeSystem::new().gated()
+    } else {
+        FakeSystem::new()
+    };
+    let delivering = system.clone();
+    let delivery = thread::Builder::new()
+        .name(String::from("helper-pictures"))
+        .spawn(move || deliver_pictures(&delivering));
+    if delivery.is_err() {
+        return ended(out, Err(Failed));
+    }
+    backend::serve(&system, !has("unhardened"), &name)
+}
+
+/// Once the camera is open, its three pictures, in time order.
+fn deliver_pictures(system: &FakeSystem) {
+    let Ok(size) = frame_size() else {
+        return;
+    };
+    let bytes = PIXEL.repeat((FRAME_WIDTH * FRAME_HEIGHT) as usize);
+    let picture = SourcePicture {
+        size,
+        planes: SourcePlanes::Bgra(Plane {
+            bytes: &bytes,
+            stride: FRAME_WIDTH as usize * 4,
+        }),
+        range: ColourRange::Full,
+        matrix: None,
+    };
+    system.wait_opens(1);
+    for time in PICTURE_TIMES {
+        system.deliver(&picture, CaptureTime::from_duration(time));
+    }
+}
+
+/// `macos-deaf-child [no-join] <name>`: reads the spawn value, joins
+/// (unless `no-join`), and then answers nothing: it takes and drops what
+/// its host sends and ends only at the pipe's end.
+pub fn deaf_child(args: &[String], out: &mut dyn Write) -> ExitCode {
+    let Some((name, modes)) = args.split_last() else {
+        return ended(out, Err(Failed));
+    };
+    let Ok(name) = CString::new(name.as_str()) else {
+        return ended(out, Err(Failed));
+    };
+    let Ok((_sender, mut receiver, mut wake)) = pipe::from_inherited() else {
+        spawn::exit_now(2)
+    };
+    let value = match backend::read_spawn_value(&mut receiver, &mut wake) {
+        Ok(value) => value,
+        Err(code) => spawn::exit_now(code),
+    };
+    if !modes.iter().any(|m| m == "no-join")
+        && let Ok(own) = OwnIdentity::of_this_process()
+    {
+        let _ = join(&name, &value, &own, backend::JOIN_PATIENCE);
+    }
+    let mut bytes = [0; 64];
+    loop {
+        match receiver.take(&mut bytes) {
+            Err(PeerGone) => spawn::exit_now(1),
+            Ok(0) => {
+                wake.wait(LONG);
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
+/// What `macos-process-host` was asked.
+struct HostArgs {
+    exe: CString,
+    leading: Vec<CString>,
+    stop_after_start: bool,
+    hold: bool,
+    step: bool,
+    impatient: bool,
+    gated: bool,
+}
+
+/// `<child exe> [host:…]… <child role> [child word…]`: the host's own
+/// words begin with `host:`; the others are the child's role and words.
+fn host_args(args: &[String]) -> Result<HostArgs, Failed> {
+    let exe = CString::new(arg(args, 0)?)?;
+    let rest = args.get(1..).unwrap_or_default();
+    let (host, child): (Vec<&String>, Vec<&String>) =
+        rest.iter().partition(|word| word.starts_with("host:"));
+    let has = |word: &str| host.iter().any(|w| *w == word);
+    let (role, words) = child.split_first().ok_or(Failed)?;
+    let mut leading = vec![CString::new(format!("--role={role}"))?];
+    for word in words {
+        leading.push(CString::new(word.as_str())?);
+    }
+    Ok(HostArgs {
+        exe,
+        leading,
+        stop_after_start: has("host:stop-after-start"),
+        hold: has("host:hold"),
+        step: has("host:step"),
+        impatient: has("host:impatient"),
+        gated: words.iter().any(|w| *w == "gated"),
+    })
+}
+
+/// `macos-process-host <child exe> [host:step | host:impatient |
+/// host:hold | host:stop-after-start] <child role> [child word…]`: a
+/// `ProcessCapture` over the real backend, on a fake clock that moves 1 ms
+/// on every read (and [`LARGE_STEP`] more under `host:step`). By default
+/// it opens, takes the frames, ends the camera and prints its ending's
+/// state at the end's instant, past the ask bound and past the final
+/// bound. `host:hold` opens on a thread and waits for its input to close;
+/// `host:stop-after-start` calls the backend's start alone and waits the
+/// same. `host:impatient` meets with no patience. It prints the child's
+/// pid, and where the open failed, the child's status.
+pub fn process_host(args: &[String], out: &mut dyn Write) -> ExitCode {
+    let outcome = host_process(args, out);
+    ended(out, outcome)
+}
+
+fn host_process(args: &[String], out: &mut dyn Write) -> Result<(), Failed> {
+    let asked = host_args(args)?;
+    let clock = FakeClock::new(HOST_START);
+    let stepping = clock.clone();
+    let step = asked.step;
+    clock.tick_on_read(Arc::new(move || {
+        if step {
+            stepping.advance(LARGE_STEP);
+        }
+    }));
+    let fake = FakeBackend::new(&clock, 16);
+    let policy: PolicyMaker =
+        Box::new(move |device: &DeviceId, when_gone: WhenGone| fake.policy(device, when_gone));
+    let patience = if asked.impatient {
+        Patience {
+            each: Duration::ZERO,
+            messages: 1,
+        }
+    } else {
+        START_PATIENCE
+    };
+    let backend = MacBackend::new(asked.exe, asked.leading, policy, patience);
+    if asked.stop_after_start {
+        return start_and_hold(&backend, out);
+    }
+    let capture = ProcessCapture::new(backend, FakeSystem::new(), clock.as_clock(), READY_BOUND);
+    if asked.hold {
+        return open_and_hold(capture, asked.gated, out);
+    }
+    open_stream_and_end(capture, out)
+}
+
+/// The child's pid line, once the backend has spawned it.
+fn say_pid(out: &mut dyn Write) -> Result<i32, Failed> {
+    let pid = spawn::wait_spawned(0, LONG).ok_or(Failed)?;
+    say(out, &format!("{PID_PREFIX}{pid}"));
+    Ok(pid)
+}
+
+fn start_and_hold(backend: &MacBackend, out: &mut dyn Write) -> Result<(), Failed> {
+    let size = frame_size()?;
+    let started = backend
+        .start(size, &|words| init(words, size, 1))
+        .map_err(|_| Failed)?;
+    say(out, STARTED);
+    say_pid(out)?;
+    wait_input_closed()?;
+    drop(started);
+    Ok(())
+}
+
+/// Takes frames until the last picture's; whether each was the fake's
+/// picture.
+fn take_the_pictures(receiver: &mut FrameReceiver) -> &'static str {
+    let last = PICTURE_TIMES.last().map(|t| CaptureTime::from_duration(*t));
+    let mut silences = 0;
+    while silences < FRAME_WAITS {
+        match receiver.next_frame(LONG) {
+            Ok(pooled) => {
+                let frame = pooled.frame();
+                let (bytes, _) = frame.plane();
+                if !bytes.as_chunks::<4>().0.iter().all(|pixel| *pixel == PIXEL) {
+                    return FRAMES_WRONG;
+                }
+                if Some(frame.time()) == last {
+                    return FRAMES_CROSSED;
+                }
+            }
+            Err(error) if error.stage == Stage::Capture(CaptureErrorKind::Timeout) => {
+                silences += 1;
+            }
+            Err(_) => return FRAMES_WRONG,
+        }
+    }
+    FRAMES_WRONG
+}
+
+/// Opens with the reader's turns on a thread of this role, so that the
+/// thread's end can be joined before the ending is asked; then waits for
+/// the child to be reapable (without reaping it), so that every state
+/// printed is decided by what happened, not by timing.
+fn open_stream_and_end<B: Backend, L: Capture + Send + Sync + 'static>(
+    capture: ProcessCapture<B, L>,
+    out: &mut dyn Write,
+) -> Result<(), Failed> {
+    let size = frame_size()?;
+    let opened = capture.open_unstarted(&FakeSystem::device(), request(size));
+    let (camera, mut reader, mut receivers) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            say(out, open_line(error));
+            // The capture's gate holds the child until it is dropped.
+            drop(capture);
+            return report_status(out);
+        }
+    };
+    say(out, OPENED);
+    let turning = thread::Builder::new()
+        .name(String::from("helper-reader"))
+        .spawn(move || while reader.turn() {})?;
+    let receiver = receivers.first_mut().ok_or(Failed)?;
+    say(out, take_the_pictures(receiver));
+    let pid = say_pid(out)?;
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
+    turning.join().map_err(|_| Failed)?;
+    if !(spawn::wait_gone(pid, LONG) && spawn::wait_waitable(pid)) {
+        return Err(Failed);
+    }
+    for at in [start, start + END_ASK_BOUND, start + END_FINAL_BOUND] {
+        say(out, end_line(ending.state(at)));
+    }
+    Ok(())
+}
+
+/// After a failed open: the child's pid and status once its owner, gone
+/// with the capture, has reaped it.
+fn report_status(out: &mut dyn Write) -> Result<(), Failed> {
+    let pid = say_pid(out)?;
+    say(out, status_line(spawn::wait_status_of(pid, LONG)));
+    Ok(())
+}
+
+fn open_and_hold<L: Capture + Send + Sync + 'static>(
+    capture: ProcessCapture<MacBackend, L>,
+    gated: bool,
+    out: &mut dyn Write,
+) -> Result<(), Failed> {
+    let size = frame_size()?;
+    let (told, lines) = mpsc::channel();
+    thread::Builder::new()
+        .name(String::from("helper-open"))
+        .spawn(move || {
+            let line = match capture.open(&FakeSystem::device(), request(size)) {
+                Ok((camera, mut receivers)) => {
+                    let line = receivers
+                        .first_mut()
+                        .map_or(FRAMES_WRONG, take_the_pictures);
+                    let _ = told.send(line);
+                    // Holds the camera, streaming, until the process ends.
+                    let _held = (camera, receivers, capture);
+                    loop {
+                        thread::park();
+                    }
+                }
+                Err(error) => open_line(error),
+            };
+            let _ = told.send(line);
+        })?;
+    say_pid(out)?;
+    if !gated {
+        say(out, lines.recv()?);
+    }
+    wait_input_closed()
+}
+
+/// `macos-fds-host <exe>`: holds a descriptor that is not close-on-exec,
+/// spawns `exe` as `macos-fds` and prints the descriptors that child
+/// found open.
+pub fn fds_host(args: &[String], out: &mut dyn Write) -> ExitCode {
+    let outcome = child_descriptors(args, out);
+    ended(out, outcome)
+}
+
+fn child_descriptors(args: &[String], out: &mut dyn Write) -> Result<(), Failed> {
+    let exe = CString::new(arg(args, 0)?)?;
+    // Held open across the spawn, inheritable by a plain `exec`.
+    let _inheritable = spawn::inheritable_null()?;
+    let (sender, child_read) = pipe::to_child()?;
+    let (child_write, mut receiver, mut wake) = pipe::from_child()?;
+    let child = Held(spawn::spawn(&SpawnPlan {
+        exe: &exe,
+        args: &[c"--role=macos-fds"],
+        to_child: child_read.as_raw_fd(),
+        from_child: child_write.as_raw_fd(),
+    })?);
+    drop((child_read, child_write));
+    let mut text = Vec::new();
+    let mut bytes = [0; 256];
+    loop {
+        match receiver.take(&mut bytes) {
+            Ok(0) => {
+                wake.wait(LONG);
+            }
+            Ok(n) => text.extend_from_slice(bytes.get(..n).unwrap_or_default()),
+            Err(PeerGone) => break,
+        }
+    }
+    drop(sender);
+    child.0.wait(LONG);
+    say(out, &format!("{FDS_PREFIX}{}", String::from_utf8(text)?));
+    Ok(())
+}
+
+/// `macos-fds`: lists the descriptors open in it before it opens anything
+/// itself, and writes them to its host's pipe.
+pub fn fds(_args: &[String], out: &mut dyn Write) -> ExitCode {
+    let open = spawn::open_descriptors();
+    let outcome =
+        pipe::from_inherited()
+            .map_err(Failed::from)
+            .and_then(|(mut sender, _receiver, _wake)| {
+                let text: String = open.iter().map(|fd| format!(" {fd}")).collect();
+                (sender.put(text.as_bytes()) == Put::Done)
+                    .then_some(())
+                    .ok_or(Failed)
+            });
+    ended(out, outcome)
+}
+
+/// `macos-bare-start <exe>`: makes the two pipes and keeps a copy of the
+/// child's read end, spawns `exe` as an unhardened `macos-capture-child`
+/// under a name nobody checked in, writes the 16 bytes, waits for its
+/// exit and prints its status and whether the 16 bytes are still unread.
+pub fn bare_start(args: &[String], out: &mut dyn Write) -> ExitCode {
+    let outcome = start_bare(args, out);
+    ended(out, outcome)
+}
+
+fn start_bare(args: &[String], out: &mut dyn Write) -> Result<(), Failed> {
+    let exe = CString::new(arg(args, 0)?)?;
+    let name = CString::new(format!("{NAME_PREFIX}.{}", "0".repeat(32)))?;
+    let (mut sender, child_read) = pipe::to_child()?;
+    let kept = child_read.try_clone()?;
+    let (child_write, _receiver, _wake) = pipe::from_child()?;
+    let child = Held(spawn::spawn(&SpawnPlan {
+        exe: &exe,
+        args: &[c"--role=macos-capture-child", c"unhardened", &name],
+        to_child: child_read.as_raw_fd(),
+        from_child: child_write.as_raw_fd(),
+    })?);
+    drop((child_read, child_write));
+    if sender.put(&[0x5a; 16]) != Put::Done || !child.0.wait(LONG) {
+        return Err(Failed);
+    }
+    say(out, status_line(spawn::wait_status_of(child.0.pid(), LONG)));
+    let unread = pipe::bytes_waiting(&kept)? == 16;
+    say(out, if unread { VALUE_UNREAD } else { VALUE_TAKEN });
+    Ok(())
+}
+
+/// `macos-unchecked-start <exe>`: spawns `exe` as `macos-capture-child`
+/// with the pipes and answers its request with memory WITHOUT checking
+/// the sender, then prints the child's status.
+pub fn unchecked_start(args: &[String], out: &mut dyn Write) -> ExitCode {
+    let outcome = start_unchecked(args, out);
+    ended(out, outcome)
+}
+
+fn start_unchecked(args: &[String], out: &mut dyn Write) -> Result<(), Failed> {
+    let exe = CString::new(arg(args, 0)?)?;
+    let endpoint = Endpoint::open()?;
+    let value = SpawnValue::fresh()?;
+    let memory = MemoryEntry::new(1)?;
+    let (mut sender, child_read) = pipe::to_child()?;
+    let (child_write, _receiver, _wake) = pipe::from_child()?;
+    let child = Held(spawn::spawn(&SpawnPlan {
+        exe: &exe,
+        args: &[c"--role=macos-capture-child", endpoint.name()],
+        to_child: child_read.as_raw_fd(),
+        from_child: child_write.as_raw_fd(),
+    })?);
+    drop((child_read, child_write));
+    if sender.put(value.bytes()) != Put::Done {
+        return Err(Failed);
+    }
+    let request = endpoint.receive_unchecked(LONG)?;
+    match request.reply {
+        Some(reply) => {
+            answer_with_memory(reply, &memory)?;
+            say(out, UNCHECKED_ANSWERED);
+        }
+        None => say(out, UNCHECKED_NO_REQUEST),
+    }
+    child.0.wait(LONG);
+    say(out, status_line(spawn::wait_status_of(child.0.pid(), LONG)));
+    Ok(())
 }
