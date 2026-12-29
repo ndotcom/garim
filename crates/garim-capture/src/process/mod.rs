@@ -3,5 +3,9 @@
 //! the child share on every system, with no platform code and no `unsafe`.
 //! The backends supply the memory, the channel and the wake behind seams.
 
+mod child;
+#[cfg(any(test, feature = "fake"))]
+mod fake;
 mod records;
 mod ring;
+mod seams;
