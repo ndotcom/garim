@@ -62,6 +62,10 @@ about-update-failed = Gagal memeriksa
 about-update-cannot-read = Versi Garim ini terlalu usang untuk membaca detail pembaruan. Lihat halaman rilis.
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-releases = Halaman rilis
+# draft (ADR-0032): not yet confirmed by the maintainer
+about-log-folder-sentence = Garim menyimpan log tentang apa yang dilakukannya, lengkap dengan waktunya dan tanpa gambar. Jika Anda melaporkan masalah, file di folder ini akan membantu.
+# draft (ADR-0032): not yet confirmed by the maintainer
+about-log-folder-open = Buka folder log
 
 # The install of a newer version (ADR-0029): one line at a time in the
 # result line's place, and the button under it. Each line names the version

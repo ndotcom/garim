@@ -2379,8 +2379,8 @@ mod tests {
     /// The Korean `about.ftl` messages that are not the maintainer's own text:
     /// the update check's and the install's (ADR-0026's and ADR-0029's draft
     /// wording, and the line of a copy that cannot update itself) and the
-    /// licences row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 47] = [
+    /// licences row's name and sentence, and the log folder's row (ADR-0032).
+    const KO_ABOUT_DRAFTS: [&str; 49] = [
         "about-update-check",
         "about-update-sentence",
         "about-update-sentence-automatic",
@@ -2392,6 +2392,8 @@ mod tests {
         "about-update-failed",
         "about-update-cannot-read",
         "about-update-releases",
+        "about-log-folder-sentence",
+        "about-log-folder-open",
         "about-install-now",
         "about-install-not-this-mac",
         "about-install-camera-off",
