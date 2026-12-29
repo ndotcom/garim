@@ -822,10 +822,10 @@ impl Drop for AvFoundationCamera {
     }
 }
 
-/// By [`end_by_dropping_on_a_thread`]: the drop returns only once the
-/// session has stopped and the one-camera guard is released, and assumes
-/// no particular thread (only never the reopen queue, which the helper's
-/// thread is not).
+/// By dropping it on a thread of its own (`ends.rs`): the drop returns
+/// only once the session has stopped and the one-camera guard is
+/// released, and assumes no particular thread (only never the reopen
+/// queue, which the helper's thread is not).
 impl Ends for AvFoundationCamera {
     fn end(self: Box<Self>, now: Instant) -> Box<dyn Ending> {
         end_by_dropping_on_a_thread(*self, now)

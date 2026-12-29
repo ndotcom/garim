@@ -24,6 +24,13 @@ mod capture;
 )]
 mod choose;
 mod convert;
+#[cfg_attr(
+    not(any(test, target_os = "macos")),
+    expect(
+        dead_code,
+        reason = "only the macOS camera ends by dropping on a thread"
+    )
+)]
 mod ends;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
@@ -59,7 +66,6 @@ pub use capture::{
     END_FINAL_BOUND, EndState, Ending, Ends, OnArrival, RateRange, ReopenCause, Reopener, WhenGone,
 };
 pub use convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
-pub use ends::end_by_dropping_on_a_thread;
 pub use handoff::{FrameReceiver, PooledFrame, output_for};
 // Each system exports the same names: `SystemCapture`, `camera_diagnostics`,
 // `serve_main_thread_until` and `capture_now` (the one clock reading its

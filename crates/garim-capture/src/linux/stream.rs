@@ -89,8 +89,7 @@ use super::sys::{
     YCBCR_ENC_DEFAULT, YCBCR_ENC_SMPTE240M, YCBCR_ENC_XV601, YCBCR_ENC_XV709, Zeroed,
 };
 use crate::capture::{
-    ActiveFormat, AlreadyEnded, CaptureRequest, Diagnostics, Ending, ReopenCause, Reopener,
-    WhenGone,
+    ActiveFormat, CaptureRequest, Diagnostics, EndState, Ending, ReopenCause, Reopener, WhenGone,
 };
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::ends::{IfItPanicked, WatchedThread};
@@ -456,9 +455,19 @@ impl<C: Calls + Clone + 'static> Running<C> {
         match thread {
             Some(thread) => Box::new(WatchedThread::new(thread, now, IfItPanicked::Released)),
             // Not reached: a `Running` keeps its thread until `end` or its
-            // drop takes it.
-            None => Box::new(AlreadyEnded),
+            // drop takes it. A thread nobody watches is not known to have
+            // released the device.
+            None => Box::new(NotEndedForGood),
         }
+    }
+}
+
+/// The ending of a camera whose capture thread cannot be watched.
+struct NotEndedForGood;
+
+impl Ending for NotEndedForGood {
+    fn state(&mut self, _now: Instant) -> EndState {
+        EndState::NotEnded
     }
 }
 

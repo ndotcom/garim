@@ -27,7 +27,10 @@ use crate::capture::{END_FINAL_BOUND, EndState, Ending};
 /// thread per such end. When no thread can be made, the camera is dropped
 /// on the calling thread before this returns (the blocking close, once),
 /// and the ending is `Ended`.
-pub fn end_by_dropping_on_a_thread<C: Send + 'static>(camera: C, now: Instant) -> Box<dyn Ending> {
+pub(crate) fn end_by_dropping_on_a_thread<C: Send + 'static>(
+    camera: C,
+    now: Instant,
+) -> Box<dyn Ending> {
     let spawn = |work: Box<dyn FnOnce() + Send>| {
         thread::Builder::new()
             .name(String::from("garim-capture-end"))

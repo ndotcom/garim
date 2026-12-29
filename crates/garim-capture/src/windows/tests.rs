@@ -3358,6 +3358,8 @@ fn a_close_under_way_is_ending_then_not_ended_then_ended() {
     assert!(!seen.contains(&Step::Leak), "{seen:?}");
 }
 
+/// Pins the camera's behaviour after `end`, not which call stops the
+/// publishing (the drop inside `end` would do it too).
 #[test]
 fn no_frame_is_published_after_end() {
     let mf = MediaFoundationForTest::start();
@@ -3372,15 +3374,26 @@ fn no_frame_is_published_after_end() {
     assert_eq!(receiver.next_frame(Duration::ZERO).err(), Some(other()));
 }
 
-/// Neither `end` nor dropping its ending waits for an owner that never
-/// answers. A wrong implementation that waits for the owner HANGS here,
-/// so nextest's timeout is the oracle.
+/// With an owner that never answers, `end` and the drop of its ending
+/// return, and the ask reached the owner: nothing waited without bound.
+/// (A wait bounded by `DROP_BOUND` would pass here too; the test below
+/// pins that the drop after an end does not wait at all.)
 #[test]
 fn a_dropped_ending_does_not_wait() {
     let (camera, inbox, _never) = camera_with_a_stuck_owner(ready());
     let ending = Box::new(camera).end(Instant::now());
     drop(ending);
     assert!(matches!(inbox.try_recv(), Ok(Command::Close)));
+}
+
+/// An owner whose signal an end has taken does not wait for it: right
+/// code returns at once; code that waits for a signal waits for ever
+/// here, and nextest's timeout ends it.
+#[test]
+fn an_owner_without_its_signal_closes_at_once() {
+    let (mut camera, _inbox, _never) = camera_with_a_stuck_owner(ready());
+    camera.owner.closed = None;
+    assert!(camera.owner.close_within(Duration::MAX));
 }
 
 #[test]
