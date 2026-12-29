@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use garim_core::{
     CaptureErrorKind, CaptureGeneration, CaptureTime, CapturedFrame, Cover, CoverPlan, Frame,
-    FrameBuffer, FrameSize, FrameStamp, OutputFrame, OutputLoan, PixelFormat, PolicyConfig,
-    StageError, compose,
+    FrameBuffer, FrameMut, FrameSize, FrameStamp, OutputFrame, OutputLoan, PixelFormat,
+    PolicyConfig, StageError, compose,
 };
 
 use crate::convert::{Layout, SourcePicture, centred_crop, write_centred};
@@ -203,6 +203,40 @@ struct Current {
     source: (Layout, FrameSize),
 }
 
+/// What the filler of a slot ([`Publisher::publish_with`]) decided.
+#[cfg_attr(
+    not(any(test, feature = "fake")),
+    expect(
+        dead_code,
+        reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
+    )
+)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fill {
+    /// The slot holds a whole frame: hand it on.
+    Keep,
+    /// The slot must not be used (a copy that tore): it stays free.
+    Abandon,
+}
+
+/// How a [`Publisher::publish_with`] ended.
+#[cfg_attr(
+    not(any(test, feature = "fake")),
+    expect(
+        dead_code,
+        reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
+    )
+)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Published {
+    /// The frame was handed to every consumer.
+    Handed,
+    /// The filler abandoned the slot; nothing was handed on.
+    Abandoned,
+    /// Every slot was held; the filler was not called; counted as a drop.
+    Dropped,
+}
+
 /// The capture thread's end of the hand-off: owns the pool and puts frames
 /// and errors in every mailbox. Dropping it closes every mailbox.
 #[cfg_attr(
@@ -369,6 +403,61 @@ impl Publisher {
         }
     }
 
+    /// Takes a free slot as [`Publisher::publish`] does, stamped `time`,
+    /// and lets `fill` write the whole frame into it. On [`Fill::Keep`] the
+    /// slot is handed to every consumer as the next frame of the current
+    /// generation; on [`Fill::Abandon`] it stays free and the sequence
+    /// number does not advance. With no free slot `fill` is not called and
+    /// the drop is counted. The frames are BGRA at the output size, so
+    /// only [`Publisher::fail`] and [`Publisher::new_generation`] start a
+    /// new generation here. On the capture thread; allocates nothing.
+    #[cfg_attr(
+        not(any(test, feature = "fake")),
+        expect(
+            dead_code,
+            reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
+        )
+    )]
+    pub(crate) fn publish_with(
+        &mut self,
+        time: CaptureTime,
+        fill: impl FnOnce(FrameMut<'_>) -> Fill,
+    ) -> Published {
+        let Some(index) = self.free_slot() else {
+            self.dropped = self.dropped.wrapping_add(1);
+            return Published::Dropped;
+        };
+        let generation = self.generation_for((Layout::Bgra, self.output_size));
+        let sequence = self.next_sequence;
+        let Some(slot) = self.slots.get_mut(index).and_then(Arc::get_mut) else {
+            return Published::Abandoned;
+        };
+        if fill(slot.rewrite(generation, sequence, time)) == Fill::Abandon {
+            return Published::Abandoned;
+        }
+        self.next_sequence = sequence.wrapping_add(1);
+        if let Some(slot) = self.slots.get(index) {
+            for mailbox in &self.mailboxes {
+                mailbox.put(Ok(PooledFrame(Arc::clone(slot))));
+            }
+            self.published.fetch_add(1, Relaxed);
+        }
+        Published::Handed
+    }
+
+    /// Makes the next frame start a new generation, as [`Publisher::fail`]
+    /// does, with no error to the receivers and no count moved.
+    #[cfg_attr(
+        not(any(test, feature = "fake")),
+        expect(
+            dead_code,
+            reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
+        )
+    )]
+    pub(crate) fn new_generation(&mut self) {
+        self.current = None;
+    }
+
     /// Pictures dropped because every slot was held.
     pub(crate) fn dropped_frames(&self) -> u64 {
         self.dropped
@@ -435,6 +524,72 @@ impl Drop for Publisher {
             mailbox.close();
         }
         tracing::debug!(dropped = self.dropped, "capture closed");
+    }
+}
+
+/// The publisher's three counters, cloned once at open; they survive every
+/// reopen, since the publisher does.
+#[derive(Clone)]
+pub struct Counts {
+    published: Arc<AtomicU64>,
+    #[cfg_attr(
+        not(any(windows, test, feature = "fake", feature = "helper")),
+        expect(
+            dead_code,
+            reason = "the Windows reopen rules and the fake policy read it"
+        )
+    )]
+    failed: Arc<AtomicU64>,
+    mark: Arc<AtomicU64>,
+}
+
+impl Counts {
+    /// The counts of `publisher`.
+    pub(crate) fn of(publisher: &Publisher) -> Counts {
+        Counts {
+            published: publisher.published(),
+            failed: publisher.failed(),
+            mark: publisher.mark(),
+        }
+    }
+
+    /// `(published, failed)`.
+    #[cfg_attr(
+        not(any(windows, test, feature = "fake", feature = "helper")),
+        expect(
+            dead_code,
+            reason = "the Windows reopen rules and the fake policy read it"
+        )
+    )]
+    pub(crate) fn now(&self) -> (u64, u64) {
+        (
+            self.published.load(Ordering::SeqCst),
+            self.failed.load(Ordering::SeqCst),
+        )
+    }
+
+    /// A frame was handed over since the last error, timeout or reopen.
+    #[cfg_attr(
+        not(any(windows, test)),
+        expect(dead_code, reason = "only the Windows reopen rules read it")
+    )]
+    pub(crate) fn delivering(&self) -> bool {
+        self.published.load(Ordering::SeqCst) > self.mark.load(Ordering::SeqCst)
+    }
+
+    /// Moves the mark up to the frames handed over, never back: a plain
+    /// store could put back a newer mark `Publisher::fail` stored
+    /// meanwhile (as `macos/delegate.rs` `mark_at`).
+    #[cfg_attr(
+        not(any(windows, test, feature = "fake", feature = "helper")),
+        expect(
+            dead_code,
+            reason = "the Windows rules and the fake policy read it; a system's policy will"
+        )
+    )]
+    pub(crate) fn mark_not_delivering(&self) {
+        self.mark
+            .fetch_max(self.published.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 }
 

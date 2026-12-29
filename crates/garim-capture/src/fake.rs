@@ -18,7 +18,7 @@ use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, StageError};
 
 use crate::capture::{
     Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, END_FINAL_BOUND, EndState,
-    Ending, Ends, OnArrival, RateRange, ReopenCause, Reopener, WhenGone,
+    Ending, Ends, Haste, How, OnArrival, RateRange, ReopenCause, Reopener, WhenGone,
 };
 pub use crate::convert::Layout;
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
@@ -155,13 +155,13 @@ impl FakeEnding {
 impl Ending for FakeEnding {
     fn state(&mut self, now: Instant) -> EndState {
         if self.ended {
-            return EndState::Ended;
+            return EndState::Ended(How::ByItself);
         }
         self.polls = self.polls.saturating_add(1);
         if self.ends_by(self.polls) {
             self.hold.free();
             self.ended = true;
-            return EndState::Ended;
+            return EndState::Ended(How::ByItself);
         }
         if now.saturating_duration_since(self.started) >= END_FINAL_BOUND {
             EndState::NotEnded
@@ -544,7 +544,7 @@ impl Drop for FakeCamera {
 /// says. The publisher is dropped here, before the script decides
 /// anything, as every backend stops publishing when an end is asked.
 impl Ends for FakeCamera {
-    fn end(mut self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+    fn end(mut self: Box<Self>, _haste: Haste, now: Instant) -> Box<dyn Ending> {
         self.end_calls.fetch_add(1, Ordering::SeqCst);
         let hold = Hold(Arc::new(Mutex::new(self.in_use.take())));
         if let EndScript::HeldUntilReleased(gate) = &self.end_script {
@@ -710,6 +710,157 @@ impl FakePicture {
     }
 }
 
+/// The capture process's ring (ADR-0032) with the child's writer on one
+/// side and the host's per-frame take on the other, for the benchmark and
+/// the allocation test: [`ProcessRing::publish`] is what the child does
+/// per frame and [`ProcessRing::take`] what the host's reader thread does
+/// (the same function). Allocates only in [`ProcessRing::new`].
+pub struct ProcessRing {
+    words: Box<[AtomicU64]>,
+    size: FrameSize,
+    publisher: Publisher,
+    cursor: crate::process::reader::Cursor,
+    key: Option<(u64, u64)>,
+}
+
+impl ProcessRing {
+    /// A ring for frames of `size` (its width even), with one consumer.
+    pub fn new(size: FrameSize) -> Option<(ProcessRing, FrameReceiver)> {
+        let length = crate::process::ring::words_for(size)?;
+        let words: Box<[AtomicU64]> = (0..length).map(|_| AtomicU64::new(0)).collect();
+        crate::process::ring::init(&words, size, 1);
+        let (publisher, mut receivers) = hand_off(size, NonZeroU8::MIN, None).ok()?;
+        let ring = ProcessRing {
+            words,
+            size,
+            publisher,
+            cursor: crate::process::reader::Cursor {
+                n: 0,
+                time: CaptureTime::from_duration(std::time::Duration::ZERO),
+            },
+            key: None,
+        };
+        Some((ring, receivers.pop()?))
+    }
+
+    /// The child's step: publishes `frame` (of the ring's size) into the
+    /// ring; false when it does not fit.
+    pub fn publish(&mut self, frame: &garim_core::Frame<'_>) -> bool {
+        crate::process::ring::Writer::new(&self.words, self.size, 1)
+            .is_some_and(|mut writer| writer.publish(frame, 1, || {}))
+    }
+
+    /// The host's step: the newest publication into the pool and to the
+    /// consumer, with the host's clock at `now`; true when a frame was
+    /// handed on.
+    pub fn take(&mut self, now: CaptureTime) -> bool {
+        let Some(reader) = crate::process::ring::Reader::new(&self.words, self.size) else {
+            return false;
+        };
+        let taken = crate::process::reader::take_frame(
+            &reader,
+            &mut self.publisher,
+            &mut self.cursor,
+            &mut self.key,
+            1,
+            &|| now,
+        );
+        taken == crate::process::reader::Taken::Handed
+    }
+}
+
+/// One process camera over the capture process's in-memory fakes, its
+/// reader thread's turns run on the caller's thread, for the allocation
+/// test: [`ProcessTurns::child_publishes`] is the child's side (outside
+/// what is counted) and [`ProcessTurns::turn_and_take`] one whole turn of
+/// the reader and the consumer's take. Dropping it ends the camera in
+/// haste and joins the fake child's threads.
+pub struct ProcessTurns {
+    clock: crate::process::fake::FakeClock,
+    backend: crate::process::fake::FakeBackend,
+    camera: Option<crate::process::host::ProcessCamera<crate::process::fake::FakeBackend>>,
+    reader: crate::process::reader::ReaderThread<
+        crate::process::fake::FakeBackend,
+        crate::process::fake::FakeListing,
+    >,
+    receiver: FrameReceiver,
+    size: FrameSize,
+    picture: garim_core::FrameBuffer,
+}
+
+impl ProcessTurns {
+    /// A camera of frames of `size` (its width even), opened.
+    pub fn new(size: FrameSize) -> Option<ProcessTurns> {
+        use crate::process::fake::{FakeBackend, FakeClock, FakeListing, FakeSystem};
+        let clock = FakeClock::new(std::time::Duration::from_secs(100));
+        let backend = FakeBackend::new(&clock, 64);
+        let capture = crate::process::host::ProcessCapture::new(
+            backend.clone(),
+            FakeListing::new(),
+            clock.as_clock(),
+            std::time::Duration::from_secs(15),
+        );
+        let request = CaptureRequest {
+            output_size: size,
+            fps: std::num::NonZeroU32::MIN,
+            consumers: NonZeroU8::MIN,
+            when_gone: WhenGone::NotFound,
+        };
+        let (camera, reader, mut receivers) = capture
+            .open_unstarted(&FakeSystem::device(), request)
+            .ok()?;
+        let picture = garim_core::FrameBuffer::new(garim_core::PixelFormat::Bgra8, size).ok()?;
+        Some(ProcessTurns {
+            clock,
+            backend,
+            camera: Some(camera),
+            reader,
+            receiver: receivers.pop()?,
+            size,
+            picture,
+        })
+    }
+
+    /// The child's side: a frame published into its ring, stamped a
+    /// millisecond later, and its `FramePublished` record sent (macOS'
+    /// form, which goes through the reader's record decoder).
+    pub fn child_publishes(&mut self) {
+        let child = self.backend.child(0);
+        self.clock.advance(std::time::Duration::from_millis(1));
+        let words = crate::process::seams::Region::words(&*child.region);
+        let frame = self
+            .picture
+            .frame(garim_core::CaptureGeneration::next(), 0, self.clock.now());
+        let start = crate::process::ring::start_value(words);
+        let published = start
+            .and_then(|start| crate::process::ring::Writer::new(words, self.size, start))
+            .is_some_and(|mut writer| writer.publish(&frame, 1, || {}));
+        if published {
+            let _ = child.send(&crate::process::records::Record::FramePublished);
+        }
+    }
+
+    /// One turn of the reader thread, then the consumer's take; true when a
+    /// frame reached the consumer.
+    pub fn turn_and_take(&mut self) -> bool {
+        self.reader.turn();
+        self.receiver.next_frame(std::time::Duration::ZERO).is_ok()
+    }
+}
+
+impl Drop for ProcessTurns {
+    fn drop(&mut self) {
+        if let Some(camera) = self.camera.take() {
+            let now = Instant::now();
+            let mut ending = Box::new(camera).end(Haste::Leaving, now);
+            while !matches!(ending.state(now), EndState::Ended(_)) {
+                std::thread::yield_now();
+            }
+        }
+        self.backend.join_children();
+    }
+}
+
 /// Opens [`FakeCapture::device`] of `capture` at `output_size` for
 /// `consumers` consumers at 30 fps.
 pub fn open_fake(
@@ -824,18 +975,18 @@ mod tests {
         let later = start + END_FINAL_BOUND;
 
         let capture = FakeCapture::new();
-        let mut ending = Box::new(opened(&capture)).end(start);
-        assert_eq!(ending.state(start), EndState::Ended);
+        let mut ending = Box::new(opened(&capture)).end(Haste::Ordinary, start);
+        assert_eq!(ending.state(start), EndState::Ended(How::ByItself));
 
         let capture = FakeCapture::new().ending(EndScript::AfterPolls(2));
-        let mut ending = Box::new(opened(&capture)).end(start);
+        let mut ending = Box::new(opened(&capture)).end(Haste::Ordinary, start);
         assert_eq!(ending.state(start), EndState::Ending);
         assert_eq!(ending.state(later), EndState::NotEnded);
-        assert_eq!(ending.state(later), EndState::Ended);
-        assert_eq!(ending.state(start), EndState::Ended);
+        assert_eq!(ending.state(later), EndState::Ended(How::ByItself));
+        assert_eq!(ending.state(start), EndState::Ended(How::ByItself));
 
         let capture = FakeCapture::new().ending(EndScript::Never);
-        let mut ending = Box::new(opened(&capture)).end(start);
+        let mut ending = Box::new(opened(&capture)).end(Haste::Ordinary, start);
         assert_eq!(ending.state(start), EndState::Ending);
         for _ in 0..3 {
             assert_eq!(ending.state(later), EndState::NotEnded);
@@ -843,11 +994,11 @@ mod tests {
 
         let gate = EndGate::default();
         let capture = FakeCapture::new().ending(EndScript::HeldUntilReleased(gate.clone()));
-        let mut ending = Box::new(opened(&capture)).end(start);
+        let mut ending = Box::new(opened(&capture)).end(Haste::Ordinary, start);
         assert_eq!(ending.state(start), EndState::Ending);
         assert_eq!(ending.state(later), EndState::NotEnded);
         gate.release();
-        assert_eq!(ending.state(later), EndState::Ended);
+        assert_eq!(ending.state(later), EndState::Ended(How::ByItself));
     }
 
     #[test]
@@ -857,7 +1008,7 @@ mod tests {
         assert_eq!(capture.ends(), 0);
         let size = FrameSize::new(64, 64).unwrap();
         let (camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
-        let _ending = Box::new(camera).end(Instant::now());
+        let _ending = Box::new(camera).end(Haste::Ordinary, Instant::now());
         // A clone is the same system.
         assert_eq!(capture.clone().ends(), 1);
         // The publisher went with the end: the receiver is closed.
@@ -875,7 +1026,7 @@ mod tests {
         let start = Instant::now();
         let gate = EndGate::default();
         let capture = FakeCapture::new().ending(EndScript::HeldUntilReleased(gate.clone()));
-        let mut ending = Box::new(opened(&capture)).end(start);
+        let mut ending = Box::new(opened(&capture)).end(Haste::Ordinary, start);
         assert_eq!(open_fake(&capture, size, NonZeroU8::MIN).err(), busy);
         assert_eq!(ending.state(start), EndState::Ending);
         assert_eq!(open_fake(&capture, size, NonZeroU8::MIN).err(), busy);
@@ -883,13 +1034,13 @@ mod tests {
         // The release frees the device, before any poll sees it: the close
         // returned. The poll that follows must not free a later camera's.
         let camera = opened(&capture);
-        assert_eq!(ending.state(start), EndState::Ended);
+        assert_eq!(ending.state(start), EndState::Ended(How::ByItself));
         assert_eq!(open_fake(&capture, size, NonZeroU8::MIN).err(), busy);
         // `AtOnce` (a fresh system's script) frees the device inside `end`,
         // with no poll at all.
         drop(camera);
         let capture = FakeCapture::new();
-        let _never_polled = Box::new(opened(&capture)).end(start);
+        let _never_polled = Box::new(opened(&capture)).end(Haste::Ordinary, start);
         assert!(open_fake(&capture, size, NonZeroU8::MIN).is_ok());
     }
 
@@ -901,7 +1052,7 @@ mod tests {
         let size = FrameSize::new(64, 64).unwrap();
         let gate = EndGate::default();
         let capture = FakeCapture::new().ending(EndScript::HeldUntilReleased(gate.clone()));
-        let mut ending = Box::new(opened(&capture)).end(Instant::now());
+        let mut ending = Box::new(opened(&capture)).end(Haste::Ordinary, Instant::now());
         assert_eq!(ending.state(Instant::now()), EndState::Ending);
         drop(ending);
         assert_eq!(open_fake(&capture, size, NonZeroU8::MIN).err(), busy);
@@ -919,7 +1070,7 @@ mod tests {
         let size = FrameSize::new(64, 64).unwrap();
         let capture = FakeCapture::new().ending(EndScript::Never);
         let start = Instant::now();
-        let mut ending = Box::new(opened(&capture)).end(start);
+        let mut ending = Box::new(opened(&capture)).end(Haste::Ordinary, start);
         assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::NotEnded);
         drop(ending);
         assert_eq!(open_fake(&capture, size, NonZeroU8::MIN).err(), busy);

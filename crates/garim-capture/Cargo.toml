@@ -73,6 +73,10 @@ test = true
 name = "publish"
 harness = false
 
+[[bench]]
+name = "ring"
+harness = false
+
 # The test helper: a second process for `tests/macos_helper.rs` (roles in
 # `garim_capture::helper_roles`). Never packaged.
 [[bin]]

@@ -29,6 +29,12 @@ pub enum CaptureErrorKind {
     Timeout,
     /// Any other failure (`AbortError`).
     Other,
+    /// The capture process could not be started or asked to open the
+    /// camera, or another of this capture's processes is still alive
+    /// (ADR-0032). Treated everywhere as `Other` is, except in the window's
+    /// list of what a camera itself reports (`window/pass.rs` in
+    /// `garim-app`).
+    ProcessNotStarted,
 }
 
 impl CaptureErrorKind {
@@ -43,7 +49,8 @@ impl CaptureErrorKind {
             CaptureErrorKind::NoCamera | CaptureErrorKind::NotFound => Recovery::WaitForDevice,
             CaptureErrorKind::Busy
             | CaptureErrorKind::FormatNotOffered
-            | CaptureErrorKind::Other => Recovery::Restart,
+            | CaptureErrorKind::Other
+            | CaptureErrorKind::ProcessNotStarted => Recovery::Restart,
             CaptureErrorKind::Timeout => Recovery::Retry,
         }
     }
@@ -122,12 +129,14 @@ mod tests {
             (FormatNotOffered, Recovery::Restart),
             (Timeout, Recovery::Retry),
             (Other, Recovery::Restart),
+            (ProcessNotStarted, Recovery::Restart),
         ];
         for (kind, recovery) in table {
             // Exhaustive, so a new kind does not compile until it is listed
             // in the table above.
             match kind {
-                Permission | NoCamera | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
+                Permission | NoCamera | NotFound | Busy | FormatNotOffered | Timeout | Other
+                | ProcessNotStarted => {}
             }
             assert_eq!(kind.recovery(), recovery, "{kind:?}");
             let error = StageError::capture(kind);

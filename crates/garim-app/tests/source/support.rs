@@ -21,7 +21,7 @@ use garim_app::source::Source;
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout};
 use garim_capture::{
     Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, EndState, Ending, Ends,
-    FrameReceiver, OnArrival, ReopenCause, Reopener, WhenGone, capture_now,
+    FrameReceiver, Haste, How, OnArrival, ReopenCause, Reopener, WhenGone, capture_now,
 };
 use garim_core::{FrameSize, StageError};
 use garim_vcam::fake::FakeCamera as Transport;
@@ -175,11 +175,11 @@ impl Drop for Held {
 
 /// Forwards to the fake's camera, which counts the end.
 impl Ends for Held {
-    fn end(mut self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+    fn end(mut self: Box<Self>, haste: Haste, now: Instant) -> Box<dyn Ending> {
         let camera = self.0.take().and_then(|record| lock(&record.camera).take());
         match camera {
-            Some(camera) => Box::new(camera).end(now),
-            None => Box::new(()).end(now),
+            Some(camera) => Box::new(camera).end(haste, now),
+            None => Box::new(()).end(haste, now),
         }
     }
 }
@@ -361,8 +361,8 @@ fn held_forwards_an_end_and_counts_no_close() {
     let (held, _receivers) = system.open(&FakeCapture::device(), request).unwrap();
     // An arbitrary origin; no assertion rests on the clock.
     let now = Instant::now();
-    let mut ending = Box::new(held).end(now);
-    assert_eq!(ending.state(now), EndState::Ended);
+    let mut ending = Box::new(held).end(Haste::Ordinary, now);
+    assert_eq!(ending.state(now), EndState::Ended(How::ByItself));
     assert_eq!(system.inner.ends(), 1);
     assert_eq!(system.record.closes(), 0);
     // The device is free again, and a later camera's drop is a close.

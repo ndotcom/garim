@@ -408,7 +408,7 @@ pub(crate) fn error_words(error: StageError) -> String {
             CaptureErrorKind::Busy => "capture-busy",
             CaptureErrorKind::FormatNotOffered => "capture-format-not-offered",
             CaptureErrorKind::Timeout => "capture-timeout",
-            CaptureErrorKind::Other => "capture-other",
+            CaptureErrorKind::Other | CaptureErrorKind::ProcessNotStarted => "capture-other",
         },
         Stage::Detect => "detect",
         Stage::Track => "track",

@@ -388,6 +388,7 @@ fn all_stages() -> Vec<Stage> {
         CaptureErrorKind::FormatNotOffered,
         CaptureErrorKind::Timeout,
         CaptureErrorKind::Other,
+        CaptureErrorKind::ProcessNotStarted,
     ];
     let mut stages: Vec<_> = kinds.into_iter().map(Stage::Capture).collect();
     stages.extend([
@@ -414,14 +415,15 @@ fn all_stages_names_every_capture_kind() {
         CaptureErrorKind::FormatNotOffered => 4,
         CaptureErrorKind::Timeout => 5,
         CaptureErrorKind::Other => 6,
+        CaptureErrorKind::ProcessNotStarted => 7,
     };
-    let mut seen = [false; 7];
+    let mut seen = [false; 8];
     for stage in all_stages() {
         if let Stage::Capture(kind) = stage {
             seen[index(kind)] = true;
         }
     }
-    assert_eq!(seen, [true; 7]);
+    assert_eq!(seen, [true; 8]);
 }
 
 const RECOVERIES: [Recovery; 5] = [

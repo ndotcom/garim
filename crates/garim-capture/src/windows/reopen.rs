@@ -59,7 +59,7 @@
 //! released when it returns.
 
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -69,7 +69,7 @@ use garim_core::CaptureTime;
 use super::clock::capture_now;
 use super::owner::Command;
 use crate::capture::{ReopenCause, Reopener};
-use crate::handoff::Publisher;
+pub(crate) use crate::handoff::Counts;
 
 /// How long after a reopen's first sample request "no frame and no error
 /// yet" still counts as starting: the bound ADR-0013's amendment gives the
@@ -143,42 +143,6 @@ pub(crate) fn cause_of(rank: u8) -> Option<ReopenCause> {
         2 => Some(ReopenCause::Device),
         3 => Some(ReopenCause::User),
         _ => None,
-    }
-}
-
-/// The publisher's three counters, cloned once at open; they survive every
-/// reopen, since the publisher does.
-#[derive(Clone)]
-pub(crate) struct Counts {
-    published: Arc<AtomicU64>,
-    failed: Arc<AtomicU64>,
-    mark: Arc<AtomicU64>,
-}
-
-impl Counts {
-    pub(crate) fn of(publisher: &Publisher) -> Counts {
-        Counts {
-            published: publisher.published(),
-            failed: publisher.failed(),
-            mark: publisher.mark(),
-        }
-    }
-
-    /// `(published, failed)`.
-    pub(crate) fn now(&self) -> (u64, u64) {
-        (self.published.load(SeqCst), self.failed.load(SeqCst))
-    }
-
-    /// A frame was handed over since the last error, timeout or reopen.
-    pub(crate) fn delivering(&self) -> bool {
-        self.published.load(SeqCst) > self.mark.load(SeqCst)
-    }
-
-    /// Moves the mark up to the frames handed over, never back: a plain
-    /// store could put back a newer mark `Publisher::fail` stored
-    /// meanwhile (as `macos/delegate.rs` `mark_at`).
-    pub(crate) fn mark_not_delivering(&self) {
-        self.mark.fetch_max(self.published.load(SeqCst), SeqCst);
     }
 }
 

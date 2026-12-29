@@ -261,9 +261,13 @@ impl Drop for Closes {
 
 /// Closed at the call, so ended at once.
 impl garim_capture::Ends for Closes {
-    fn end(self: Box<Self>, now: Instant) -> Box<dyn garim_capture::Ending> {
+    fn end(
+        self: Box<Self>,
+        haste: garim_capture::Haste,
+        now: Instant,
+    ) -> Box<dyn garim_capture::Ending> {
         drop(self);
-        garim_capture::Ends::end(Box::new(()), now)
+        garim_capture::Ends::end(Box::new(()), haste, now)
     }
 }
 
@@ -37732,10 +37736,14 @@ struct HeldCamera(
 );
 
 impl garim_capture::Ends for HeldCamera {
-    fn end(self: Box<Self>, now: Instant) -> Box<dyn garim_capture::Ending> {
+    fn end(
+        self: Box<Self>,
+        haste: garim_capture::Haste,
+        now: Instant,
+    ) -> Box<dyn garim_capture::Ending> {
         let HeldCamera(camera, gate) = *self;
         Box::new(HeldEnding {
-            camera: garim_capture::Ends::end(camera, now),
+            camera: garim_capture::Ends::end(camera, haste, now),
             gate,
             asked_at: now,
             released: false,
@@ -37759,8 +37767,8 @@ impl garim_capture::Ending for HeldEnding {
             let gate = self.gate.lock().expect("the gate");
             self.released = !matches!(gate.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         }
-        if self.released && self.camera.state(now) == EndState::Ended {
-            EndState::Ended
+        if self.released && matches!(self.camera.state(now), EndState::Ended(_)) {
+            EndState::Ended(garim_capture::How::ByItself)
         } else if now.saturating_duration_since(self.asked_at) >= garim_capture::END_FINAL_BOUND {
             EndState::NotEnded
         } else {
