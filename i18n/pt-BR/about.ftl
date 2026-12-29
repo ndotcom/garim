@@ -62,6 +62,10 @@ about-update-failed = Não foi possível verificar
 about-update-cannot-read = Esta versão do Garim é antiga demais para ler os detalhes da atualização. Veja a página de versões.
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-releases = Versões
+# draft (ADR-0032): not yet confirmed by the maintainer
+about-log-folder-sentence = O Garim mantém um log do que fez, com o horário de cada ação e sem imagens. Se você relatar um problema, os arquivos desta pasta vão ajudar.
+# draft (ADR-0032): not yet confirmed by the maintainer
+about-log-folder-open = Abrir pasta de logs
 
 # The install of a newer version (ADR-0029): one line at a time in the
 # result line's place, and the button under it. Each line names the version

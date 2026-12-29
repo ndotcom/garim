@@ -62,6 +62,10 @@ about-update-failed = Denetlenemedi
 about-update-cannot-read = Garim’in bu sürümü, güncelleme bilgilerini okuyamayacak kadar eski. Sürümler sayfasına bakın.
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-releases = Sürümler sayfası
+# draft (ADR-0032): not yet confirmed by the maintainer
+about-log-folder-sentence = Garim, yaptıklarını saatleriyle birlikte günlüğe kaydeder; günlükte hiçbir görüntü yer almaz. Bir sorun bildirirken bu klasördeki dosyalar işinize yarar.
+# draft (ADR-0032): not yet confirmed by the maintainer
+about-log-folder-open = Günlük klasörünü aç
 
 # The install of a newer version (ADR-0029): one line at a time in the
 # result line's place, and the button under it. Each line names the version

@@ -120,10 +120,12 @@ fn capture_sends_neutral_frame_when_camera_errors_or_times_out() {
         FormatNotOffered,
         Timeout,
         Other,
+        ProcessNotStarted,
     ] {
         // Exhaustive, so a new kind does not compile until it is listed.
         match kind {
-            Permission | NoCamera | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
+            Permission | NoCamera | NotFound | Busy | FormatNotOffered | Timeout | Other
+            | ProcessNotStarted => {}
         }
         camera.deliver(&marker().picture(), at(1));
         camera.fail(StageError::capture(kind));

@@ -559,8 +559,11 @@ pub(crate) fn build_tray(
 }
 
 /// An address Garim may hand to the system's own handler. A closed list:
-/// the text of each is a constant in the binary; nothing is formatted
-/// into it and none comes from input or a file.
+/// the text of every address but [`Address::LogFolder`] is a constant in
+/// the binary; nothing is formatted into it and none comes from input or a
+/// file. The log folder's path is computed from the system's known folder
+/// and the fixed names (`log_file::directory`), never from input, a
+/// setting or a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Address {
     /// The maker's homepage, opened in the browser.
@@ -579,6 +582,9 @@ pub(crate) enum Address {
     /// by the system's layout ([`settings_layout`]). Never opened
     /// elsewhere: the driver step exists only on macOS.
     CameraExtensionSettings,
+    /// The folder of Garim's own log file, opened in the file manager from
+    /// 버전 (Windows only; never offered elsewhere).
+    LogFolder,
 }
 
 /// Where macOS's System Settings keeps the camera extension's switch.
@@ -659,12 +665,16 @@ impl Address {
     /// does nothing there, so its text is never handed to anything.
     /// [`Address::CameraExtensionSettings`] is the pane of this system's
     /// [`settings_layout`], one of two constants.
+    ///
+    /// `None` for [`Address::LogFolder`], the one address that is not a
+    /// constant: its path is computed when it is opened
+    /// (`log_file::directory`) and never held as text.
     #[cfg_attr(
         all(target_os = "linux", not(test)),
         expect(dead_code, reason = "Linux opens nothing (ADR-0010)")
     )]
-    pub(crate) fn text(self) -> &'static str {
-        match self {
+    pub(crate) fn text(self) -> Option<&'static str> {
+        Some(match self {
             Address::Homepage => "https://netwalk.me",
             Address::Email => "mailto:sh@netwalk.me",
             Address::Github => "https://github.com/ndotcom",
@@ -672,12 +682,27 @@ impl Address {
             Address::CameraSettings if cfg!(target_os = "macos") => MACOS_CAMERA_PANE,
             Address::CameraSettings => WINDOWS_CAMERA_PANE,
             Address::CameraExtensionSettings => extension_pane(settings_layout()),
-        }
+            Address::LogFolder => return None,
+        })
     }
 }
 
+/// `directory` when it is an existing directory, else `None`. The shell is
+/// asked to open the folder only then, so the "open" verb is never invoked
+/// on a file that stands under the folder's name (OBS Studio checks the
+/// same before it opens its logs folder). A junction is followed: the file
+/// manager shows its target, and one whose target is gone is not a
+/// directory.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only Windows opens the log folder")
+)]
+pub(crate) fn folder_to_open(directory: Option<PathBuf>) -> Option<PathBuf> {
+    directory.filter(|path| path.is_dir())
+}
+
 /// Hands `address` to the system's handler for it (the browser, the mail
-/// client, the system's settings). On Windows it returns at once (the
+/// client, the system's settings, the file manager for the log folder). On Windows it returns at once (the
 /// call runs on a thread of its own); on macOS it waits for the system's
 /// answer. A failure is one warning line that names the kind of address
 /// and never its text; nothing is retried. On Linux it does nothing
@@ -4253,14 +4278,38 @@ mod tests {
         }
     }
 
-    const ADDRESSES: [Address; 6] = [
+    const ADDRESSES: [Address; 7] = [
         Address::Homepage,
         Address::Email,
         Address::Github,
         Address::Releases,
         Address::CameraSettings,
         Address::CameraExtensionSettings,
+        Address::LogFolder,
     ];
+
+    #[test]
+    fn the_log_folder_has_no_constant_text() {
+        assert_eq!(Address::LogFolder.text(), None);
+        for address in ADDRESSES {
+            if address != Address::LogFolder {
+                assert!(address.text().is_some(), "{address:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shell_is_asked_only_for_an_existing_directory() {
+        let scratch = crate::instance::tests::Scratch::new("log-folder-open");
+        let dir = scratch.dir();
+        assert_eq!(folder_to_open(None), None);
+        assert_eq!(folder_to_open(Some(dir.clone())), None);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("logs");
+        std::fs::write(&file, b"not a folder").unwrap();
+        assert_eq!(folder_to_open(Some(file)), None);
+        assert_eq!(folder_to_open(Some(dir.clone())), Some(dir));
+    }
 
     #[test]
     fn the_extension_settings_address_is_the_layouts_constant() {
@@ -4274,7 +4323,7 @@ mod tests {
         );
         assert_eq!(
             Address::CameraExtensionSettings.text(),
-            extension_pane(settings_layout())
+            Some(extension_pane(settings_layout()))
         );
         if SYSTEM != System::Macos {
             assert_eq!(settings_layout(), SettingsLayout::SequoiaOrLater);
@@ -4292,17 +4341,18 @@ mod tests {
     #[test]
     fn the_opened_addresses_are_the_shown_ones() {
         use crate::window::info_view::{EMAIL, GITHUB, HOMEPAGE};
-        assert_eq!(Address::Homepage.text(), format!("https://{HOMEPAGE}"));
-        assert_eq!(Address::Email.text(), format!("mailto:{EMAIL}"));
-        assert_eq!(Address::Github.text(), format!("https://{GITHUB}"));
-        assert_eq!(Address::Github.text(), "https://github.com/ndotcom");
+        let text = |address: Address| address.text().map(str::to_owned);
+        assert_eq!(text(Address::Homepage), Some(format!("https://{HOMEPAGE}")));
+        assert_eq!(text(Address::Email), Some(format!("mailto:{EMAIL}")));
+        assert_eq!(text(Address::Github), Some(format!("https://{GITHUB}")));
+        assert_eq!(Address::Github.text(), Some("https://github.com/ndotcom"));
         // The newest release under the section shown: GitHub redirects
         // `/latest` to that release's own page, so no text shown before the
         // release exists could be the final address.
         use crate::window::info_view::RELEASES_SHOWN;
         assert_eq!(
-            Address::Releases.text(),
-            format!("https://{RELEASES_SHOWN}/latest")
+            text(Address::Releases),
+            Some(format!("https://{RELEASES_SHOWN}/latest"))
         );
     }
 
@@ -4319,20 +4369,27 @@ mod tests {
         } else {
             WINDOWS_CAMERA_PANE
         };
-        assert_eq!(Address::CameraSettings.text(), expected);
+        assert_eq!(Address::CameraSettings.text(), Some(expected));
     }
 
     /// The web and mail addresses are `https://` and `mailto:`; only the
-    /// camera pane may use a settings scheme.
+    /// camera pane may use a settings scheme; the log folder has no text
+    /// and so no scheme.
     #[test]
     fn the_addresses_have_their_schemes() {
         for address in ADDRESSES {
-            let text = address.text();
             let allowed: &[&str] = match address {
                 Address::Homepage | Address::Email => &["https://", "mailto:"],
                 Address::Github | Address::Releases => &["https://"],
                 Address::CameraSettings => &["x-apple.systempreferences:", "ms-settings:"],
                 Address::CameraExtensionSettings => &["x-apple.systempreferences:"],
+                Address::LogFolder => {
+                    assert_eq!(address.text(), None);
+                    continue;
+                }
+            };
+            let Some(text) = address.text() else {
+                panic!("{address:?} has no text");
             };
             let scheme = allowed
                 .iter()
@@ -4346,13 +4403,16 @@ mod tests {
     #[test]
     fn the_failure_line_names_the_kind_and_not_the_address() {
         use crate::window::info_view::{EMAIL, GITHUB, HOMEPAGE};
+        let scratch = crate::instance::tests::Scratch::new("log-folder-line");
+        let folder = scratch.dir().display().to_string();
         for address in ADDRESSES {
             let line = crate::test_log::captured(|| log_failure(address, Some(31)));
             assert!(line.contains("WARN"), "{line}");
             assert!(line.contains("could not open an address"), "{line}");
             assert!(line.contains(&format!("kind={address:?}")), "{line}");
             assert!(line.contains("code=31"), "{line}");
-            for shown in [HOMEPAGE, EMAIL, GITHUB, address.text()] {
+            let own = address.text().unwrap_or(folder.as_str());
+            for shown in [HOMEPAGE, EMAIL, GITHUB, own, folder.as_str()] {
                 assert!(!line.contains(shown), "{line}");
             }
         }

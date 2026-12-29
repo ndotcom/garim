@@ -261,9 +261,13 @@ impl Drop for Closes {
 
 /// Closed at the call, so ended at once.
 impl garim_capture::Ends for Closes {
-    fn end(self: Box<Self>, now: Instant) -> Box<dyn garim_capture::Ending> {
+    fn end(
+        self: Box<Self>,
+        haste: garim_capture::Haste,
+        now: Instant,
+    ) -> Box<dyn garim_capture::Ending> {
         drop(self);
-        garim_capture::Ends::end(Box::new(()), now)
+        garim_capture::Ends::end(Box::new(()), haste, now)
     }
 }
 
@@ -9628,7 +9632,7 @@ fn the_maker_screen_shows_the_name_the_nickname_the_line_and_three_addresses() {
 
 /// A frozen list of `about.ftl` messages, each of which must be drawn
 /// somewhere.
-const DRAWN_ABOUT: [&str; 19] = [
+const DRAWN_ABOUT: [&str; 21] = [
     "about-author",
     "about-author-name",
     "about-author-line",
@@ -9645,6 +9649,8 @@ const DRAWN_ABOUT: [&str; 19] = [
     "about-update-failed",
     "about-update-cannot-read",
     "about-update-releases",
+    "about-log-folder-sentence",
+    "about-log-folder-open",
     "about-licences",
     "about-licences-note",
     "about-copyright",
@@ -9725,7 +9731,8 @@ fn every_info_tree(system: System, locale: Locale) -> Vec<Tree> {
 /// Each message of [`DRAWN_ABOUT`] is carried by a node of one of the
 /// three screens or of Settings, in some state, in English and Korean, on
 /// every system (the automatic sentence and the line under it only on
-/// macOS, the only system that draws them); the texts that must not
+/// macOS, the only system that draws them; the log folder's sentence and
+/// link only on Windows, likewise); the texts that must not
 /// change are as frozen; and the version (on 버전, without and with the update check),
 /// the licence's identifier (in Settings), the homepage and the e-mail
 /// address (on 만든이) and the releases address (on 버전 with a newer
@@ -9736,6 +9743,7 @@ fn every_listed_about_message_is_drawn_on_an_info_screen_or_in_settings() {
         "about-update-sentence-automatic",
         "about-update-not-automatic",
     ];
+    let windows_only = ["about-log-folder-sentence", "about-log-folder-open"];
     for system in SYSTEMS {
         for locale in Locale::SHIPPED {
             let trees = every_info_tree(system, locale);
@@ -9743,6 +9751,9 @@ fn every_listed_about_message_is_drawn_on_an_info_screen_or_in_settings() {
             let strings = Strings::for_system(locale, system);
             for id in DRAWN_ABOUT {
                 if system != System::Macos && macos_only.contains(&id) {
+                    continue;
+                }
+                if system != System::Windows && windows_only.contains(&id) {
                     continue;
                 }
                 let text = if id == crate::i18n::UPDATE_NEWER_ID {
@@ -10567,9 +10578,10 @@ fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
 }
 
 /// Each information screen fits the window's one width and scrolls to its
-/// last line (the story's last paragraph, the e-mail row, the version) in
-/// every language; in the pseudo locale the story is taller than the
-/// window, so the scrolling is proved there.
+/// last line (the story's last paragraph, the e-mail row, and on Windows,
+/// where it runs, the version screen's log folder link) in every language;
+/// in the pseudo locale the story is taller than the window, so the
+/// scrolling is proved there.
 #[test]
 fn each_info_screen_fits_and_scrolls_to_its_last_line() {
     for (screen, locale) in INFO_SCREENS.into_iter().flat_map(|screen| {
@@ -10581,6 +10593,7 @@ fn each_info_screen_fits_and_scrolls_to_its_last_line() {
             Screen::Story => app.strings.label("about-readme-3"),
             Screen::Maker => info_view::EMAIL.to_owned(),
             Screen::Licences => app.strings.label("licences-rust-libraries-licence"),
+            Screen::Version => app.strings.label("about-log-folder-open"),
             _ => env!("CARGO_PKG_VERSION").to_owned(),
         };
         let inside = |tree: &Tree| {
@@ -17849,9 +17862,11 @@ fn the_cannot_read_look_owes_no_download() {
 /// With the update row shown, idle and with a newer release, 버전 ends
 /// with the update block: the licence row, its note and the copyright line
 /// are not drawn there (they stand in Settings), and nothing lies below
-/// the update sentence, or with a newer release below the releases row.
+/// the update sentence, or with a newer release below the releases row,
+/// except on Windows the log folder's row: its sentence and its link, in
+/// that order, and nothing else.
 #[test]
-fn the_version_screen_ends_with_the_update_block() {
+fn the_version_screen_ends_with_the_update_block_and_on_windows_the_log_folder_row() {
     let seams = SYSTEMS
         .map(|system| (system, seam_unasked(system)))
         .into_iter()
@@ -17877,13 +17892,32 @@ fn the_version_screen_ends_with_the_update_block() {
             } else {
                 label_bounds(&tree, &shown_sentence(&app))
             };
-            // No node of any kind starts below the block's last line.
-            let below: Vec<&Node> = tree
+            // No node of any kind starts below the block's last line, but
+            // on Windows the log folder's sentence and link, top to bottom
+            // (the tree's own order is not the screen's).
+            let mut below: Vec<&Node> = tree
                 .nodes
                 .iter()
                 .filter(|node| bounds(node).top() >= last.bottom() - 0.5)
                 .collect();
-            assert!(below.is_empty(), "{case}: below the block: {below:?}");
+            below.sort_by(|a, b| bounds(a).top().total_cmp(&bounds(b).top()));
+            let below: Vec<(Role, Option<&str>, Option<&str>)> = below
+                .into_iter()
+                .map(|node| (node.role(), node.label(), node.value()))
+                .collect();
+            let (sentence, open) = (
+                app.strings.label("about-log-folder-sentence"),
+                app.strings.label("about-log-folder-open"),
+            );
+            let expected = if system == System::Windows {
+                vec![
+                    (Role::Label, None, Some(sentence.as_str())),
+                    (Role::Link, Some(open.as_str()), None),
+                ]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(below, expected, "{case}: below the block");
         }
     }
     // A copy that cannot update itself: with nothing newer, its line is the
@@ -17995,7 +18029,8 @@ fn the_newer_row_links_to_the_releases_page_on_macos_and_windows_and_shows_text_
             let shown = showing(&tree, info_view::RELEASES_SHOWN).expect("no address");
             assert_eq!(shown.role(), Role::Label);
         } else {
-            assert_eq!(links.count(), 1, "{system:?}");
+            let releases = links.filter(|node| node.label() == Some(name.as_str()));
+            assert_eq!(releases.count(), 1, "{system:?}");
             let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
             assert_eq!(link.description(), Some(info_view::RELEASES_SHOWN));
         }
@@ -18019,6 +18054,51 @@ fn the_releases_link_asks_for_the_releases_address_once() {
         assert_eq!(*asked.borrow(), [Address::Releases], "{system:?}");
         assert_eq!(script.asks(), 1, "{system:?}");
     }
+}
+
+/// The log folder's sentence and link are drawn on Windows, on 버전 without
+/// the update check and with it, and nowhere on macOS and Linux. The link
+/// shows no address: its description is empty, so the folder's path is
+/// never put on screen.
+#[test]
+fn the_log_folder_row_is_shown_on_windows_only() {
+    for system in SYSTEMS {
+        let (plain_ctx, mut plain) = on_screen(Screen::Version, system, Locale::En);
+        let (updating_ctx, mut updating, _script) =
+            version_updating(system, Locale::En, UpdateState::Idle);
+        for (ctx, app) in [(&plain_ctx, &mut plain), (&updating_ctx, &mut updating)] {
+            let tree = pass_of(ctx, app);
+            let sentence = app.strings.label("about-log-folder-sentence");
+            let open = app.strings.label("about-log-folder-open");
+            let sentence_shown = tree.nodes.iter().any(|node| shows(node, &sentence));
+            let link = node_of(&tree, Role::Link, &open);
+            if system == System::Windows {
+                assert!(sentence_shown, "{system:?}: no sentence");
+                let (_, link) = link.expect("no log folder link");
+                assert_eq!(link.description(), Some(""));
+            } else {
+                assert!(!sentence_shown, "{system:?}: a sentence");
+                assert!(link.is_none(), "{system:?}: a link");
+                assert!(!tree.nodes.iter().any(|node| shows(node, &open)));
+            }
+        }
+    }
+}
+
+/// A press of the log folder's link asks for the log folder, once, and the
+/// passes after it ask for nothing more.
+#[test]
+fn pressing_the_log_folder_row_asks_to_open_it() {
+    let (ctx, mut app) = on_screen(Screen::Version, System::Windows, Locale::En);
+    let asked = opener_on(&mut app);
+    let name = app.strings.label("about-log-folder-open");
+    wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
+    let (_, rect) = link_of(&ctx, &mut app, &name);
+    let trees = click_all(&ctx, &mut app, rect.center());
+    assert_eq!(opened(&trees), Vec::<String>::new());
+    assert_eq!(*asked.borrow(), [Address::LogFolder]);
+    shown_twice(&ctx, |ui| app.both(ui));
+    assert_eq!(*asked.borrow(), [Address::LogFolder]);
 }
 
 #[test]
@@ -18515,9 +18595,10 @@ fn enter_on_another_control_does_not_ask_for_a_check() {
 }
 
 /// Tab goes through the bar's buttons, the check button and, with a newer
-/// version, the releases link, in that order.
+/// version, the releases link, in that order; on Windows the log folder's
+/// link is the last stop.
 #[test]
-fn tab_reaches_the_bar_the_button_and_the_releases_link_in_order() {
+fn tab_reaches_the_bar_the_button_and_the_links_in_order() {
     for system in LINKING {
         let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
@@ -18541,8 +18622,14 @@ fn tab_reaches_the_bar_the_button_and_the_releases_link_in_order() {
                 order.push(name);
             }
         }
-        let expected =
-            ["about-update-check", "about-update-releases"].map(|id| app.strings.label(id));
+        let mut expected = vec!["about-update-check", "about-update-releases"];
+        if system == System::Windows {
+            expected.push("about-log-folder-open");
+        }
+        let expected: Vec<String> = expected
+            .into_iter()
+            .map(|id| app.strings.label(id))
+            .collect();
         assert_eq!(order, expected, "{system:?}");
         assert_eq!(app.screen, Screen::Version, "{system:?}");
     }
@@ -27399,13 +27486,14 @@ fn a_double_click_on_the_maker_row_opens_nothing_on_an_address_row() {
 /// The same for 버전's row with a newer version shown, at the window's
 /// normal size with Settings scrolled to its end, in the one case this rig
 /// draws (Windows, English, no warning strip, the note its default
-/// settings give): there the row lies below the whole update block of the screen
-/// it opens (the releases link ends above it), so the second click lands
-/// on no control, and nothing is asked, neither an address nor a check.
-/// What lies there is asserted first; the guard's own work on 지금 확인 is
-/// pinned by the mechanism test in a shorter window.
+/// settings give): there the row lies on the log folder's link of the
+/// screen it opens, below the update block (the releases link ends above
+/// it), so the second click lands on that link and asks for nothing,
+/// neither an address (the log folder included) nor a check. What lies
+/// there is asserted first; the guard's own work on 지금 확인 is pinned by
+/// the mechanism test in a shorter window.
 #[test]
-fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
+fn a_double_click_on_the_version_row_opens_nothing_on_the_log_folder_row() {
     let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
     let (mut app, script) = guarded_rig(&mut clock);
     script.set(newer());
@@ -27416,14 +27504,13 @@ fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
     let tree = clock.pass(&mut app, Vec::new());
     let releases = app.strings.label("about-update-releases");
     let (_, link) = node_of(&tree, Role::Link, &releases).expect("no releases link");
-    let controls: Vec<(Role, Option<&str>)> = tree
-        .nodes
-        .iter()
-        .filter(|node| matches!(node.role(), Role::Link | Role::Button))
-        .filter(|node| bounds(node).contains(at))
-        .map(|node| (node.role(), node.label()))
-        .collect();
-    assert!(controls.is_empty(), "premise: {at:?} on {controls:?}");
+    let log_folder = app.strings.label("about-log-folder-open");
+    let under =
+        node_of(&tree, Role::Link, &log_folder).is_some_and(|(_, node)| bounds(node).contains(at));
+    assert!(
+        under,
+        "premise: the log folder's link does not lie at {at:?}"
+    );
     assert!(
         bounds(link).bottom() <= at.y,
         "premise: the link reaches {at:?}"
@@ -27434,6 +27521,29 @@ fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
     double_click_at(&mut clock, &mut app, at, Screen::Version);
     assert_eq!(*asked.borrow(), Vec::<Address>::new());
     assert_eq!(script.asks(), 0);
+}
+
+/// The pointer guard, not the layout, is what drops a double click's
+/// second click on the log folder's link: a second click on 버전's row
+/// after the guard has ended is a click on that link and asks for the log
+/// folder (the same holds for 만든이's address rows).
+#[test]
+fn a_late_second_click_on_the_version_row_opens_the_log_folder() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    script.set(newer());
+    let asked = opener_on(&mut app);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::VERSION_ID);
+    clock.pass(&mut app, vec![Event::PointerMoved(at)]);
+    clock.pass(&mut app, vec![primary(at, true)]);
+    let start = clock.time;
+    clock.at(&mut app, start + STEP, vec![primary(at, false)]);
+    assert_eq!(app.screen, Screen::Version, "the first click");
+    clock.at(&mut app, start + 0.3, Vec::new());
+    clock.at(&mut app, start + 0.7, vec![primary(at, true)]);
+    clock.at(&mut app, start + 0.75, vec![primary(at, false)]);
+    clock.pass(&mut app, Vec::new());
+    assert_eq!(*asked.borrow(), [Address::LogFolder]);
 }
 
 /// The same for 오픈소스 라이선스's row: at the window's real size the
@@ -28142,8 +28252,10 @@ fn painted_starting(tree: &Tree, start: &str) -> String {
 }
 
 /// No region stop where the area holds a Tab stop (만든이 on macOS and
-/// Windows, 버전 with its button) or fits its view (버전 without a key,
-/// 만든이 on Linux in a full window, 가림을 만든 이유 in a very tall one).
+/// Windows, 버전 with its button) or fits its view (버전 without a key on
+/// Linux, the system it is drawn on: on Windows the log folder's link is
+/// its tab stop; 만든이 on Linux in a full window, 가림을 만든 이유 in a very
+/// tall one).
 /// The cases with tab stops are drawn in [`MAKER_SHORT`], shorter than the
 /// product allows, where their text would otherwise make a region.
 #[test]
@@ -28556,7 +28668,8 @@ fn at_the_minimum_window_size_the_whole_update_block_is_in_view_with_the_button(
 /// 버전 is read to its last line by keyboard at its minimum size, the
 /// hardest case (a taller window, at the one width, holds more of the
 /// screen): Tab to 지금 확인 shows the whole block down to the releases
-/// row, the screen's last line.
+/// row, the update block's last line (on Windows the log folder's row
+/// stands below it, outside the block).
 #[test]
 fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
     for system in SYSTEMS {
@@ -37623,10 +37736,14 @@ struct HeldCamera(
 );
 
 impl garim_capture::Ends for HeldCamera {
-    fn end(self: Box<Self>, now: Instant) -> Box<dyn garim_capture::Ending> {
+    fn end(
+        self: Box<Self>,
+        haste: garim_capture::Haste,
+        now: Instant,
+    ) -> Box<dyn garim_capture::Ending> {
         let HeldCamera(camera, gate) = *self;
         Box::new(HeldEnding {
-            camera: garim_capture::Ends::end(camera, now),
+            camera: garim_capture::Ends::end(camera, haste, now),
             gate,
             asked_at: now,
             released: false,
@@ -37650,8 +37767,8 @@ impl garim_capture::Ending for HeldEnding {
             let gate = self.gate.lock().expect("the gate");
             self.released = !matches!(gate.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         }
-        if self.released && self.camera.state(now) == EndState::Ended {
-            EndState::Ended
+        if self.released && matches!(self.camera.state(now), EndState::Ended(_)) {
+            EndState::Ended(garim_capture::How::ByItself)
         } else if now.saturating_duration_since(self.asked_at) >= garim_capture::END_FINAL_BOUND {
             EndState::NotEnded
         } else {

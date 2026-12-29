@@ -112,7 +112,7 @@ use self::reopen::{Found, Inner, State};
 use self::session::{SessionParts, find_device, new_hand_off, observe, set_delegate};
 use crate::capture::{
     Access, ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics,
-    Ending, Ends, OnArrival, RateRange, ReopenCause, Reopener,
+    Ending, Ends, Haste, OnArrival, RateRange, ReopenCause, Reopener,
 };
 use crate::ends::end_by_dropping_on_a_thread;
 use crate::handoff::FrameReceiver;
@@ -832,7 +832,7 @@ impl Drop for AvFoundationCamera {
 /// released, and assumes no particular thread (only never the reopen
 /// queue, which the helper's thread is not).
 impl Ends for AvFoundationCamera {
-    fn end(self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+    fn end(self: Box<Self>, _haste: Haste, now: Instant) -> Box<dyn Ending> {
         end_by_dropping_on_a_thread(*self, now)
     }
 }
