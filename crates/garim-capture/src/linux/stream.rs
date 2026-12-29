@@ -73,7 +73,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, Stage, StageError};
 
@@ -88,8 +88,11 @@ use super::sys::{
     RequestBuffers, StreamParm, VIDEO_MAX_FRAME, YCBCR_ENC_601, YCBCR_ENC_709, YCBCR_ENC_BT2020,
     YCBCR_ENC_DEFAULT, YCBCR_ENC_SMPTE240M, YCBCR_ENC_XV601, YCBCR_ENC_XV709, Zeroed,
 };
-use crate::capture::{ActiveFormat, CaptureRequest, Diagnostics, ReopenCause, Reopener, WhenGone};
+use crate::capture::{
+    ActiveFormat, CaptureRequest, Diagnostics, EndState, Ending, ReopenCause, Reopener, WhenGone,
+};
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
+use crate::ends::{IfItPanicked, WatchedThread};
 use crate::handoff::{FrameReceiver, Publisher, TimeoutHook, hand_off};
 use crate::open_guard::OpenGuard;
 
@@ -428,6 +431,43 @@ impl<C: Calls + Clone + 'static> Running<C> {
             flagged: self.shared.flagged.load(Relaxed),
             undecoded: self.shared.undecoded.load(Relaxed),
         }
+    }
+}
+
+impl<C: Calls + Clone + 'static> Running<C> {
+    /// Ends the camera without waiting (ADR-0032): the closing flag and
+    /// the wake, as the drop gives them, and then the capture thread is
+    /// watched instead of waited for. Its finish is the close: the
+    /// publisher, the device's teardown and the guard are dropped before
+    /// the thread returns, and in the same order when it panics, so a
+    /// panic reads as ended too (the thread's panic hook logged it). The
+    /// drop that follows finds no thread and repeats only the flag and the
+    /// wake, which do nothing the second time.
+    pub(crate) fn end(mut self, now: Instant) -> Box<dyn Ending> {
+        let thread = self.thread.take();
+        stop(
+            &self.calls,
+            &self.shared,
+            &self.closed,
+            None,
+            self.close_bound,
+        );
+        match thread {
+            Some(thread) => Box::new(WatchedThread::new(thread, now, IfItPanicked::Released)),
+            // Not reached: a `Running` keeps its thread until `end` or its
+            // drop takes it. A thread nobody watches is not known to have
+            // released the device.
+            None => Box::new(NotEndedForGood),
+        }
+    }
+}
+
+/// The ending of a camera whose capture thread cannot be watched.
+struct NotEndedForGood;
+
+impl Ending for NotEndedForGood {
+    fn state(&mut self, _now: Instant) -> EndState {
+        EndState::NotEnded
     }
 }
 

@@ -33,6 +33,7 @@ mod stream;
 mod sys;
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use garim_core::{CaptureErrorKind, StageError};
 
@@ -40,7 +41,8 @@ use self::calls::Real;
 pub use self::calls::boottime_now as capture_now;
 use self::stream::{Bounds, Running};
 use crate::capture::{
-    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, OnArrival, Reopener,
+    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, Ending, Ends, OnArrival,
+    Reopener,
 };
 use crate::handoff::FrameReceiver;
 
@@ -167,6 +169,17 @@ impl Capture for V4l2 {
 /// open stays `Busy` until this value drops.
 pub struct V4l2Camera {
     running: Running<Real>,
+}
+
+/// By the capture thread's finish, not its drop's bound: the flag and
+/// the wake are given at once, and the ending is `Ended` once the thread
+/// has torn the device down, released the guard and returned (or
+/// panicked, which releases them in the same order); `NotEnded` from
+/// [`crate::END_FINAL_BOUND`] while it is still inside an ioctl.
+impl Ends for V4l2Camera {
+    fn end(self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+        self.running.end(now)
+    }
 }
 
 impl std::fmt::Debug for V4l2Camera {
