@@ -1789,6 +1789,18 @@ A row opens on the first press (a held Enter does not open repeatedly).
    on Linux, where nothing opens.)
 3. **버전.** The 버전 row with the update check of ADR-0026 (below); with
    no update key compiled in, the plain row with the version.
+   On Windows only, one more row in this group, after the update rows
+   (after the plain version row where no update key is compiled in): the
+   log folder's row (ADR-0032; the log file of #1083). One sentence in
+   the screen's body text, "가림은 무엇을 했는지 시간과 함께 기록해요.
+   사진은 들어가지 않아요. 문제를 알릴 때 이 폴더의 파일이 도움이 돼요."
+   ("Garim keeps a log of what it did, with times and no pictures. If you
+   report a problem, the files in this folder help."), and one link-style
+   button, "로그 폴더 열기" ("Open the log folder"), which opens
+   `%LOCALAPPDATA%\garim\logs` in Explorer, and only when that path is
+   an existing directory. macOS and Linux write no log file and show no
+   such row. (Entered by the coordinator on 2026-12-29 for slice LOG-2;
+   wording to be reviewed by the maintainer.)
 
 The fourth row's texts, in Settings under 오픈소스 라이선스: its value
 GPL-3.0-or-later (the workspace's own licence field), and under it one
