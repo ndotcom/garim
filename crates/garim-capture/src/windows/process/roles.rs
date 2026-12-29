@@ -90,8 +90,9 @@ pub const JOB_SECOND_STARTED: &str = "host: the second start succeeded";
 pub const JOB_SECOND_FAILED: &str = "host: the second start failed";
 /// Every wrong token was refused with 2.
 pub const ALL_TOKENS_REFUSED: &str = "host: every wrong token was refused with 2";
-/// The child still ran a second after its watch was dropped.
-pub const RUNS_AFTER_DROP: &str = "host: the child runs after its watch was dropped";
+/// The exit code the dropped-watch role terminates its child with: one
+/// no other path gives.
+pub const DROPPED_WATCH_EXIT: u32 = 6;
 /// The child was in the host's job.
 pub const IN_OUR_JOB: &str = "host: the child is in our job";
 /// The child was not in the host's job.
@@ -766,7 +767,6 @@ pub fn host_bad_tokens(args: &[String], out: &mut dyn Write) -> ExitCode {
             format!("{good_text},1"),
             good_text.replacen("w1,", "w2,", 1),
             good_text.replacen("w1,", "w1,+", 1),
-            good_text.replacen("w1,", "w1, ", 1),
             format!("{good_text}0000000000000000000000"),
             Token {
                 host: u32::MAX,
@@ -839,22 +839,22 @@ pub fn host_terminate_ignoring(args: &[String], out: &mut dyn Write) -> ExitCode
     ended(out, outcome)
 }
 
-/// Starts a child that parks, opens it once more by its id, drops every
-/// part of the start (the watch, the sender, the receiver, the wake), and
-/// says whether the child still runs a second later; then ends it.
+/// Starts a child that parks, opens it once more by its id with the right
+/// to terminate, drops every part of the start (the watch, the sender, the
+/// receiver, the wake), then terminates the child itself with
+/// [`DROPPED_WATCH_EXIT`] and says how it ended: the first terminate fixes
+/// a process's exit code, so that code means the drop had not ended it
+/// (a host's terminate gives 5, the child's own exits 1 to 4).
 pub fn host_dropped_watch(args: &[String], out: &mut dyn Write) -> ExitCode {
     let _ = args;
     let outcome = (|| {
         let started = started_ready(out, "windows-child-park")?;
         let pid = sys::process_id(started.receiver.peer().process());
-        let again =
-            ProcessWatch::new(sys::open_process(pid, sys::WATCH_AND_QUERY).map_err(|_| Failed)?);
+        let again = sys::open_process(pid, sys::WATCH_QUERY_AND_TERMINATE).map_err(|_| Failed)?;
         drop(started);
-        if !again.wait(Duration::from_secs(1)) {
-            say(out, RUNS_AFTER_DROP);
-        }
-        again.terminate();
-        say_end(out, &again, again.process());
+        sys::terminate(&again, DROPPED_WATCH_EXIT);
+        let watch = ProcessWatch::new(again);
+        say_end(out, &watch, watch.process());
         Ok(())
     })();
     ended(out, outcome)

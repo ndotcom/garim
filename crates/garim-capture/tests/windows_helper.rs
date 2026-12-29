@@ -20,9 +20,9 @@ use std::io::Read;
 use std::process::{Child, Command, Stdio};
 
 use garim_capture::windows_helper_roles::{
-    ALL_TOKENS_REFUSED, CHILD_ENDED, COPY_TORN, FIRST_NONE, FIRST_OPENED, IN_ORDER, IN_OUR_JOB,
-    JOB_FIRST_FAILED, JOB_SECOND_STARTED, PEEK_LAST_WHOLE, PEER_GONE, PIPE_ENDED, RECORDS_THEN_END,
-    RUNS_AFTER_DROP, STREAM_FAILED_OTHER, STREAM_TIMED_OUT, exit_line,
+    ALL_TOKENS_REFUSED, CHILD_ENDED, COPY_TORN, DROPPED_WATCH_EXIT, FIRST_NONE, FIRST_OPENED,
+    IN_ORDER, IN_OUR_JOB, JOB_FIRST_FAILED, JOB_SECOND_STARTED, PEEK_LAST_WHOLE, PEER_GONE,
+    PIPE_ENDED, RECORDS_THEN_END, STREAM_FAILED_OTHER, STREAM_TIMED_OUT, exit_line,
 };
 
 const HELPER: &str = env!("CARGO_BIN_EXE_capture-helper");
@@ -199,7 +199,10 @@ fn terminate_ends_a_child_that_ignores_its_channel() {
 #[test]
 fn a_dropped_watch_ends_no_child() {
     let lines = run("windows-host-dropped-watch", &[]);
-    assert!(has(&lines, RUNS_AFTER_DROP), "{lines:?}");
+    // Its exit code is the one the role terminated it with after the drop:
+    // the drop had not ended it.
+    assert!(has(&lines, CHILD_ENDED), "{lines:?}");
+    assert!(has(&lines, &exit_line(DROPPED_WATCH_EXIT)), "{lines:?}");
 }
 
 #[test]

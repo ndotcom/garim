@@ -526,6 +526,13 @@ pub(super) const WATCH_AND_QUERY: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(
         | ::windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION.0,
 );
 
+/// [`WATCH_AND_QUERY`] and the right to terminate (the helper's own
+/// terminate of a child, with a code no other path uses).
+#[cfg(feature = "helper")]
+pub(super) const WATCH_QUERY_AND_TERMINATE: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(
+    WATCH_AND_QUERY.0 | ::windows::Win32::System::Threading::PROCESS_TERMINATE.0,
+);
+
 /// Sets this process's error mode to `mode` and, when `flags` is given,
 /// its fault-reporting flags: what `garim-app`'s `harden` does at start,
 /// for the helper's child roles, which do not run `garim-app`'s `main`.

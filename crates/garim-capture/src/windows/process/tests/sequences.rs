@@ -28,7 +28,7 @@ use crate::convert::Layout;
 use crate::fake::FakePicture;
 use crate::handoff::{Counts, FrameReceiver, TimeoutHook};
 use crate::process::fake::{Call, FakeBackend, FakeClock, FakeListing, FakeSystem, Script};
-use crate::process::host::{ProcessCamera, ProcessCapture, TURN};
+use crate::process::host::{ProcessCamera, ProcessCapture};
 use crate::process::policy::{Answer, Asked, DeviceRule, ReopenPolicy};
 use crate::process::records::ChildState;
 use crate::process::seams::{Clock, Exited};
@@ -234,16 +234,25 @@ impl Rig {
             .deliver(&picture.picture(), self.clock.now());
     }
 
-    /// Moves the clock one reader turn at a time until `done`, at most
-    /// `limit` in all; the reader thread's waits are on this clock.
-    fn turn_until(&self, limit: Duration, done: impl Fn() -> bool) {
-        let mut moved = Duration::ZERO;
-        while !done() && moved < limit {
-            self.clock.advance(TURN);
-            moved += TURN;
-            thread::yield_now();
+    /// Drives the reader thread one turn at a time until `done`, by state
+    /// records of child `n`: each wakes the thread's wait, and the thread
+    /// makes the policy's listing check at the start of its next turn
+    /// (`reader.rs`, `turn`). The record changes neither the clock nor the
+    /// publisher's counts (`WindowsPolicy::state` answers `Nothing`), so a
+    /// warm-up is left as it was. Each record is waited for as the policy
+    /// took it; no step limit (the test's timeout is the oracle).
+    fn turn_until(&self, n: usize, done: impl Fn() -> bool) {
+        let child = self.backend.child(n);
+        let stalled = Call::State(ChildState::DeliveringStalled);
+        let mut sent = self.book.count(&stalled);
+        while !done() {
+            child
+                .states()
+                .expect("the child lives")
+                .report(ChildState::DeliveringStalled);
+            sent += 1;
+            self.book.wait_count(&stalled, sent);
         }
-        assert!(done(), "not reached within {limit:?} of the test's clock");
     }
 
     /// Ends `camera` in haste, waits for `Ended`, and joins every child.
@@ -288,8 +297,10 @@ fn a_child_that_fails_mid_stream_is_told_to_silent_waits_until_the_next_act() {
         next(&mut receivers).map_err(kind),
         Err(CaptureErrorKind::Busy)
     );
-    rig.book.wait_count(&Call::Lost(CaptureErrorKind::Busy), 1);
-    // The hook keeps the loss: every silent wait after it is told so.
+    // No wait for the policy's `lost` here: the host tells the policy of
+    // the loss before it publishes the error, so once the receiver has the
+    // error, the hook already answers with its kind; every silent wait
+    // after it is told so, until the next act.
     assert_eq!(silence(&mut receivers), CaptureErrorKind::Busy);
     assert_eq!(silence(&mut receivers), CaptureErrorKind::Busy);
     reopener.ask.as_ref()(ReopenCause::User);
@@ -416,9 +427,7 @@ fn a_listing_check_the_hook_asks_finds_the_device_gone_and_a_request_acts_inside
     // second); the reader thread makes it at a turn of its own.
     let _ = silence(&mut receivers);
     let _ = silence(&mut receivers);
-    rig.turn_until(Duration::from_secs(1), || {
-        rig.book.count(&Call::ListingChecked) == 1
-    });
+    rig.turn_until(1, || rig.book.count(&Call::ListingChecked) == 1);
     // The hook now says `NotFound`; the warm-up still holds, and the
     // device gone makes the next request act inside it.
     assert_eq!(silence(&mut receivers), CaptureErrorKind::NotFound);
