@@ -378,7 +378,8 @@ that weakens one needs an ADR and explicit user approval.
   A process that dies (an abort inside a capture backend, ADR-0008) is an
   allowed outcome only because the driver then shows its "Garim is not
   running" frame and core dumps and error reports are switched off at
-  start-up, so no frame reaches disk.
+  start-up (on macOS within the limits ADR-0018's amendment of
+  2026-12-29 lists), so no frame reaches disk.
   One more stated exception, on Linux only, accepted by the maintainer on
   2026-12-02 and narrowed when Garim's writer began to queue mapped
   buffers (ADR-0022, "What the maintainer decided", item 7): the
