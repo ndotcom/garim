@@ -707,7 +707,10 @@ that weakens one needs an ADR and explicit user approval.
   adds the client; do not widen that list.
 - Camera frames leave the host's process in one case only: they come
   to it from the capture process it started itself (ADR-0032; ADR-0010's
-  amendment of 2026-12-29), through shared memory without a name; never
+  amendments of 2026-12-29), through shared memory without a name that
+  only that process is given (on Windows it takes it from its host at
+  its start and nothing of the host is inheritable; on macOS it is sent
+  after the code signature was validated); never
   to a file, never to another process. That process opens no camera when
   its dumps and error reports cannot be switched off, and on macOS none
   before it has validated its host's code signature. A fault of it (it
@@ -857,13 +860,16 @@ that weakens one needs an ADR and explicit user approval.
    directory's mode has no group or other bit at all, and its path holds
    no `..`; access control lists are not read. A log line gives counts
    only, never a name or a path.
-   On Windows Garim writes a log outside the config dir:
-   `%LOCALAPPDATA%\Garim\logs` (ADR-0032; maintainer, 2026-12-29:
-   "승인함"; entered by the coordinator; wording to be reviewed by
-   them): on by default, at most three files of 1 MB, written by the
-   host alone; fixed words and numbers only, never a pixel, a landmark,
-   a path under the user's folder or a name. The Version screen has a
-   row that opens the folder. Not built at this writing.
+   On Windows Garim writes a log to `logs` inside its configuration
+   directory (`%LOCALAPPDATA%\garim\logs`): at most three files of
+   1 MB, written only by the running Garim that holds the one-instance
+   lock; it holds the fixed words and numbers Garim logs and nothing
+   else: never a pixel, a landmark, a path under the user's folder or a
+   name; only records of Garim's own crates reach the file (other
+   libraries' records go to standard error alone); it stays after
+   uninstalling and is removed by deleting that folder. (ADR-0032;
+   maintainer, 2026-12-29: "승인함"; entered by the coordinator;
+   wording to be reviewed by them; not built at this writing.)
    One more place holds files that Garim causes to be written outside
    the config dir, on macOS, while the background effect's multiclass
    model is used: Garim's own cache directory, `<the user's cache
