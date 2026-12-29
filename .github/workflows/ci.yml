@@ -153,12 +153,15 @@ jobs:
           - { os: windows-2022, rid: win-x64 }
           - { os: windows-11-arm, rid: win-arm64 }
     runs-on: ${{ matrix.os }}
-    # One limit for the whole job, so a hung step fails in 30 minutes
-    # instead of GitHub's default of 360; it covers the camera extension's
-    # steps on macOS too. macOS gets 40: its scripts' tests alone may take
-    # their step's 20 minutes (eight scripts, 381 to 586 s on the
-    # development Mac) after about 11 minutes of the other steps.
-    timeout-minutes: ${{ matrix.os == 'macos-26' && 40 || 30 }}
+    # One limit for the whole job, so a hung step fails long before
+    # GitHub's default of 360 minutes; it covers the camera extension's
+    # steps on macOS too. The other systems have 30. macOS's limit follows
+    # a rule: the longest ordinary time of the whole job, post-steps
+    # included, times four thirds, rounded up to five minutes: 40 minutes
+    # on 2026-12-29 (nextest about 20, the scripts' tests 14 to 17), so
+    # 55. It comes back down when the scripts' tests are faster: issue
+    # #1071.
+    timeout-minutes: ${{ matrix.os == 'macos-26' && 55 || 30 }}
     # As in the clippy job: the Windows legs repeat .cargo/config.toml's
     # +crt-static, which the environment's RUSTFLAGS would otherwise replace.
     env:
@@ -827,10 +830,11 @@ jobs:
       # in run-all.sh by a `case` line added with it. Every script runs with
       # no standard input; the step fails at the end if any failed, and when
       # none is found. A script that prints `::error::` while exiting 0
-      # annotates the run but does not fail it.
+      # annotates the run but does not fail it. Its limit follows the job's
+      # rule: 17 minutes on 2026-12-29, so 25 (issue #1071).
       - name: the macOS scripts' tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
-        timeout-minutes: 20
+        timeout-minutes: 25
         # The base the extension's version is compared with: the commit
         # before this one, which the checkout above fetched.
         env:
