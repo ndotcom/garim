@@ -12,10 +12,12 @@
 //!   write the same file.
 //! - Bound: at most three files of [`LIMIT`] bytes each, header included;
 //!   a record larger than a file is cut so that it fits one file under
-//!   its header.
+//!   its header. For up to a minute after a deletion the deleted file's
+//!   space (at most one file's) stays on disk until its handle is dropped
+//!   at the reopen.
 //! - The writer never logs (it runs inside the logger), never sleeps,
-//!   never panics, and holds the slot's lock for one write, one rotation
-//!   or one reopen.
+//!   never panics, and holds the slot's lock for one record: at most one
+//!   reopen, one rotation and one write.
 //! - Every file the module opens empty begins with one header line that
 //!   says which Garim wrote it: its version, its architecture and how
 //!   many start-up protection steps failed. Fixed words and numbers, no
@@ -59,8 +61,8 @@
 //!   open the system delays (a scanner that reads every opened file)
 //!   delays every thread that logs at that moment, about once a minute
 //!   while something is logged.
-//! - A `logs` folder deleted while Garim runs is made again at the first
-//!   record a minute after the last attempt.
+//! - A `logs` folder (or the configuration folder above it) deleted while
+//!   Garim runs is made again within a minute, holding only the log.
 //! - The file is opened with the standard library's default sharing, so
 //!   any program may read the live log, and another program that appends
 //!   to it, or replaces it, makes the bound approximate (the size is taken
@@ -484,6 +486,7 @@ mod tests {
     /// that many after one fixed origin. The origin is the one reading of
     /// the system's clock; no assertion rests on its value.
     fn clocked_on(dir: Option<PathBuf>) -> (LogSlot, Arc<AtomicU64>) {
+        // The counter's origin only (`Instant` has no other constructor); no assertion rests on it.
         let origin = Instant::now();
         let millis = Arc::new(AtomicU64::new(0));
         let read = Arc::clone(&millis);
@@ -587,6 +590,30 @@ mod tests {
         assert_eq!(fs::read_dir(dir.join(CURRENT)).unwrap().count(), 0);
     }
 
+    /// The reopen that fails, on every system: beside the unix-only tests
+    /// it runs on Windows, the one system that writes this file, where a
+    /// file held open can still be renamed because the standard library
+    /// opens it with delete sharing.
+    #[test]
+    fn a_file_moved_away_is_kept_while_its_name_cannot_be_opened_and_found_again_after() {
+        let scratch = Scratch::new("log-found-moved");
+        let dir = scratch.dir();
+        let (slot, clock) = clocked_on(Some(dir.clone()));
+        assert_eq!(slot.fill(), Ok(Filled::Open));
+        assert_eq!(record(&slot, b"first\n"), 6);
+        fs::rename(dir.join(CURRENT), dir.join("moved")).unwrap();
+        fs::create_dir(dir.join(CURRENT)).unwrap();
+        set(&clock, 61);
+        assert_eq!(record(&slot, b"kept\n"), 5);
+        let moved = headed(&slot, &[b"first\n", b"kept\n"]);
+        assert_eq!(read(&dir, "moved"), moved);
+        fs::remove_dir(dir.join(CURRENT)).unwrap();
+        set(&clock, 122);
+        assert_eq!(record(&slot, b"again\n"), 6);
+        assert_eq!(read(&dir, CURRENT), headed(&slot, &[b"again\n"]));
+        assert_eq!(read(&dir, "moved"), moved);
+    }
+
     #[test]
     fn nothing_is_opened_once_the_slot_is_emptied() {
         let scratch = Scratch::new("log-found-emptied");
@@ -628,11 +655,12 @@ mod tests {
                 seconds += advance;
                 set(&clock, seconds);
                 prop_assert_eq!(record(&slot, &vec![b'x'; len]), len);
+                let sizes = [CURRENT, OLDER[0], OLDER[1]].map(|name| size(&dir, name));
+                for each in sizes {
+                    prop_assert!(each <= LIMIT, "{:?}", sizes);
+                }
+                prop_assert!(sizes.iter().sum::<u64>() <= 3 * LIMIT, "{:?}", sizes);
             }
-            let current = size(&dir, CURRENT);
-            let total = current + size(&dir, OLDER[0]) + size(&dir, OLDER[1]);
-            prop_assert!(current <= LIMIT, "{}", current);
-            prop_assert!(total <= 3 * LIMIT, "{}", total);
         }
     }
 
@@ -710,9 +738,9 @@ mod tests {
     /// The current name becomes a directory under the open file (unlinked
     /// first, our handle stays valid on unix, and a hard link keeps its
     /// bytes in sight): every rename fails and the truncating open of a
-    /// directory fails. The rotation's own open does not count as an
-    /// attempt of the minute rule; the clock stands still until the
-    /// obstacle is gone.
+    /// directory fails. The rotation fails at 30 s and its own open does
+    /// not count as an attempt of the minute rule: the file is found again
+    /// a minute after the fill's attempt, not a minute after the rotation.
     #[cfg(unix)]
     #[test]
     fn a_rotation_that_cannot_reopen_ends_the_file_until_a_minute_after_the_last_attempt() {
@@ -727,6 +755,7 @@ mod tests {
         for name in OLDER {
             fs::create_dir_all(dir.join(name).join("kept")).unwrap();
         }
+        set(&clock, 30);
         assert_eq!(record(&slot, &vec![b'b'; ONE]), ONE);
         assert!(holds_none(&slot));
         assert_eq!(record(&slot, b"after\n"), 6);
@@ -734,6 +763,9 @@ mod tests {
         assert_eq!(fs::read_dir(dir.join(CURRENT)).unwrap().count(), 0);
         fs::remove_dir(dir.join(CURRENT)).unwrap();
         assert_eq!(record(&slot, b"no retry\n"), 9);
+        assert!(!dir.join(CURRENT).exists());
+        set(&clock, 59);
+        assert_eq!(record(&slot, b"not yet\n"), 8);
         assert!(!dir.join(CURRENT).exists());
         set(&clock, 60);
         assert_eq!(record(&slot, b"found\n"), 6);
