@@ -673,7 +673,7 @@ fn log_folder_rows(ui: &mut Ui, strings: &Strings, system: System) -> bool {
         return false;
     }
     let sentence = strings.label(LOG_FOLDER_SENTENCE_ID);
-    padded(ui, ROW, |ui| text(ui, &sentence, &tokens::T4_REGULAR, true));
+    padded(ui, ROW, |ui| text(ui, &sentence, &tokens::T3_REGULAR, true));
     let open = strings.label(LOG_FOLDER_OPEN_ID);
     link_row(ui, Id::unique("garim-about-log-folder"), &open, "")
 }

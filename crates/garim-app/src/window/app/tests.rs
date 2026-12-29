@@ -17858,9 +17858,11 @@ fn the_cannot_read_look_owes_no_download() {
 /// With the update row shown, idle and with a newer release, 버전 ends
 /// with the update block: the licence row, its note and the copyright line
 /// are not drawn there (they stand in Settings), and nothing lies below
-/// the update sentence, or with a newer release below the releases row.
+/// the update sentence, or with a newer release below the releases row,
+/// except on Windows the log folder's row: its sentence and its link, in
+/// that order, and nothing else.
 #[test]
-fn the_version_screen_ends_with_the_update_block() {
+fn the_version_screen_ends_with_the_update_block_and_on_windows_the_log_folder_row() {
     let seams = SYSTEMS
         .map(|system| (system, seam_unasked(system)))
         .into_iter()
@@ -17886,13 +17888,32 @@ fn the_version_screen_ends_with_the_update_block() {
             } else {
                 label_bounds(&tree, &shown_sentence(&app))
             };
-            // No node of any kind starts below the block's last line.
-            let below: Vec<&Node> = tree
+            // No node of any kind starts below the block's last line, but
+            // on Windows the log folder's sentence and link, top to bottom
+            // (the tree's own order is not the screen's).
+            let mut below: Vec<&Node> = tree
                 .nodes
                 .iter()
                 .filter(|node| bounds(node).top() >= last.bottom() - 0.5)
                 .collect();
-            assert!(below.is_empty(), "{case}: below the block: {below:?}");
+            below.sort_by(|a, b| bounds(a).top().total_cmp(&bounds(b).top()));
+            let below: Vec<(Role, Option<&str>, Option<&str>)> = below
+                .into_iter()
+                .map(|node| (node.role(), node.label(), node.value()))
+                .collect();
+            let (sentence, open) = (
+                app.strings.label("about-log-folder-sentence"),
+                app.strings.label("about-log-folder-open"),
+            );
+            let expected = if system == System::Windows {
+                vec![
+                    (Role::Label, None, Some(sentence.as_str())),
+                    (Role::Link, Some(open.as_str()), None),
+                ]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(below, expected, "{case}: below the block");
         }
     }
     // A copy that cannot update itself: with nothing newer, its line is the
@@ -18570,9 +18591,10 @@ fn enter_on_another_control_does_not_ask_for_a_check() {
 }
 
 /// Tab goes through the bar's buttons, the check button and, with a newer
-/// version, the releases link, in that order.
+/// version, the releases link, in that order; on Windows the log folder's
+/// link is the last stop.
 #[test]
-fn tab_reaches_the_bar_the_button_and_the_releases_link_in_order() {
+fn tab_reaches_the_bar_the_button_and_the_links_in_order() {
     for system in LINKING {
         let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
@@ -18596,8 +18618,14 @@ fn tab_reaches_the_bar_the_button_and_the_releases_link_in_order() {
                 order.push(name);
             }
         }
-        let expected =
-            ["about-update-check", "about-update-releases"].map(|id| app.strings.label(id));
+        let mut expected = vec!["about-update-check", "about-update-releases"];
+        if system == System::Windows {
+            expected.push("about-log-folder-open");
+        }
+        let expected: Vec<String> = expected
+            .into_iter()
+            .map(|id| app.strings.label(id))
+            .collect();
         assert_eq!(order, expected, "{system:?}");
         assert_eq!(app.screen, Screen::Version, "{system:?}");
     }
@@ -27454,13 +27482,14 @@ fn a_double_click_on_the_maker_row_opens_nothing_on_an_address_row() {
 /// The same for 버전's row with a newer version shown, at the window's
 /// normal size with Settings scrolled to its end, in the one case this rig
 /// draws (Windows, English, no warning strip, the note its default
-/// settings give): there the row lies below the whole update block of the screen
-/// it opens (the releases link ends above it), so the second click lands
-/// on no control, and nothing is asked, neither an address nor a check.
-/// What lies there is asserted first; the guard's own work on 지금 확인 is
-/// pinned by the mechanism test in a shorter window.
+/// settings give): there the row lies on the log folder's link of the
+/// screen it opens, below the update block (the releases link ends above
+/// it), so the second click lands on that link and asks for nothing,
+/// neither an address (the log folder included) nor a check. What lies
+/// there is asserted first; the guard's own work on 지금 확인 is pinned by
+/// the mechanism test in a shorter window.
 #[test]
-fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
+fn a_double_click_on_the_version_row_opens_nothing_on_the_log_folder_row() {
     let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
     let (mut app, script) = guarded_rig(&mut clock);
     script.set(newer());
@@ -27471,14 +27500,13 @@ fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
     let tree = clock.pass(&mut app, Vec::new());
     let releases = app.strings.label("about-update-releases");
     let (_, link) = node_of(&tree, Role::Link, &releases).expect("no releases link");
-    let controls: Vec<(Role, Option<&str>)> = tree
-        .nodes
-        .iter()
-        .filter(|node| matches!(node.role(), Role::Link | Role::Button))
-        .filter(|node| bounds(node).contains(at))
-        .map(|node| (node.role(), node.label()))
-        .collect();
-    assert!(controls.is_empty(), "premise: {at:?} on {controls:?}");
+    let log_folder = app.strings.label("about-log-folder-open");
+    let under =
+        node_of(&tree, Role::Link, &log_folder).is_some_and(|(_, node)| bounds(node).contains(at));
+    assert!(
+        under,
+        "premise: the log folder's link does not lie at {at:?}"
+    );
     assert!(
         bounds(link).bottom() <= at.y,
         "premise: the link reaches {at:?}"
