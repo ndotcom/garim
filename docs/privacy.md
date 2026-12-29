@@ -78,10 +78,14 @@ settings.
 - On Windows, a log: at most three files of 1 MB in `logs` inside Garim's
   configuration folder (`%LOCALAPPDATA%\garim\logs`). It holds the fixed
   words and numbers Garim logs about itself (that it started, that a
-  camera's close did not return, and the like) and nothing else: never a
-  picture, a face's position, a file path under your folder or a name.
+  camera's close did not return, and the like), each line with its time:
+  so the file shows WHEN Garim's window was opened and when its camera
+  was started and stopped, for as far back as three megabytes of lines
+  reach (weeks to months of ordinary use). It holds nothing else: never
+  a picture, a face's position, a file path under your folder or a name.
   Only the running Garim writes it; another program on your computer can
-  read it. It stays after uninstalling; delete that folder to remove it.
+  read it, and could add lines to it. It stays after uninstalling; delete
+  that folder to remove it.
   On macOS and Linux Garim writes no log file. Everywhere its log lines
   also go to the standard error stream; the camera extension's lines
   (macOS) go to the system log, and the camera filter's (Windows) to the
