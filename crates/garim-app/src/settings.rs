@@ -322,12 +322,18 @@ impl Swatch {
     }
 }
 
-/// `settings.toml` in `garim` under the system's local configuration
-/// directory (`dirs::config_local_dir`, as Ruffle does): the settings
-/// describe this machine, so they do not roam. `None` when the system
-/// names no such directory.
+/// `garim` under the system's local configuration directory
+/// (`dirs::config_local_dir`, as Ruffle does): what Garim keeps describes
+/// this machine, so it does not roam. `None` when the system names no such
+/// directory.
+pub fn config_dir() -> Option<PathBuf> {
+    dirs::config_local_dir().map(|dir| dir.join("garim"))
+}
+
+/// `settings.toml` in [`config_dir`]. `None` when the system names no
+/// configuration directory.
 pub fn default_path() -> Option<PathBuf> {
-    dirs::config_local_dir().map(|dir| dir.join("garim").join("settings.toml"))
+    config_dir().map(|dir| dir.join("settings.toml"))
 }
 
 /// The settings in the file at `path`. Never fails: see the module doc for

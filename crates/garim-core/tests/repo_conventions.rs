@@ -2287,6 +2287,300 @@ fn the_usage_description_check_refuses_another_shell() -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// The script of the `test` job's macOS step `a hardened process leaves no
+/// crash report` (ADR-0018's amendment), as [`run_script`] returns it. Two
+/// copies of garim-app's lib test binary run the case with `harden`'s
+/// signal step (status 70 and its line, no report) and the control without
+/// it (death by signal, and a report); a report is named by its
+/// executable's file name, so each copy's name says which run made it. The
+/// measured case runs first, so the wait for the control's report (kitty's
+/// CI's wait for a killed process: 2 s, then each second up to 90, then 1
+/// more) also covers a report the measured case could have left.
+const CRASH_REPORT_CHECK_SCRIPT: [&str; 32] = [
+    "set -euo pipefail",
+    "t=$(mktemp -d)",
+    r#"cargo test --locked -p garim-app --lib --all-features --no-run --message-format=json > "$t/build.json""#,
+    r#"python3 -I -c 'import json, sys; [print(m["executable"]) for m in map(json.loads, open(sys.argv[1])) if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "garim_app" and m["profile"]["test"] and m.get("executable")]' "$t/build.json" > "$t/binaries""#,
+    r#"if [ "$(wc -l < "$t/binaries" | tr -d ' ')" != 1 ]; then"#,
+    r#"echo "::error::expected one lib test binary of garim-app"; cat "$t/binaries"; exit 1"#,
+    "fi",
+    r#"bin=$(cat "$t/binaries")"#,
+    r#"if [ ! -x "$bin" ]; then echo "::error::not an executable: '$bin'"; exit 1; fi"#,
+    r#"cp "$bin" "$t/garim-harden-measured""#,
+    r#"cp "$bin" "$t/garim-harden-control""#,
+    r#"reports() { find "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports -name "$1-*.ips" 2>/dev/null || true; }"#,
+    r#"run() { status=0; GARIM_FATAL_SIGNAL_CASE=$2 "$t/$1" --exact harden::tests::fatal_signals::fatal_signal_case --nocapture --test-threads=1 2>"$t/$1.err" || status=$?; }"#,
+    "run garim-harden-measured overflow",
+    r#"if [ "$status" -ne 70 ] || ! grep -q 'garim: fatal signal, exiting without a crash report' "$t/garim-harden-measured.err"; then"#,
+    r#"echo "::error::the hardened case ended with status $status, not 70 with its line"; cat "$t/garim-harden-measured.err"; exit 1"#,
+    "fi",
+    "run garim-harden-control control-overflow",
+    r#"if [ "$status" -le 128 ] || ! grep -q 'has overflowed its stack' "$t/garim-harden-control.err"; then"#,
+    r#"echo "::error::the control ended with status $status, not by a signal after its overflow"; cat "$t/garim-harden-control.err"; exit 1"#,
+    "fi",
+    r#"echo "the control died by signal $((status - 128))""#,
+    "sleep 2",
+    r#"for _ in $(seq 90); do [ -n "$(reports garim-harden-control)" ] && break; sleep 1; done"#,
+    r#"if [ -z "$(reports garim-harden-control)" ]; then"#,
+    r#"echo "::error::the control left no crash report: this check can no longer see them"; exit 1"#,
+    "fi",
+    "sleep 1",
+    "reports garim-harden-control",
+    r#"if [ -n "$(reports garim-harden-measured)" ]; then"#,
+    r#"echo "::error::the hardened case left a crash report"; reports garim-harden-measured; exit 1"#,
+    "fi",
+];
+
+/// The crash report step's name.
+const CRASH_REPORT_STEP: &str = "a hardened process leaves no crash report";
+
+/// `keys` sorted, so that two steps' keys compare as sets ([`step_keys`]
+/// puts the `- ` line's key last).
+fn sorted<'a>(keys: &[&'a str]) -> Vec<&'a str> {
+    let mut keys = keys.to_vec();
+    keys.sort_unstable();
+    keys
+}
+
+/// What is wrong with the crash report step in `workflow`: not exactly one
+/// such step in the job `test`, its script not
+/// [`CRASH_REPORT_CHECK_SCRIPT`], keys other than exactly its name, `if:`,
+/// `shell:` and `run:` (so no `continue-on-error:`, `timeout-minutes:` or
+/// `env:`), or not standing after the step `- id: nextest`, whose outcome
+/// its `if:` reads.
+fn crash_report_check_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, "test") else {
+        return vec!["no job has the key `test`".to_owned()];
+    };
+    let steps = job_steps(job, at);
+    let named = format!("- name: {CRASH_REPORT_STEP}");
+    let found: Vec<usize> = (0..steps.len())
+        .filter(|&i| step_code(steps[i])[0] == named)
+        .collect();
+    let [index] = found[..] else {
+        return vec![format!(
+            "{} steps are named `{CRASH_REPORT_STEP}`, not one",
+            found.len()
+        )];
+    };
+    let step = steps[index];
+    let mut problems = Vec::new();
+    let wanted = sorted(&[
+        named.strip_prefix("- ").unwrap_or_default(),
+        "if: ${{ !cancelled() && runner.os == 'macOS' && steps.nextest.outcome == 'success' }}",
+        "shell: bash",
+        "run: |",
+    ]);
+    let keys = sorted(&step_keys(step));
+    if keys != wanted {
+        problems.push(format!(
+            "the crash report step's keys are not the agreed ones: {keys:?}, not {wanted:?}"
+        ));
+    }
+    let script = run_script(step);
+    if script != CRASH_REPORT_CHECK_SCRIPT {
+        problems.push(format!(
+            "the crash report step's script is not CRASH_REPORT_CHECK_SCRIPT: {script:#?}"
+        ));
+    }
+    match steps
+        .iter()
+        .position(|s| step_code(s)[0] == "- id: nextest")
+    {
+        Some(nextest) if nextest < index => {}
+        Some(_) => problems
+            .push("the crash report step does not stand after the step `- id: nextest`".to_owned()),
+        None => problems.push("no step of the job `test` begins `- id: nextest`".to_owned()),
+    }
+    problems
+}
+
+/// Whether `problems` is exactly one problem per `wanted`, each beginning
+/// with its `wanted` text, in that order.
+fn problems_begin_with(problems: &[String], wanted: &[&str]) -> bool {
+    problems.len() == wanted.len() && problems.iter().zip(wanted).all(|(p, w)| p.starts_with(w))
+}
+
+/// On macOS CI shows that a process with `harden`'s signal step leaves no
+/// crash report beside a control that leaves one (ADR-0018's amendment),
+/// with the agreed script and nothing that lets the step fail unseen.
+#[test]
+fn the_crash_report_check_is_the_agreed_script() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?.join("\n");
+    let problems = crash_report_check_problems(&ci);
+    assert!(problems.is_empty(), "{problems:#?}");
+    Ok(())
+}
+
+/// The crash report step with its two runs in the other order, with
+/// `continue-on-error: true`, or moved before the nextest step is each
+/// refused with its own problem.
+#[test]
+fn the_crash_report_check_refuses_a_changed_step() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?;
+    let measured = "          run garim-harden-measured overflow";
+    let control = "          run garim-harden-control control-overflow";
+    let swapped: Vec<String> = ci
+        .iter()
+        .map(|l| match l.as_str() {
+            l if l == measured => control.to_owned(),
+            l if l == control => measured.to_owned(),
+            l => l.to_owned(),
+        })
+        .collect();
+    let named = format!("      - name: {CRASH_REPORT_STEP}");
+    let start = ci
+        .iter()
+        .position(|l| *l == named)
+        .ok_or("no crash report step")?;
+    let end = (start + 1..ci.len())
+        .find(|&i| !ci[i].trim().is_empty() && indent(&ci[i]) <= 6)
+        .ok_or("the crash report step does not end")?;
+    let rest: Vec<String> = [&ci[..start], &ci[end..]].concat();
+    let step: Vec<&str> = ci[start..end].iter().map(String::as_str).collect();
+    let cases = [
+        (
+            swapped.join("\n"),
+            "the crash report step's script is not CRASH_REPORT_CHECK_SCRIPT",
+        ),
+        (
+            with_inserted(&ci, &named, true, &["        continue-on-error: true"])?,
+            "the crash report step's keys are not the agreed ones",
+        ),
+        (
+            with_inserted(&rest, "      - id: nextest", false, &step)?,
+            "the crash report step does not stand after the step `- id: nextest`",
+        ),
+    ];
+    for (text, wanted) in cases {
+        let problems = crash_report_check_problems(&text);
+        assert!(problems_begin_with(&problems, &[wanted]), "{problems:#?}");
+    }
+    Ok(())
+}
+
+/// The release harden tests' one line: nextest gives each test its own
+/// process, which the macOS fatal-signal handler tests need.
+const RELEASE_HARDEN_LINE: &str =
+    "cargo nextest run --locked --release -p garim-app --lib -E 'test(harden)'";
+
+/// The line it replaced, which runs every harden test in one process.
+const RELEASE_HARDEN_OLD_LINE: &str = "cargo test --locked --release -p garim-app --lib harden";
+
+/// What is wrong with the release harden tests in `workflow`: not exactly
+/// one step of the job `test` whose script holds `--release -p garim-app`,
+/// its script not [`RELEASE_HARDEN_LINE`], keys other than exactly the
+/// Linux-x86-and-macOS `if:` and the `run:`, or any step of any job still
+/// running [`RELEASE_HARDEN_OLD_LINE`].
+fn release_harden_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, "test") else {
+        return vec!["no job has the key `test`".to_owned()];
+    };
+    let mut problems = Vec::new();
+    let steps = job_steps(job, at);
+    let found: Vec<&&[&str]> = steps
+        .iter()
+        .filter(|s| {
+            run_script(s)
+                .iter()
+                .any(|l| l.contains("--release -p garim-app"))
+        })
+        .collect();
+    if let [step] = found[..] {
+        let script = run_script(step);
+        if script != [RELEASE_HARDEN_LINE] {
+            problems.push(format!(
+                "the release harden step's script is not RELEASE_HARDEN_LINE: {script:?}"
+            ));
+        }
+        let run = format!("run: {RELEASE_HARDEN_LINE}");
+        let wanted = sorted(&[
+            "if: matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-26'",
+            run.as_str(),
+        ]);
+        let keys = sorted(&step_keys(step));
+        if keys != wanted {
+            problems.push(format!(
+                "the release harden step's keys are not the agreed ones: {keys:?}, not {wanted:?}"
+            ));
+        }
+    } else {
+        problems.push(format!(
+            "{} steps of the job `test` run `--release -p garim-app`, not one",
+            found.len()
+        ));
+    }
+    let old = workflow_jobs(&lines).into_iter().any(|(at, job)| {
+        job_steps(job, at).iter().any(|s| {
+            run_script(s)
+                .iter()
+                .any(|l| l.contains(RELEASE_HARDEN_OLD_LINE))
+        })
+    });
+    if old {
+        problems.push(format!("a step still runs `{RELEASE_HARDEN_OLD_LINE}`"));
+    }
+    problems
+}
+
+/// CI runs `harden`'s tests in the release profile, the only one that
+/// installs its macOS fatal-signal handlers and makes a Linux process not
+/// dumpable (ADR-0018), on Linux x86 and on macOS, under nextest.
+#[test]
+fn the_release_harden_tests_run_under_nextest_on_linux_and_macos()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?.join("\n");
+    let problems = release_harden_problems(&ci);
+    assert!(problems.is_empty(), "{problems:#?}");
+    Ok(())
+}
+
+/// The release harden step run by `cargo test` (one process for all the
+/// tests) or with `continue-on-error: true` is refused with its problems.
+#[test]
+fn the_release_harden_check_refuses_a_changed_step() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?;
+    let run = format!("        run: {RELEASE_HARDEN_LINE}");
+    let old: Vec<String> = ci
+        .iter()
+        .map(|l| {
+            if *l == run {
+                format!("        run: {RELEASE_HARDEN_OLD_LINE}")
+            } else {
+                l.clone()
+            }
+        })
+        .collect();
+    let cases: [(String, &[&str]); 2] = [
+        (
+            old.join("\n"),
+            &[
+                "the release harden step's script is not RELEASE_HARDEN_LINE",
+                "the release harden step's keys are not the agreed ones",
+                "a step still runs",
+            ],
+        ),
+        (
+            with_inserted(
+                &ci,
+                "      - if: matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-26'",
+                true,
+                &["        continue-on-error: true"],
+            )?,
+            &["the release harden step's keys are not the agreed ones"],
+        ),
+    ];
+    for (text, wanted) in cases {
+        let problems = release_harden_problems(&text);
+        assert!(problems_begin_with(&problems, wanted), "{problems:#?}");
+    }
+    Ok(())
+}
+
 /// The image step's script: form B of `release.sh` (the unsigned image and
 /// the bundle's archive for the signing job), after unsetting the one
 /// variable this workflow sets that form B's `check_rust_environment`
