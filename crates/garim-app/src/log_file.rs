@@ -216,8 +216,9 @@ impl Sink {
     /// Writes `buf`, cut to [`LIMIT`], rotating first when it would pass
     /// the bound. `None` when the rotation left no file; a failed write
     /// loses the record and keeps the file for the next (a full disk may
-    /// recover). The record's whole length is counted whether or not the
-    /// write succeeded.
+    /// recover). After a write that succeeded the record's length is
+    /// counted; after one that failed the size is the file's own length,
+    /// or [`LIMIT`] when that cannot be read.
     fn record(mut self, buf: &[u8]) -> Option<Sink> {
         let cut = usize::try_from(LIMIT).unwrap_or(usize::MAX);
         let buf = &buf[..buf.len().min(cut)];
@@ -225,10 +226,15 @@ impl Sink {
         if self.size.saturating_add(len) > LIMIT {
             self = self.rotate()?;
         }
-        // A failed write may have written part of the record; counting it
-        // all keeps the bound, and only makes the next rotation come early.
-        let _ = self.file.write_all(buf);
-        self.size = self.size.saturating_add(len);
+        // A failed write may have written part of the record or nothing:
+        // the file's own length is the truth. A write that wrote nothing
+        // counts nothing, so a full disk does not rotate older logs away;
+        // if the length cannot be read the size is the limit, so the next
+        // record rotates.
+        match self.file.write_all(buf) {
+            Ok(()) => self.size = self.size.saturating_add(len),
+            Err(_) => self.size = self.file.metadata().map_or(LIMIT, |m| m.len()),
+        }
         Some(self)
     }
 
@@ -469,6 +475,30 @@ mod tests {
         assert_eq!(record(&slot, &[b'r'; 100]), 100);
         assert_eq!(read(&dir, OLDER[0]), vec![b'e'; ONE - 10]);
         assert_eq!(read(&dir, CURRENT), vec![b'r'; 100]);
+    }
+
+    /// A handle opened read-only stands for a disk that stays full: every
+    /// write fails and writes nothing, so nothing may be rotated away.
+    #[test]
+    fn a_write_that_fails_counts_what_the_file_holds_and_rotates_nothing() {
+        let scratch = Scratch::new("log-write-fails");
+        let dir = scratch.dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CURRENT), b"known\n").unwrap();
+        let file = File::open(dir.join(CURRENT)).unwrap();
+        let held = file.metadata().unwrap().len();
+        let mut sink = Sink {
+            directory: dir.clone(),
+            file,
+            size: held,
+        };
+        // Sixteen records of 100 KiB: about 1.5 MiB in all.
+        for _ in 0..16 {
+            sink = sink.record(&[b'f'; 100 << 10]).unwrap();
+        }
+        assert!(!dir.join(OLDER[0]).exists());
+        assert_eq!(read(&dir, CURRENT), b"known\n");
+        assert_eq!(sink.size, size(&dir, CURRENT));
     }
 
     #[test]
