@@ -126,6 +126,7 @@ use crate::instance::{Refusal as LockRefusal, SharedLock};
 use crate::keeper::{
     self, CameraChoice, CameraList, Keeper, LoopSource, QuitOutcome, RetryCause, Timing,
 };
+use crate::log_file::LogSlot;
 use crate::own_cover;
 use crate::platform::{
     self, Address, Frontmost, Handed, Launch, LockWatch, NoTray, PickDone, ReopenHook,
@@ -772,22 +773,29 @@ impl RestartSeam {
     /// what this process was started with. The launch's answer is kept
     /// (the first, if the system gives more) for `result`, and the wake is
     /// called; the handler runs on a system thread and does nothing else.
-    /// Never fails.
-    pub fn of(lock: SharedLock, marker: RestartMarker) -> RestartSeam {
+    /// `log` is emptied before the lock is let go, so a successor never
+    /// shares the log file with this process, and filled again after a
+    /// retake that took the lock (`start::note_fill`). Never fails.
+    pub fn of(lock: SharedLock, marker: RestartMarker, log: LogSlot) -> RestartSeam {
         let answer: Arc<Mutex<Option<Launch>>> = Arc::default();
         let (given, read) = (Arc::clone(&answer), answer);
         let retaken = Rc::clone(&lock);
+        let emptied = log.clone();
         RestartSeam {
             successor: marker.successor,
             frontmost: Box::new(platform::frontmost),
             release: Box::new(move || {
+                emptied.empty();
                 // The app logs the failure; the error's kind decides nothing.
                 lock.try_borrow_mut()
                     .is_ok_and(|mut held| held.release().is_ok())
             }),
             retake: Box::new(move || match retaken.try_borrow_mut() {
                 Ok(mut held) => match held.retake() {
-                    Ok(()) => Retake::Taken,
+                    Ok(()) => {
+                        crate::start::note_fill(&log);
+                        Retake::Taken
+                    }
                     Err(LockRefusal::Held) => Retake::Held,
                     Err(LockRefusal::Unavailable(_) | LockRefusal::BelowMedium) => {
                         Retake::Unavailable

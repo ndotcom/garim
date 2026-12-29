@@ -1427,7 +1427,7 @@ fn main() -> ExitCode {
     };
     // The logger starts no thread, so the settling below still runs before
     // any thread exists, as ADR-0010 needs on Linux.
-    garim_app::start::logging();
+    garim_app::start::logging(garim_app::log_file::LogSlot::off());
     let settled = match platform::settle_start_environment() {
         StartEnvironment::Settled(settled) => settled,
         other => {

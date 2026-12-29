@@ -40004,3 +40004,41 @@ fn a_waiting_shot_asks_for_its_next_frame() {
     full(&ctx, &mut app, Some(true), false);
     assert!(asked(&seen, Duration::ZERO), "{:?}", list(&seen));
 }
+
+/// The restart lets the lock go to its successor: no record may reach the
+/// log file once it is released, and the file is written again only after
+/// a retake that took the lock back.
+#[test]
+fn the_restart_seam_empties_before_releasing_and_fills_after_a_retake() {
+    use std::io::Write as _;
+    use tracing_subscriber::fmt::MakeWriter as _;
+    let scratch = crate::instance::tests::Scratch::new("seam-log");
+    let dir = scratch.dir();
+    let logs = dir.join("logs");
+    let slot = crate::log_file::LogSlot::new(Some(logs.clone()), 0);
+    let held = crate::instance::acquire(Some(&dir), 1, &mut || {}).expect("the lock");
+    let marker = crate::platform::RestartMarker {
+        successor: false,
+        activate: false,
+        silent: false,
+        update_start: None,
+        camera: false,
+    };
+    let mut seam = RestartSeam::of(Rc::new(RefCell::new(held)), marker, slot.clone());
+    assert_eq!(slot.fill(), Ok(crate::log_file::Filled::Open));
+    let record = |text: &str| {
+        let written = slot.make_writer().write(text.as_bytes());
+        assert_eq!(written.ok(), Some(text.len()));
+    };
+    record("before\n");
+    assert!((seam.release)());
+    record("released\n");
+    let other = crate::instance::acquire(Some(&dir), 1, &mut || {}).expect("a free lock");
+    assert_eq!((seam.retake)(), Retake::Held);
+    record("held-by-another\n");
+    drop(other);
+    assert_eq!((seam.retake)(), Retake::Taken);
+    record("retaken\n");
+    let text = std::fs::read_to_string(logs.join("garim.log")).expect("the log file");
+    assert_eq!(text, "before\nretaken\n");
+}

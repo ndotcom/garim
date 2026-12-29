@@ -21,6 +21,7 @@ pub mod install;
 pub mod instance;
 pub mod keeper;
 pub mod linux_env;
+pub mod log_file;
 pub mod own_cover;
 pub mod pipeline;
 pub mod platform;
