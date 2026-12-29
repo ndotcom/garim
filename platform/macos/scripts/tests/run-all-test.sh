@@ -12,9 +12,10 @@
 # makes. Nothing is fetched; nothing sleeps or reads the clock.
 #
 # Some cases cannot return on a wrong runner: a runner that runs the
-# scripts one after another blocks in `scripts_run_side_by_side`, and one
-# that does not start its scripts blocks the interrupt case. Such a
-# regression shows in CI as the step's time limit, not as a FAIL line.
+# scripts one after another blocks in `scripts_run_side_by_side`; one
+# that does not start its scripts blocks the interrupt case; and one that
+# catches TERM and keeps running blocks the interrupt case's `wait`. Such
+# a regression shows in CI as the step's time limit, not as a FAIL line.
 #
 # usage: scripts/tests/run-all-test.sh
 # Prints "ok" or "FAIL" per case; exits 1 if any case failed.
@@ -25,8 +26,8 @@ runner=$(cd "$(dirname "$0")" && pwd)/run-all.sh
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/run-all-test.XXXXXX")
 runner_pid=""
 fixture_pid=""
-# Ends what the interrupt case started if it is still there (a case went
-# wrong), then removes the test's directory.
+# Ends what the background cases started if it is still there (a case
+# went wrong), then removes the test's directory.
 cleanup() {
     local p
     for p in $runner_pid $fixture_pid; do
@@ -154,21 +155,51 @@ bb_group=$(line_of "::group::$side/bb-test.sh")
 check "side by side: the groups stand in name order" test -n "$aa_group" -a "${aa_group:-0}" -lt "${bb_group:-0}"
 
 # a_script_that_fails_first_is_reported_after_one_that_ends_later: bb
-# holds the pipe's writing end until its process ends; aa reads to the
-# end of the pipe, which comes only when bb has exited. So bb has failed
-# before aa ends, and the report still follows the names.
+# fails at once; aa cannot end before the test lets it, so the test sees
+# the runner's first group line while bb has failed and aa still runs. A
+# runner that reports scripts as they end (also one that polls) prints
+# bb's group first. Who opens what, when:
+# - The runner's output goes to the named pipe `out`: the runner's open
+#   for writing and the test's `exec 4<` each block until the other comes,
+#   in either order.
+# - aa opens `release` for reading as it starts and blocks there. Only
+#   after the first group line does the test open `release` read-write
+#   (that open never blocks) and write one line, which aa then reads; the
+#   test keeps that descriptor until the runner's output has ended, so the
+#   line is there whenever aa opens the pipe and a runner that never
+#   starts aa does not hang the test either.
+# A runner that prints no group line and does not exit hangs the first
+# read (in CI: the step's time limit).
 order=$tmp/order
 mkdir "$order"
-mkfifo "$order/order"
-fixture "$order/aa-test.sh" "cat <'$order/order' >/dev/null" 'echo late-marker'
-fixture "$order/bb-test.sh" "exec 3>'$order/order'" 'exit 3'
-run_on "$order"
+mkfifo "$order/release" "$order/out"
+fixture "$order/aa-test.sh" "read -r _ <'$order/release'" 'echo late-marker'
+fixture "$order/bb-test.sh" 'exit 3'
+"$runner" "$order" </dev/null >"$order/out" 2>&1 &
+runner_pid=$!
+exec 4<"$order/out"
+out=""
+first_group=""
+while IFS= read -r line <&4; do
+    out="$out$line"$'\n'
+    case $line in ::group::*) first_group=$line; break ;; esac
+done
+exec 5<>"$order/release"
+echo release >&5
+while IFS= read -r line <&4; do out="$out$line"$'\n'; done
+exec 4<&- 5>&-
+status=0
+wait "$runner_pid" || status=$?
+runner_pid=""
 check "failing first: the run fails" test "$status" -ne 0
+check "failing first: the first group is the script that still ran" \
+    test "$first_group" = "::group::$order/aa-test.sh"
+check "failing first: the later script's group holds its output" \
+    grep -q -F -x late-marker <<<"$(group_of "$order/aa-test.sh")"
 aa_group=$(line_of "::group::$order/aa-test.sh")
-marker=$(line_of "late-marker")
 bb_group=$(line_of "::group::$order/bb-test.sh")
-check "failing first: the later script's group comes first" \
-    test -n "$aa_group" -a "${aa_group:-0}" -lt "${marker:-0}" -a "${marker:-0}" -lt "${bb_group:-0}"
+check "failing first: the failed script's group comes after" \
+    test -n "$aa_group" -a "${aa_group:-0}" -lt "${bb_group:-0}"
 check "failing first: one error line, for the failed script" \
     test "$(errors)" = "::error::$order/bb-test.sh failed (exit 3)"
 

@@ -9,14 +9,17 @@
 # What the author of a new script here must know:
 # - It runs at the same time as every other script, so it shares nothing with them: no fixed path, port,
 #   volume name or global setting; it works in a directory of its own under $TMPDIR.
-# - INT and QUIT are ignored in it and in everything it starts, and cannot be trapped there (it is a
-#   background job of a non-interactive shell, and bash cannot reset a signal ignored on entry); a test that
-#   stops a process it started sends TERM or HUP.
+# - A bound on elapsed time in it must hold while every other script runs beside it: they share the
+#   processors.
+# - INT and QUIT are ignored in it and in everything it starts (it is a background job of a non-interactive
+#   shell), and a shell script cannot trap them (bash cannot reset a signal ignored on entry; a program in
+#   another language that the script starts can install its own handler); a test that stops a process it
+#   started sends TERM or HUP.
 # - Its standard output and standard error go to one file, printed whole after it ended; a script that hangs
 #   shows only its group line, the last line of the log (run it by itself to see its output).
 #
-# INT, TERM or HUP to this runner end the scripts that still run and remove its temporary directory (for a
-# person at a terminal; GitHub's cancel signals only the step's shell, so no handler runs there).
+# INT, TERM or HUP to this runner end the scripts that still run and remove its temporary directory. This is
+# for a person at a terminal; nothing is promised for a cancelled CI run.
 set -u
 dir=${1:-$(dirname "$0")}
 work=$(mktemp -d "${TMPDIR:-/tmp}/run-all.XXXXXX") || exit 1
