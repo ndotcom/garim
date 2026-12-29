@@ -57,6 +57,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Book {
     calls: Mutex<(Vec<Call>, Vec<Asked>)>,
     changed: Condvar,
+    /// The publisher's counts, kept from `attach`.
+    counts: std::sync::OnceLock<Counts>,
 }
 
 impl Book {
@@ -96,6 +98,7 @@ struct Recorded {
 
 impl ReopenPolicy for Recorded {
     fn attach(&mut self, counts: Counts) {
+        let _ = self.book.counts.set(counts.clone());
         self.inner.attach(counts);
         self.book.note(Call::Attach, None);
     }
@@ -255,6 +258,21 @@ impl Rig {
         }
     }
 
+    /// Waits until the publisher has handed over `n` frames in all: the
+    /// count moves after the hand-over, so a receiver can hold a frame the
+    /// count does not show yet. No step limit (the test's timeout is the
+    /// oracle).
+    fn wait_published(&self, n: u64) {
+        while self
+            .book
+            .counts
+            .get()
+            .is_none_or(|counts| counts.now().0 < n)
+        {
+            thread::yield_now();
+        }
+    }
+
     /// Ends `camera` in haste, waits for `Ended`, and joins every child.
     fn finish(&self, camera: Camera) {
         let start = Instant::now();
@@ -338,6 +356,8 @@ fn a_users_request_after_a_failure_acts_and_the_warm_up_counts_from_opened() {
     assert!(reopener.reopening.as_ref()());
     rig.deliver(2);
     while next(&mut receivers).is_err() {}
+    // The count moves after the hand-over: the warm-up reads it.
+    rig.wait_published(1);
     assert!(!reopener.reopening.as_ref()());
     rig.finish(camera);
 }
@@ -348,6 +368,8 @@ fn a_request_while_frames_arrive_does_nothing_and_ends_no_child() {
     let (camera, mut receivers, reopener) = rig.open(WhenGone::NotFound);
     rig.deliver(0);
     assert!(next(&mut receivers).is_ok());
+    // The count moves after the hand-over: the request reads it.
+    rig.wait_published(1);
     // The request is judged as it is asked, under the host's lock.
     reopener.ask.as_ref()(ReopenCause::User);
     assert_eq!(rig.book.last_asked(), Some(Asked::Nothing));

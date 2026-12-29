@@ -569,6 +569,11 @@ impl Counts {
     }
 
     /// A frame was handed over since the last error, timeout or reopen.
+    ///
+    /// A frame is handed to the mailboxes before it is counted, so a
+    /// receiver may hold a frame the count does not show yet, never the
+    /// reverse: a request that lands in that instant after the first frame
+    /// since a mark is judged not delivering, and the next frame closes it.
     #[cfg_attr(
         not(any(windows, test)),
         expect(dead_code, reason = "only the Windows reopen rules read it")
