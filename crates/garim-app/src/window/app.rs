@@ -124,7 +124,7 @@ use crate::artwork::{
 use crate::i18n::Strings;
 use crate::instance::{Refusal as LockRefusal, SharedLock};
 use crate::keeper::{
-    self, CameraChoice, CameraList, Keeper, LoopSource, QuitOutcome, RetryCause, Timing,
+    self, CameraChoice, CameraEnd, CameraList, Keeper, LoopSource, QuitOutcome, RetryCause, Timing,
 };
 use crate::own_cover;
 use crate::platform::{
@@ -2109,6 +2109,9 @@ struct App {
     /// The last facts said a start failed: a list is asked on the edge
     /// into a failed start, while none was made.
     start_failed_seen: bool,
+    /// The warning that the camera's end has not returned was given for
+    /// the end now overdue; cleared by a pass that reads no end awaited.
+    end_overdue_logged: bool,
     /// The platform's lock watch ([`platform::watch_lock`]), held only so
     /// that it runs for the app's life: dropping it at quit stops it
     /// without waiting. `None` off Windows, in tests, and when its thread
@@ -2573,6 +2576,7 @@ impl App {
             focus_camera_group: false,
             list_wish: None,
             start_failed_seen: false,
+            end_overdue_logged: false,
             lock_watch: None,
             opened_again: mpsc::channel().1,
             reopen_hook: None,
@@ -6092,6 +6096,7 @@ impl App {
             self.keeper.list_cameras();
         }
         self.start_failed_seen = facts.start_failed;
+        self.log_overdue_end(facts.camera_end);
         if let Some(tray) = self.tray.as_mut() {
             let view = tray_view(facts, wanted, setup);
             let shown = Shown {
@@ -6102,6 +6107,20 @@ impl App {
             tray.refresh(now);
         }
         self.sync_reader_starts();
+    }
+
+    /// One warning, in fixed words, at the first pass (drawn or not) whose
+    /// facts read the camera's end overdue, and none more for that end: the
+    /// mark is cleared by a pass that reads no end awaited.
+    fn log_overdue_end(&mut self, end: CameraEnd) {
+        match end {
+            CameraEnd::Overdue if !self.end_overdue_logged => {
+                tracing::warn!("the camera's end has not returned");
+                self.end_overdue_logged = true;
+            }
+            CameraEnd::NotAwaited => self.end_overdue_logged = false,
+            CameraEnd::Overdue | CameraEnd::Awaited => {}
+        }
     }
 
     /// One INFO line when the setup frame the window shows or would show,

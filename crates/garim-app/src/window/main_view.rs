@@ -813,6 +813,7 @@ mod tests {
             update_notice: None,
             replaced: crate::keeper::Replaced::default(),
             tray_unconfirmed: false,
+            camera_end: crate::keeper::CameraEnd::NotAwaited,
         }
     }
 

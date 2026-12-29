@@ -12,6 +12,12 @@ state-badge-face-covered = Twarz zakryta
 # draft (M6): not yet confirmed by the maintainer
 state-badge-face-covered-with-app = Twarz zakryta · { $app }
 state-badge-resting = W spoczynku
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-previewing = Trwa podgląd
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-closing-camera = Zamykanie kamery
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-camera-not-released = Nie zwolniono kamery
 state-badge-setup-needed = Wymagana konfiguracja
 state-badge-normal-camera = Zwykła kamera w użyciu
 # draft (M6): not yet confirmed by the maintainer
@@ -131,6 +137,8 @@ state-strip-cover-not-started = Nie udało się uruchomić zakrywania twarzy. Ka
 state-strip-camera-access-asking = Garim uruchomi się, gdy tylko zezwolisz na dostęp do kamery
 # draft (camera picker): not yet confirmed by the maintainer
 state-strip-chosen-camera-absent = Nie można znaleźć wybranej kamery. Podłącz ją albo wybierz inną
+# draft (camera's end): not yet confirmed by the maintainer
+state-strip-camera-not-released = Garim nie mógł zwolnić kamery. Jeśli zakończysz Garim, kamera zostanie zwolniona
 # draft (FR-1): not yet confirmed by the maintainer
 state-strip-guide = Wybierz kamerę Garim Camera w ustawieniach kamery w aplikacji do wideokonferencji
 # draft (not in Applications): not yet confirmed by the maintainer

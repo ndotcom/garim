@@ -1767,6 +1767,7 @@ fn covered_facts() -> Facts {
         update_notice: None,
         replaced: crate::keeper::Replaced::default(),
         tray_unconfirmed: false,
+        camera_end: crate::keeper::CameraEnd::NotAwaited,
     }
 }
 
@@ -13951,14 +13952,15 @@ fn a_face_not_found_window_shows_its_own_strip_and_no_guide() {
 }
 
 /// The window reads 얼굴 가리는 중 over its own picture, and the tray, which
-/// says what is sent to others, rests: nobody reads Garim Camera.
+/// says what is sent to others, says previewing: the camera is on and
+/// nobody reads Garim Camera.
 #[test]
-fn a_shown_reader_less_covered_window_rests_in_the_tray() {
+fn a_shown_reader_less_covered_window_previews_in_the_tray() {
     let (mut run, asked) = one_face_unread();
     drawn_covered(&mut run);
     assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
-    let resting = run.app.strings.label("state-badge-resting");
-    assert_eq!(last(&run.record), Some((Glyph::HollowMask, resting)));
+    let previewing = run.app.strings.label("state-badge-previewing");
+    assert_eq!(last(&run.record), Some((Glyph::HollowMask, previewing)));
 }
 
 #[test]
@@ -21062,9 +21064,9 @@ fn label(run: &Reading, id: &str) -> Option<String> {
 /// Guards the fact against a reading keyed on "nothing sent": Garim's
 /// Linux camera helper holds the device, every send answers `NotFeeding`
 /// and no frame is refused. The window says what its picture is, and the
-/// tray rests (nobody reads).
+/// tray says previewing (nobody reads).
 #[test]
-fn resting_with_the_window_shown_keeps_the_pictures_row_and_the_tray_rests() {
+fn previewing_with_the_window_shown_keeps_the_pictures_row() {
     let mut run = one_face_run(ReaderCount::Known(0));
     let mut time = Stepped::new();
     time.until_covered(&mut run);
@@ -21079,8 +21081,8 @@ fn resting_with_the_window_shown_keeps_the_pictures_row_and_the_tray_rests() {
             .iter()
             .all(|b| *b == covered)
     );
-    let resting = run.app.strings.label("state-badge-resting");
-    assert_eq!(last(&run.record), Some((Glyph::HollowMask, resting)));
+    let previewing = run.app.strings.label("state-badge-previewing");
+    assert_eq!(last(&run.record), Some((Glyph::HollowMask, previewing)));
 }
 
 /// Guards the fact against a reading keyed on "nothing sent": every start
@@ -37614,26 +37616,71 @@ impl LoopSource for HeldStop {
     }
 }
 
+/// A [`ReadingSource`] with no reader and no faces.
+fn no_reader_source() -> ReadingSource {
+    ReadingSource {
+        found: Found::NoFaces,
+        count: Arc::new(Mutex::new(ReaderCount::Known(0))),
+        camera: CameraSlot::default(),
+        driver: DriverSlot::default(),
+        clock: Arc::new(AtomicU64::new(0)),
+        keep_unknown: false,
+        reopens: None,
+        built: Arc::default(),
+    }
+}
+
+/// A [`HeldStop`] on a source with no reader, and the gate its stops wait
+/// for.
+fn held_stop() -> (HeldStop, std::sync::mpsc::Sender<()>) {
+    let (gate, held) = std::sync::mpsc::channel();
+    let source = HeldStop(no_reader_source(), Arc::new(Mutex::new(held)));
+    (source, gate)
+}
+
+/// As [`HeldStop`], but no time opens the gate: a stop's camera's end
+/// waits until the test sends on it or drops its sender (which a test
+/// that leaves early does), so a test of the keeper's bound for that end
+/// never races a real clock.
+struct HeldEnd(ReadingSource, Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+
+/// Waits for [`HeldEnd`]'s gate, with no bound, before it is dropped with
+/// the camera it holds.
+struct EndGate(Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+
+impl Drop for EndGate {
+    fn drop(&mut self) {
+        if let Ok(gate) = self.0.lock() {
+            let _ = gate.recv();
+        }
+    }
+}
+
+impl LoopSource for HeldEnd {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        let mut started = self.0.start_loop(settings, false, None)?;
+        // The gate drops first, so the camera closes only once it opened.
+        started.camera = Box::new((EndGate(Arc::clone(&self.1)), started.camera));
+        Ok(started)
+    }
+}
+
 /// A shown app with no tray whose loop runs with no reader and was asked
 /// to stop when the window went to Settings; the stop is held in
 /// `Stopping` until the returned gate is sent on.
 fn stopping() -> (egui::Context, App, std::sync::mpsc::Sender<()>) {
-    let (gate, held) = std::sync::mpsc::channel();
-    let source = HeldStop(
-        ReadingSource {
-            found: Found::NoFaces,
-            count: Arc::new(Mutex::new(ReaderCount::Known(0))),
-            camera: CameraSlot::default(),
-            driver: DriverSlot::default(),
-            clock: Arc::new(AtomicU64::new(0)),
-            keep_unknown: false,
-            reopens: None,
-            built: Arc::default(),
-        },
-        Arc::new(Mutex::new(held)),
-    );
+    let (source, gate) = held_stop();
+    stopping_on(spawn(Box::new(source), settings()), gate)
+}
+
+/// [`stopping`] on `keeper`, whose source is a [`HeldStop`] or a
+/// [`HeldEnd`] that waits for `gate`.
+fn stopping_on(
+    keeper: Keeper,
+    gate: std::sync::mpsc::Sender<()>,
+) -> (egui::Context, App, std::sync::mpsc::Sender<()>) {
     let mut app = on_guard(App::new(
-        spawn(Box::new(source), settings()),
+        keeper,
         Strings::for_system(Locale::En, System::Macos),
         english_start(),
         recording(System::Macos).0,
@@ -37664,6 +37711,101 @@ fn a_stopping_loop_asks_for_the_camera_pace() {
         crate::keeper::Phase::Stopping,
         "the stop was held throughout"
     );
+    gate.send(()).expect("sent");
+}
+
+/// [`stopping`] on a keeper whose clock only the test moves, the stop's
+/// camera's end awaited; the clock.
+fn stopping_on_a_clock() -> (egui::Context, App, std::sync::mpsc::Sender<()>, ClockAt) {
+    let clock = ClockAt(Arc::new(Mutex::new(rig_now())));
+    let read = clock.clone();
+    let timing = Timing {
+        now: Arc::new(move || read.now()),
+        pass_lease: RIG_LEASE,
+        ..Timing::default()
+    };
+    let (gate, held) = std::sync::mpsc::channel();
+    let source = HeldEnd(no_reader_source(), Arc::new(Mutex::new(held)));
+    let camera = crate::keeper::CameraChoice::Automatic;
+    let keeper = Keeper::spawn_with(Box::new(source), settings(), camera, timing)
+        .expect("the keeper starts");
+    let (ctx, app, gate) = stopping_on(keeper, gate);
+    let end = app.keeper.view().camera_end;
+    assert_eq!(end, crate::keeper::CameraEnd::Awaited, "premise");
+    (ctx, app, gate, clock)
+}
+
+/// [`stopping_on_a_clock`] with the clock moved to the keeper's bound for
+/// the camera's end: the end is overdue and the phase still `Stopping`.
+fn overdue_stop() -> (egui::Context, App, std::sync::mpsc::Sender<()>) {
+    let (ctx, app, gate, clock) = stopping_on_a_clock();
+    clock.set(clock.now() + crate::keeper::END_BOUND);
+    let view = app.keeper.view();
+    assert_eq!(
+        (view.phase, view.camera_end),
+        (
+            crate::keeper::Phase::Stopping,
+            crate::keeper::CameraEnd::Overdue
+        ),
+        "premise"
+    );
+    (ctx, app, gate)
+}
+
+/// A pin: the install's condition reads a loop while the camera's end is
+/// overdue (the phase is `Stopping`), so an install waits for it.
+#[test]
+fn an_install_waits_for_a_loop_whose_cameras_end_is_overdue() {
+    let (_ctx, app, gate) = overdue_stop();
+    assert!(!(app.install_seam.no_loop)(&app.keeper));
+    gate.send(()).expect("sent");
+}
+
+/// A pin: the restart's rule reads a loop alive while the camera's end is
+/// overdue, so the restart holds (and gives up at its own limit).
+#[test]
+fn a_restart_holds_while_the_cameras_end_is_overdue() {
+    let (_ctx, mut app, gate) = overdue_stop();
+    assert!(app.restart_facts(rig_now(), Some(true)).loop_alive);
+    gate.send(()).expect("sent");
+}
+
+/// A pin: a run started for a camera reader is busy while the camera's end
+/// is overdue, so it does not end as idle.
+#[test]
+fn a_camera_reader_run_is_busy_while_the_cameras_end_is_overdue() {
+    let (_ctx, mut app, gate) = overdue_stop();
+    app.hidden = true;
+    app.quitting = false;
+    assert!(app.camera_busy(&app.keeper.view()));
+    gate.send(()).expect("sent");
+}
+
+/// The interface thread warns once that the camera's end has not
+/// returned: not while it is only awaited, once at the first pass that
+/// reads it overdue, and not again while it stays so. The keeper's clock is
+/// the test's, so the bound is crossed without a real wait.
+#[test]
+fn the_overdue_end_is_logged_once() {
+    let (ctx, mut app, gate, clock) = stopping_on_a_clock();
+    let said = "the camera's end has not returned";
+    let count = |warnings: &[String]| warnings.iter().filter(|line| line.contains(said)).count();
+    let ((), awaited) = crate::test_log::warnings_during(|| {
+        logic(&ctx, &mut app, Some(true), false);
+    });
+    assert_eq!(count(&awaited), 0, "{awaited:?}");
+    clock.set(clock.now() + crate::keeper::END_BOUND);
+    let ((), overdue) = crate::test_log::warnings_during(|| {
+        for _ in 0..3 {
+            logic(&ctx, &mut app, Some(true), false);
+        }
+    });
+    assert_eq!(
+        app.keeper.view().camera_end,
+        crate::keeper::CameraEnd::Overdue,
+        "the stop was held throughout"
+    );
+    assert_eq!(count(&overdue), 1, "{overdue:?}");
     gate.send(()).expect("sent");
 }
 
