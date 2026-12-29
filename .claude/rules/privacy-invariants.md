@@ -378,7 +378,8 @@ that weakens one needs an ADR and explicit user approval.
   A process that dies (an abort inside a capture backend, ADR-0008) is an
   allowed outcome only because the driver then shows its "Garim is not
   running" frame and core dumps and error reports are switched off at
-  start-up, so no frame reaches disk.
+  start-up (on macOS within the limits ADR-0018's amendment of
+  2026-12-29 lists), so no frame reaches disk.
   One more stated exception, on Linux only, accepted by the maintainer on
   2026-12-02 and narrowed when Garim's writer began to queue mapped
   buffers (ADR-0022, "What the maintainer decided", item 7): the
@@ -705,6 +706,19 @@ that weakens one needs an ADR and explicit user approval.
   or bus that is not a local Unix socket is not used. `clippy.toml` disallows the std net
   types elsewhere, and the HTTP client's entry points from the change that
   adds the client; do not widen that list.
+- Camera frames leave the host's process in one case only: they come
+  to it from the capture process it started itself (ADR-0032; ADR-0010's
+  amendments of 2026-12-29), through shared memory without a name that
+  only that process is given (on Windows it takes it from its host at
+  its start and nothing of the host is inheritable; on macOS it is sent
+  after the code signature was validated); never
+  to a file, never to another process. That process opens no camera when
+  its dumps and error reports cannot be switched off, and on macOS none
+  before it has validated its host's code signature. A fault of it (it
+  cannot be started, it dies, a frame's header does not fit) gives the
+  neutral frame. (maintainer, 2026-12-29: "승인함"; entered by the
+  coordinator; wording to be reviewed by them; not built at this
+  writing.)
 - ONNX Runtime's own telemetry is off: the one function that may
   initialise it (the CI control `scripts/ort_create_env.py` aside,
   ADR-0007) loads the library only when `ORT_DISABLE_TELEMETRY` and
@@ -847,6 +861,16 @@ that weakens one needs an ADR and explicit user approval.
    directory's mode has no group or other bit at all, and its path holds
    no `..`; access control lists are not read. A log line gives counts
    only, never a name or a path.
+   On Windows Garim writes a log to `logs` inside its configuration
+   directory (`%LOCALAPPDATA%\garim\logs`): at most three files of
+   1 MB, written only by the running Garim that holds the one-instance
+   lock; it holds the fixed words and numbers Garim logs and nothing
+   else: never a pixel, a landmark, a path under the user's folder or a
+   name; only records of Garim's own crates reach the file (other
+   libraries' records go to standard error alone); it stays after
+   uninstalling and is removed by deleting that folder. (ADR-0032;
+   maintainer, 2026-12-29: "승인함"; entered by the coordinator;
+   wording to be reviewed by them; not built at this writing.)
    One more place holds files that Garim causes to be written outside
    the config dir, on macOS, while the background effect's multiclass
    model is used: Garim's own cache directory, `<the user's cache

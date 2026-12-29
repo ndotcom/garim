@@ -116,7 +116,11 @@ guess, or by picking the first thing that works.
   system's time, a test may read the clock by ordered reads only
   (before ≤ value ≤ after); it never sleeps and never bounds the time
   that passed. A clock reading used only to make a temporary name, on
-  which no assertion rests, is allowed too.
+  which no assertion rests, is allowed too. So is a clock reading used
+  only as an origin to which the test adds chosen durations, on which
+  no assertion rests (maintainer, 2026-12-29: "셋다 권장으로", to this
+  sentence as it was shown to them: std offers no other way to make an
+  `Instant`).
   Flaky tests are fixed or deleted the same day, never retried into green.
 
 ## How often to build and test (maintainer, 2026-12-15)

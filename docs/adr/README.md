@@ -37,3 +37,4 @@ the `/adr` skill.
 | [0029](0029-garim-updates-itself.md) | Garim updates itself: on macOS it checks, downloads and installs by itself, on by default | accepted |
 | [0030](0030-the-users-own-picture-as-the-cover.md) | The user's own picture as the cover: the system's open panel on macOS and Windows, a bounded reader, one stored copy | accepted |
 | [0031](0031-generated-default-backgrounds.md) | The default backgrounds are 24 generated pictures, bundled under the rule for generated images | accepted |
+| [0032](0032-the-camera-is-opened-in-a-capture-process-that-the-host-ends.md) | The camera is opened in a capture process that the host ends at a bound; "resting" says only what Garim knows; a log file on Windows | accepted |

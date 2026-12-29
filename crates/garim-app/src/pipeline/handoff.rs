@@ -54,6 +54,12 @@ pub(super) struct Slot {
 struct State {
     pair: Option<Pair>,
     shelf: [Option<CoverPlan>; 3],
+    /// Whether the missing spare has been logged. Never cleared: the case
+    /// is reached only after a bug has lost a plan, and then puts alternate
+    /// between finding a spare and not, so a flag cleared on a find would
+    /// log every other frame. Once for the slot's life, as the kernel's
+    /// `printk_once` and glog's `LOG_FIRST_N` do.
+    shortage_logged: bool,
 }
 
 impl Slot {
@@ -64,6 +70,7 @@ impl Slot {
             state: Mutex::new(State {
                 pair: None,
                 shelf: [Some(first), Some(second), None],
+                shortage_logged: false,
             }),
             ready: Condvar::new(),
         };
@@ -99,8 +106,12 @@ impl Slot {
             };
         }
         let Some(spare) = state.shelf.iter_mut().find_map(Option::take) else {
+            let first = !state.shortage_logged;
+            state.shortage_logged = true;
             drop(state);
-            tracing::error!("no spare cover plan; the frame is not handed over");
+            if first {
+                tracing::error!("no spare cover plan; the frame is not handed over");
+            }
             return Returned {
                 plan: pair.plan,
                 displaced: true,
@@ -278,5 +289,34 @@ mod tests {
         assert!(returned.displaced, "premise: no spare, handed back");
         assert!(lock(&slot.state).pair.is_none(), "premise: not put");
         assert!(!holds_a_pose(&returned.plan));
+    }
+
+    #[test]
+    fn a_lost_cover_plan_is_logged_once_for_the_slots_life() {
+        const MESSAGE: &str = "no spare cover plan";
+        let slot = HandOff::new([CoverPlan::new(), CoverPlan::new()]);
+        let stop = AtomicBool::new(false);
+        // Two pairs taken and held, nothing shelved: the shelf is empty.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            slot.put(pair(CoverPlan::new()));
+            held.push(slot.take(Duration::ZERO, &stop).unwrap());
+        }
+        let text = crate::test_log::captured(|| {
+            for _ in 0..3 {
+                assert!(slot.put(pair(CoverPlan::new())).displaced, "premise");
+            }
+        });
+        assert_eq!(text.matches(MESSAGE).count(), 1, "{text}");
+        let text = crate::test_log::captured(|| {
+            slot.shelve(held.pop().unwrap().plan);
+            assert!(
+                !slot.put(pair(CoverPlan::new())).displaced,
+                "premise: a spare"
+            );
+            held.push(slot.take(Duration::ZERO, &stop).unwrap());
+            assert!(slot.put(pair(CoverPlan::new())).displaced, "premise: none");
+        });
+        assert_eq!(text.matches(MESSAGE).count(), 0, "{text}");
     }
 }
