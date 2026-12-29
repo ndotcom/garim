@@ -15,7 +15,7 @@ use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use garim_capture::fake::{FakeCapture, FakePicture, Layout, ProcessRing, open_fake};
+use garim_capture::fake::{FakeCapture, FakePicture, Layout, ProcessRing, ProcessTurns, open_fake};
 use garim_core::{CaptureGeneration, CaptureTime, FrameBuffer, FrameSize, PixelFormat};
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -134,5 +134,23 @@ fn the_rings_publish_and_take_allocate_nothing() {
     };
     frame();
     let counted = allocations_in(|| (0..100).for_each(|_| frame()));
+    assert_eq!(counted, 0);
+}
+
+/// One whole turn of the capture process's reader thread per frame (its
+/// look at its state, the wait, the record decoder on `FramePublished`,
+/// the record's handling and the take into the pool), with the
+/// consumer's take, allocates nothing. The child's side (the writer and
+/// its record) runs outside the count.
+#[test]
+fn one_turn_of_the_capture_processs_reader_allocates_nothing() {
+    let mut turns = ProcessTurns::new(size(640, 360)).unwrap();
+    turns.child_publishes();
+    assert!(turns.turn_and_take());
+    let mut counted = 0;
+    for _ in 0..100 {
+        turns.child_publishes();
+        counted += allocations_in(|| assert!(turns.turn_and_take()));
+    }
     assert_eq!(counted, 0);
 }

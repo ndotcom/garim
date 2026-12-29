@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! What a capture process checks of its own hardening (D13; ADR-0018),
-//! in one home: the same values `garim-app`'s `harden` sets in the host,
-//! pinned equal by `garim-app`'s test
-//! `the_childs_hardening_values_equal_hardens` until `harden` reads them
-//! from here (the lanes' slices). Plain numbers, the same on every system,
-//! so the pinning test is written once per system without this crate
-//! naming any system's types.
+//! What a capture process checks of its own hardening (ADR-0018, ADR-0032),
+//! in one home with the values `garim-app`'s `harden` sets in the host.
+//! `harden` READS the core limit, the macOS fatal signals and their exit
+//! status from here; the two Windows values are only COMPARED with its
+//! own by `garim-app`'s test `the_childs_hardening_values_equal_hardens`.
+//! Plain numbers, the same on every system, so this crate names no
+//! system's types.
 
 /// Windows: the error-mode bits the process must carry,
 /// `SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX` (no error boxes).

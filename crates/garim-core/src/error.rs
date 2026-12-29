@@ -31,7 +31,9 @@ pub enum CaptureErrorKind {
     Other,
     /// The capture process could not be started or asked to open the
     /// camera, or another of this capture's processes is still alive
-    /// (ADR-0032). Treated everywhere as `Other` is.
+    /// (ADR-0032). Treated everywhere as `Other` is, except in the window's
+    /// list of what a camera itself reports (`window/pass.rs` in
+    /// `garim-app`).
     ProcessNotStarted,
 }
 

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The per-system reopen policy the host asks (ADR-0032; D6, D6b, D17;
-//! design 5.5, 5.7): whether a request acts, on which device the next
+//! The per-system reopen policy the host asks (ADR-0032): whether a request acts, on which device the next
 //! child opens, whether a reopen is under way, and what a silent receiver
 //! is told. The host gives it events and answers and holds no clock of its
 //! own for the warm-up; each system fills it from its `reopen.rs` rules.
@@ -29,7 +28,7 @@ pub enum Asked {
 }
 
 /// How a reopen the host ran ended: every way out is one of these seven
-/// (D6b), and none leaves a reopen under way.
+/// and none leaves a reopen under way.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Answer {
     /// The new child said `Opened`.
@@ -51,14 +50,23 @@ pub enum Answer {
 }
 
 /// Which devices a look-up may choose.
+#[expect(
+    clippy::enum_variant_names,
+    reason = "each reads as the rule: the device, or what may stand in for it"
+)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LookUp {
     /// Only the rule's device.
     TheDevice,
     /// The rule's device when listed, else the first listed: the camera a
     /// fresh start would open ([`crate::WhenGone::OpenDefault`] for a
-    /// user's request).
+    /// user's request) where the system names no preferred one.
     TheDeviceOrFirstListed,
+    /// The rule's device when listed, else the listing's
+    /// [`crate::Capture::default_device`], asked with no lock held, when it
+    /// is in the listing just read: the camera a fresh start would open
+    /// where the system names one.
+    TheDeviceOrDefault,
 }
 
 /// The look-up as data, so that the host lists the devices with no lock
@@ -76,14 +84,32 @@ pub struct DeviceRule {
 pub struct NoDevice;
 
 impl DeviceRule {
-    /// The device to open from `listed`, or [`NoDevice`].
-    pub fn choose(&self, listed: &[Device]) -> Result<DeviceId, NoDevice> {
-        if listed.iter().any(|device| device.id == self.device) {
+    /// Whether the rule's device is in `listed`.
+    pub fn listed_in(&self, listed: &[Device]) -> bool {
+        listed.iter().any(|device| device.id == self.device)
+    }
+
+    /// The device to open from `listed`, or [`NoDevice`]; `default` is the
+    /// listing's default device, read for [`LookUp::TheDeviceOrDefault`]
+    /// when the rule's device is not listed (`None` otherwise, or when the
+    /// listing names none).
+    pub fn choose(
+        &self,
+        listed: &[Device],
+        default: Option<&DeviceId>,
+    ) -> Result<DeviceId, NoDevice> {
+        if self.listed_in(listed) {
             return Ok(self.device.clone());
         }
-        match (self.look_up, listed.first()) {
-            (LookUp::TheDeviceOrFirstListed, Some(first)) => Ok(first.id.clone()),
-            _ => Err(NoDevice),
+        match self.look_up {
+            LookUp::TheDevice => Err(NoDevice),
+            LookUp::TheDeviceOrFirstListed => {
+                listed.first().map(|first| first.id.clone()).ok_or(NoDevice)
+            }
+            LookUp::TheDeviceOrDefault => default
+                .filter(|default| listed.iter().any(|device| device.id == **default))
+                .cloned()
+                .ok_or(NoDevice),
         }
     }
 }
@@ -155,20 +181,38 @@ mod tests {
     fn the_rules_device_is_chosen_when_listed() {
         let listed = [device("a"), device("b")];
         for look_up in [LookUp::TheDevice, LookUp::TheDeviceOrFirstListed] {
-            assert_eq!(rule(look_up).choose(&listed), Ok(DeviceId("b".to_owned())));
+            assert_eq!(
+                rule(look_up).choose(&listed, None),
+                Ok(DeviceId("b".to_owned()))
+            );
         }
+    }
+
+    #[test]
+    fn a_missing_device_takes_the_default_only_when_it_is_listed() {
+        let rule = rule(LookUp::TheDeviceOrDefault);
+        let listed = [device("a"), device("c")];
+        let c = DeviceId("c".to_owned());
+        assert_eq!(rule.choose(&listed, Some(&c)), Ok(c));
+        let gone = DeviceId("z".to_owned());
+        assert_eq!(rule.choose(&listed, Some(&gone)), Err(NoDevice));
+        assert_eq!(rule.choose(&listed, None), Err(NoDevice));
+        // The rule's device listed wins over any default.
+        let listed = [device("a"), device("b")];
+        let a = DeviceId("a".to_owned());
+        assert_eq!(rule.choose(&listed, Some(&a)), Ok(DeviceId("b".to_owned())));
     }
 
     #[test]
     fn a_missing_device_is_no_device_or_the_first_listed() {
         let listed = [device("a")];
-        assert_eq!(rule(LookUp::TheDevice).choose(&listed), Err(NoDevice));
+        assert_eq!(rule(LookUp::TheDevice).choose(&listed, None), Err(NoDevice));
         assert_eq!(
-            rule(LookUp::TheDeviceOrFirstListed).choose(&listed),
+            rule(LookUp::TheDeviceOrFirstListed).choose(&listed, None),
             Ok(DeviceId("a".to_owned()))
         );
         assert_eq!(
-            rule(LookUp::TheDeviceOrFirstListed).choose(&[]),
+            rule(LookUp::TheDeviceOrFirstListed).choose(&[], None),
             Err(NoDevice)
         );
     }

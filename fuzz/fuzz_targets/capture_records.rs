@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The capture process's record decoder (ADR-0032, D4) over any bytes in
+//! The capture process's record decoder (ADR-0032) over any bytes in
 //! any splits: it may not panic, never reads more whole records than the
 //! bytes hold, and the same bytes read the same in one take or many.
 //! Input: one byte for how many split sizes follow, the sizes, then the

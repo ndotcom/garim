@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The host side of the capture process (ADR-0032; design section 5): a
+//! The host side of the capture process (ADR-0032): a
 //! `Capture` whose camera is a child process, its state and its two rules,
 //! and the ending that says `Ended` only when no process of the camera can
 //! exist.
@@ -63,7 +63,7 @@ pub struct ProcessCapture<B: Backend, L: Capture> {
 impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
     /// The capture over `backend` and `listing`, reading `clock` (the
     /// policy's rules, the ready bound, the ring's time check) and waiting
-    /// at most `ready_bound` for a child to say it opened (D18; 15 s in
+    /// at most `ready_bound` for a child to say it opened (15 s in
     /// the product, above the child's own 10 s open bound). A system makes
     /// one, once per process: its gate is the one child at a time.
     pub(crate) fn new(backend: B, listing: L, clock: Clock, ready_bound: Duration) -> Self {
@@ -109,81 +109,21 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> Capture for ProcessCapture<
         device: &DeviceId,
         request: CaptureRequest,
     ) -> Result<(ProcessCamera<B>, Vec<FrameReceiver>), StageError> {
-        if device_chunks(device).is_none() {
-            return Err(capture_error(CaptureErrorKind::NotFound));
+        let (mut camera, reader, receivers) = self.open_unstarted(device, request)?;
+        match reader.spawn() {
+            Ok(thread) => {
+                camera.thread = Some(thread);
+                Ok((camera, receivers))
+            }
+            Err(_) => {
+                // No reader thread: nothing else will end the child.
+                drop(camera.shared.close());
+                for watch in camera.alive() {
+                    watch.terminate();
+                }
+                Err(capture_error(CaptureErrorKind::Other))
+            }
         }
-        if words_for(request.output_size).is_none() {
-            return Err(capture_error(CaptureErrorKind::Other));
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let reservation = self
-            .gate
-            .reserve_within(END_FINAL_BOUND, &self.clock)
-            .map_err(|Refused| not_started())?;
-        let mut policy = self.backend.policy(device, request.when_gone);
-        let hook = policy.timeout_hook(Arc::clone(&self.clock));
-        let (publisher, receivers) = hand_off(request.output_size, request.consumers, Some(hook))?;
-        policy.attach(Counts::of(&publisher));
-        let Begun {
-            mut live,
-            mut sender,
-            waker,
-            guard,
-            value,
-        } = begin_child(
-            &*self.backend,
-            &self.clock,
-            reservation,
-            id,
-            request.output_size,
-        )
-        .map_err(|_| not_started())?;
-        live.index = 1;
-        if !ask_to_open(
-            &mut sender,
-            value,
-            device,
-            (request.output_size, request.fps),
-        ) {
-            return Err(not_started());
-        }
-        let mut limiter = Limiter::default();
-        self.await_first(&mut live, &mut *policy, &mut limiter, request.output_size)?;
-        let region = Arc::clone(&live.region);
-        let shared = Arc::new(Shared::new(State {
-            closing: false,
-            asked: false,
-            sender: Some(sender),
-            waker: Some(waker),
-            watches: vec![Arc::clone(&live.child)],
-            child_index: live.index,
-            region: Some(region),
-            policy,
-        }));
-        let thread = ReaderThread::new(
-            Arc::clone(&shared),
-            Arc::clone(&self.gate),
-            id,
-            Arc::clone(&self.backend),
-            Arc::clone(&self.listing),
-            Arc::clone(&self.clock),
-            self.ready_bound,
-            (request.output_size, request.fps),
-            publisher,
-            live,
-            limiter,
-        )
-        .spawn()
-        .map_err(|_| capture_error(CaptureErrorKind::Other))?;
-        guard.disarm();
-        let camera = ProcessCamera {
-            shared,
-            gate: Arc::clone(&self.gate),
-            id,
-            size: request.output_size,
-            thread: Some(thread),
-        };
-        Ok((camera, receivers))
     }
 
     fn access_status(&self) -> Access {
@@ -208,6 +148,80 @@ fn not_started() -> StageError {
 }
 
 impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
+    /// `open` up to the reader thread, which is returned unstarted with a
+    /// camera that has none yet: the child said `Opened`, and the camera's
+    /// state holds it (so its guard is let go here). `open` starts the
+    /// thread; a test runs its turns on its own thread instead.
+    pub(crate) fn open_unstarted(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+    ) -> Result<Unstarted<B, L>, StageError> {
+        if device_chunks(device).is_none() {
+            return Err(capture_error(CaptureErrorKind::NotFound));
+        }
+        if words_for(request.output_size).is_none() {
+            return Err(capture_error(CaptureErrorKind::Other));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let reservation = self
+            .gate
+            .reserve_within(END_FINAL_BOUND, &self.clock)
+            .map_err(|Refused| not_started())?;
+        let mut policy = self.backend.policy(device, request.when_gone);
+        let hook = policy.timeout_hook(Arc::clone(&self.clock));
+        let (publisher, receivers) = hand_off(request.output_size, request.consumers, Some(hook))?;
+        policy.attach(Counts::of(&publisher));
+        let asking = (request.output_size, request.fps);
+        let begun = begin_child(&*self.backend, &self.clock, reservation, id, asking.0)
+            .map_err(|_| not_started())?;
+        let Begun {
+            mut live,
+            mut sender,
+            waker,
+            guard,
+            value,
+        } = begun;
+        live.index = 1;
+        if !ask_to_open(&mut sender, value, device, asking) {
+            return Err(not_started());
+        }
+        let mut limiter = Limiter::default();
+        self.await_first(&mut live, &mut *policy, &mut limiter, asking.0)?;
+        let shared = Arc::new(Shared::new(State {
+            closing: false,
+            asked: false,
+            sender: Some(sender),
+            waker: Some(waker),
+            watches: vec![Arc::clone(&live.child)],
+            child_index: live.index,
+            region: Some(Arc::clone(&live.region)),
+            policy,
+        }));
+        guard.disarm();
+        let reader = ReaderThread::new(
+            Arc::clone(&shared),
+            Arc::clone(&self.gate),
+            id,
+            Arc::clone(&self.backend),
+            Arc::clone(&self.listing),
+            Arc::clone(&self.clock),
+            self.ready_bound,
+            asking,
+            publisher,
+            live,
+            limiter,
+        );
+        let camera = ProcessCamera {
+            shared,
+            gate: Arc::clone(&self.gate),
+            id,
+            size: asking.0,
+            thread: None,
+        };
+        Ok((camera, reader, receivers))
+    }
+
     /// Waits for the first child's answer; on any failure the caller's
     /// guard ends it.
     fn await_first(
@@ -237,7 +251,7 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
     }
 }
 
-/// A camera's state, under its one lock (design 5.3).
+/// A camera's state, under its one lock.
 pub(crate) struct State<B: Backend> {
     /// Set once, by the end or the camera's drop; never cleared.
     pub(crate) closing: bool,
@@ -313,6 +327,11 @@ impl<B: Backend> Shared<B> {
         state.sender.take()
     }
 
+    /// Every child in `watches`, exited or not.
+    fn every_watch(&self) -> Vec<Arc<Watch>> {
+        self.lock().watches.clone()
+    }
+
     /// The children in `watches` that have not exited.
     pub(crate) fn unexited(&self) -> Vec<Arc<Watch>> {
         let state = self.lock();
@@ -357,7 +376,7 @@ fn reopener_of<B: Backend>(shared: &Arc<Shared<B>>, clock: &Clock) -> Reopener {
 /// The counts a process camera reports for its diagnostics.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ProcessCounters {
-    /// The current child's four ring counters (D12), in the order of
+    /// The current child's four ring counters, in the order of
     /// `ring::Counter`; zeros with no child.
     pub ring: [u64; 4],
     /// Frames the host dropped because every pool slot was held.
@@ -373,7 +392,8 @@ pub struct ProcessCamera<B: Backend> {
     gate: Arc<Gate>,
     id: u64,
     size: FrameSize,
-    /// `None` once [`Ends::end`] took it.
+    /// `None` once [`Ends::end`] took it (and for a camera whose reader
+    /// runs on its test's thread).
     thread: Option<JoinHandle<()>>,
 }
 
@@ -428,6 +448,7 @@ impl<B: Backend> Ends for ProcessCamera<B> {
             haste,
             terminating: false,
             terminated_any: false,
+            seen: Vec::new(),
         })
     }
 }
@@ -454,7 +475,7 @@ impl<B: Backend> std::fmt::Debug for ProcessCamera<B> {
     }
 }
 
-/// An end under way (design 5.6). `Ended` only once the reader thread has
+/// An end under way. `Ended` only once the reader thread has
 /// finished (so no child can be started any more) and every child it
 /// started has exited.
 struct ProcessEnding<B: Backend> {
@@ -469,6 +490,11 @@ struct ProcessEnding<B: Backend> {
     terminating: bool,
     /// A child was alive when the terminating phase looked.
     terminated_any: bool,
+    /// Every child this ending has seen, alive or in the camera's state:
+    /// one the reader thread or a guard terminated during the end (and
+    /// that exited before a look found it alive) still makes the end
+    /// `Terminated`.
+    seen: Vec<Arc<Watch>>,
 }
 
 impl<B: Backend> ProcessEnding<B> {
@@ -492,6 +518,11 @@ impl<B: Backend> Ending for ProcessEnding<B> {
         // by the thread not being done.
         let thread_done = self.thread_done();
         let alive = alive_of(&self.shared, &self.gate, self.id);
+        for watch in alive.iter().chain(&self.shared.every_watch()) {
+            if !self.seen.iter().any(|known| Arc::ptr_eq(known, watch)) {
+                self.seen.push(Arc::clone(watch));
+            }
+        }
         let since = now.saturating_duration_since(self.started);
         if self.haste == Haste::Leaving || since >= END_ASK_BOUND {
             self.terminating = true;
@@ -503,7 +534,8 @@ impl<B: Backend> Ending for ProcessEnding<B> {
             }
         }
         if thread_done && alive.is_empty() {
-            let how = if self.terminated_any {
+            let terminated = self.seen.iter().any(|watch| watch.was_terminated());
+            let how = if self.terminated_any || terminated {
                 How::Terminated
             } else {
                 How::ByItself
@@ -521,6 +553,9 @@ impl<B: Backend> Ending for ProcessEnding<B> {
         }
     }
 }
+
+/// A camera opened with its reader thread not started, and its receivers.
+pub(crate) type Unstarted<B, L> = (ProcessCamera<B>, ReaderThread<B, L>, Vec<FrameReceiver>);
 
 /// The size and rate every child of a camera is asked for.
 pub(crate) type Asking = (FrameSize, NonZeroU32);

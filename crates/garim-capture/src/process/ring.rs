@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The frame ring the capture process writes and the host reads: three
 //! slots under sequence locks in memory both processes map, seen by both
-//! only as `&[AtomicU64]` (ADR-0032; D3, D8, D9, D12).
+//! only as `&[AtomicU64]` (ADR-0032).
 //!
 //! Layout, in words: a header of 8 (`MAGIC` "GARIMCP1", `VERSION` 1, the
 //! start's value, `width | height << 32`, `stride | slot_words << 32`,
@@ -10,7 +10,7 @@
 //! epoch, frame bytes) and `slot_words` pixel words. The n-th publication
 //! uses slot `(n - 1) % 3`, and both `published` and that slot's even
 //! sequence are `2n` (0: nothing published, which is what an all-zero
-//! region reads as, D9).
+//! region reads as: a backend makes each region fresh and zero-filled).
 //!
 //! The writer follows `garim-vcam/src/windows/writer.rs` call for call; the
 //! reader is crossbeam-utils' `seq_lock.rs` reader with a cross-check of the
@@ -42,7 +42,7 @@ const AT_SLOTS: usize = 12;
 const SLOT_HEADER_WORDS: usize = 4;
 const SLOT_COUNT: u64 = 3;
 
-/// One of the four counters the child keeps beside the ring (D12); the
+/// One of the four counters the child keeps beside the ring; the
 /// host reads them for the camera's diagnostics.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Counter {
@@ -144,9 +144,18 @@ pub(crate) fn init(words: &[AtomicU64], size: FrameSize, start_value: u64) {
 
 /// The start's value a region's header carries, for a test that writes
 /// the ring as its child would.
-#[cfg(test)]
-pub(crate) fn start_value_of(words: &[AtomicU64]) -> Option<u64> {
+#[cfg(any(test, feature = "fake"))]
+pub(crate) fn start_value(words: &[AtomicU64]) -> Option<u64> {
     words.get(AT_START).map(|word| word.load(Ordering::SeqCst))
+}
+
+/// The index of publication `n`'s slot's frame-length word, for a test
+/// that writes what no child writes.
+#[cfg(test)]
+pub(crate) fn slot_length_word(size: FrameSize, n: u64) -> Option<usize> {
+    let layout = Layout::new(size)?;
+    let index = usize::try_from(n.checked_sub(1)? % SLOT_COUNT).ok()?;
+    Some(AT_SLOTS + index * (SLOT_HEADER_WORDS + layout.slot_words) + 3)
 }
 
 /// Stores `bytes` into `words`, eight bytes a word in the machine's order,
@@ -192,7 +201,7 @@ pub(crate) struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     /// The writer of a region whose header the host wrote for `size` and
-    /// `start_value` (D8). `None` when the header says anything else, the
+    /// `start_value`. `None` when the header says anything else, the
     /// region is shorter than the ring, or no ring holds `size`: the child
     /// refuses such a region.
     pub(crate) fn new(
@@ -236,7 +245,7 @@ impl<'a> Writer<'a> {
     /// [`Writer::publish`], running `before_even` after the slot's words
     /// are stored and before its even sequence number: the tests' seam, a
     /// no-op in the product. Also under `helper`, so a lane's helper child
-    /// can be stopped inside a publish (D18).
+    /// can be stopped inside a publish.
     #[cfg(any(test, feature = "fake", feature = "helper"))]
     pub(crate) fn publish_with(
         &mut self,
@@ -382,12 +391,20 @@ impl<'a> Reader<'a> {
     }
 
     /// Judges the newest publication after `last_n`, the last one the host
-    /// kept, captured at `last_time` (zero before the first). A time later
-    /// than `now` (the host's clock) or before `last_time`, a frame length
+    /// kept, captured at `last_time` (zero before the first). The host's
+    /// clock is read through `now` only once the slot's even sequence has
+    /// been seen twice, so a frame stamped and published after the host
+    /// began its look is not taken as one from the future. A time later
+    /// than that reading or before `last_time`, a frame length
     /// other than the host's own, an odd or backward `published`, or a
     /// region too short for the slot is `Malformed`; a slot that changes
     /// under the read is `Torn`.
-    pub(crate) fn peek(&self, last_n: u64, last_time: CaptureTime, now: CaptureTime) -> Peek {
+    pub(crate) fn peek(
+        &self,
+        last_n: u64,
+        last_time: CaptureTime,
+        now: &dyn Fn() -> CaptureTime,
+    ) -> Peek {
         self.peek_inner(last_n, last_time, now, || {})
     }
 
@@ -398,7 +415,7 @@ impl<'a> Reader<'a> {
         &self,
         last_n: u64,
         last_time: CaptureTime,
-        now: CaptureTime,
+        now: &dyn Fn() -> CaptureTime,
         after_first_check: impl FnOnce(),
     ) -> Peek {
         self.peek_inner(last_n, last_time, now, after_first_check)
@@ -408,7 +425,7 @@ impl<'a> Reader<'a> {
         &self,
         last_n: u64,
         last_time: CaptureTime,
-        now: CaptureTime,
+        now: &dyn Fn() -> CaptureTime,
         after_first_check: impl FnOnce(),
     ) -> Peek {
         let Some(published) = self.words.get(AT_PUBLISHED) else {
@@ -446,7 +463,7 @@ impl<'a> Reader<'a> {
         }
         // Only now is the header known to be the one the child wrote.
         let time = CaptureTime::from_duration(Duration::from_nanos(time));
-        if bytes != self.layout.slot_bytes as u64 || time < last_time || time > now {
+        if bytes != self.layout.slot_bytes as u64 || time < last_time || time > now() {
             return Peek::Malformed;
         }
         Peek::Ready { n, time, epoch }
@@ -612,7 +629,7 @@ mod tests {
         let s = size(4, 2);
         let words = zeroed(s);
         let reader = Reader::new(&words, s).unwrap();
-        assert_eq!(reader.peek(0, at(0), NOW), Peek::Nothing);
+        assert_eq!(reader.peek(0, at(0), &|| NOW), Peek::Nothing);
     }
 
     #[test]
@@ -639,7 +656,7 @@ mod tests {
             let source = picture(s, 1);
             publish(&mut writer, &source, at(40), 9);
             let reader = Reader::new(&words, s).unwrap();
-            assert_eq!(reader.peek(0, at(0), NOW), ready(1, at(40), 9));
+            assert_eq!(reader.peek(0, at(0), &|| NOW), ready(1, at(40), 9));
             let (outcome, out) = copy_out(&reader, s, 1);
             assert_eq!(outcome, CopyOutcome::Copied);
             let (sent, stride) = plane(&source);
@@ -656,7 +673,7 @@ mod tests {
         let mut writer = Writer::new(&words, s, START).unwrap();
         let reader = Reader::new(&words, s).unwrap();
         publish_n(&mut writer, s, 1);
-        assert_eq!(reader.peek(0, at(0), NOW), ready(1, at(1), 0));
+        assert_eq!(reader.peek(0, at(0), &|| NOW), ready(1, at(1), 0));
         // The reader holds publication 1 between its peek and its copy;
         // the writer laps it, and the copy runs while slot 0 is odd for
         // publication 4 (the writer's seam).
@@ -681,7 +698,7 @@ mod tests {
         publish_n(&mut writer, s, 1);
         set(&words, slot_word(s, 0, SEQUENCE), 7);
         let reader = Reader::new(&words, s).unwrap();
-        assert_eq!(reader.peek(0, at(0), NOW), Peek::Torn);
+        assert_eq!(reader.peek(0, at(0), &|| NOW), Peek::Torn);
     }
 
     #[test]
@@ -691,7 +708,7 @@ mod tests {
         let mut writer = Writer::new(&words, s, START).unwrap();
         let reader = Reader::new(&words, s).unwrap();
         publish_n(&mut writer, s, 1);
-        assert_eq!(reader.peek(0, at(0), NOW), ready(1, at(1), 0));
+        assert_eq!(reader.peek(0, at(0), &|| NOW), ready(1, at(1), 0));
         // The first check passes; the writer laps slot 0 before the words
         // are copied; the second check sees it.
         let mut out = FrameBuffer::new(PixelFormat::Bgra8, s).unwrap();
@@ -714,13 +731,13 @@ mod tests {
         // After the first sequence read the writer laps slot 0 with a time
         // past the host's clock, which judged on its own is malformed.
         let late = CaptureTime::from_duration(NOW.as_duration() + Duration::from_millis(1));
-        let peek = reader.peek_with(0, at(0), NOW, || {
+        let peek = reader.peek_with(0, at(0), &|| NOW, || {
             publish_n(&mut writer, s, 2);
             publish_n(&mut writer, s, 3);
             publish(&mut writer, &picture(s, 4), late, 2);
         });
         assert_eq!(peek, Peek::Torn);
-        assert_eq!(reader.peek(0, at(0), NOW), Peek::Malformed);
+        assert_eq!(reader.peek(0, at(0), &|| NOW), Peek::Malformed);
     }
 
     #[test]
@@ -730,12 +747,12 @@ mod tests {
         let mut writer = Writer::new(&words, s, START).unwrap();
         let reader = Reader::new(&words, s).unwrap();
         publish_n(&mut writer, s, 1);
-        assert_eq!(reader.peek(0, at(0), NOW), ready(1, at(1), 0));
+        assert_eq!(reader.peek(0, at(0), &|| NOW), ready(1, at(1), 0));
         for n in 2..=4 {
             publish_n(&mut writer, s, n);
         }
         assert_eq!(copy_out(&reader, s, 1).0, CopyOutcome::Torn);
-        assert_eq!(reader.peek(0, at(0), NOW), ready(4, at(4), 2));
+        assert_eq!(reader.peek(0, at(0), &|| NOW), ready(4, at(4), 2));
         let (outcome, out) = copy_out(&reader, s, 4);
         assert_eq!(outcome, CopyOutcome::Copied);
         assert_eq!(plane(&out), plane(&picture(s, 4)));
@@ -748,7 +765,7 @@ mod tests {
         let mut writer = Writer::new(&words, s, START).unwrap();
         let reader = Reader::new(&words, s).unwrap();
         publish_n(&mut writer, s, 1);
-        assert_eq!(reader.peek(0, at(0), NOW), ready(1, at(1), 0));
+        assert_eq!(reader.peek(0, at(0), &|| NOW), ready(1, at(1), 0));
         publish_n(&mut writer, s, 2);
         publish_n(&mut writer, s, 3);
         // The writer died inside publication 4: slot 0 odd and half
@@ -759,12 +776,12 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(copy_out(&reader, s, 1).0, CopyOutcome::Torn);
         }
-        assert_eq!(reader.peek(0, at(0), NOW), ready(3, at(3), 1));
+        assert_eq!(reader.peek(0, at(0), &|| NOW), ready(3, at(3), 1));
         let (outcome, out) = copy_out(&reader, s, 3);
         assert_eq!(outcome, CopyOutcome::Copied);
         assert_eq!(plane(&out), plane(&picture(s, 3)));
         for _ in 0..3 {
-            assert_eq!(reader.peek(3, at(3), NOW), Peek::Nothing);
+            assert_eq!(reader.peek(3, at(3), &|| NOW), Peek::Nothing);
         }
     }
 
@@ -780,14 +797,14 @@ mod tests {
         assert_eq!(word(&words, field), bytes);
         for wrong in [0, bytes - 8, bytes + 8, u64::MAX] {
             set(&words, field, wrong);
-            assert_eq!(reader.peek(0, at(0), NOW), Peek::Malformed, "{wrong}");
+            assert_eq!(reader.peek(0, at(0), &|| NOW), Peek::Malformed, "{wrong}");
         }
         set(&words, field, bytes);
         // The region's own header claiming a larger frame is not read:
         // the host copies its own size's words and nothing beyond them.
         set(&words, HEADER_SIZE, 64 | 64 << 32);
         set(&words, HEADER_STRIDE, 256 | 2048 << 32);
-        assert_eq!(reader.peek(0, at(0), NOW), ready(1, at(1), 0));
+        assert_eq!(reader.peek(0, at(0), &|| NOW), ready(1, at(1), 0));
         let (outcome, out) = copy_out(&reader, s, 1);
         assert_eq!(outcome, CopyOutcome::Copied);
         assert_eq!(plane(&out), plane(&picture(s, 1)));
@@ -802,7 +819,7 @@ mod tests {
             let mut writer = Writer::new(&words, s, START).unwrap();
             publish(&mut writer, &picture(s, 1), time, 0);
             let reader = Reader::new(&words, s).unwrap();
-            assert_eq!(reader.peek(0, at(0), NOW), expected);
+            assert_eq!(reader.peek(0, at(0), &|| NOW), expected);
         }
         // The host kept publication 1 at 20 ms; the next may not be older.
         for (millis, expected) in [(19, Peek::Malformed), (20, ready(2, at(20), 0))] {
@@ -811,7 +828,7 @@ mod tests {
             publish(&mut writer, &picture(s, 1), at(20), 0);
             publish(&mut writer, &picture(s, 2), at(millis), 0);
             let reader = Reader::new(&words, s).unwrap();
-            assert_eq!(reader.peek(1, at(20), NOW), expected);
+            assert_eq!(reader.peek(1, at(20), &|| NOW), expected);
         }
     }
 
@@ -831,7 +848,7 @@ mod tests {
                 .map(|w| AtomicU64::new(w.load(SeqCst)))
                 .collect();
             let reader = Reader::new(&short, s).unwrap();
-            assert_eq!(reader.peek(0, at(0), NOW), Peek::Malformed, "{len}");
+            assert_eq!(reader.peek(0, at(0), &|| NOW), Peek::Malformed, "{len}");
             assert_eq!(copy_out(&reader, s, 3).0, CopyOutcome::Torn, "{len}");
         }
     }
@@ -887,7 +904,7 @@ mod tests {
         assert!(!writer.publish(&frame, 0, || {}));
         assert_eq!(word(&words, PUBLISHED), 0);
         let reader = Reader::new(&words, s).unwrap();
-        assert_eq!(reader.peek(0, at(0), NOW), Peek::Nothing);
+        assert_eq!(reader.peek(0, at(0), &|| NOW), Peek::Nothing);
     }
 
     #[test]
@@ -960,7 +977,7 @@ mod tests {
         inside_copy: impl FnOnce(),
     ) {
         let s = property_size();
-        match reader.peek_with(kept.n, kept.time, NOW, inside_peek) {
+        match reader.peek_with(kept.n, kept.time, &|| NOW, inside_peek) {
             Peek::Nothing | Peek::Torn => {}
             Peek::Malformed => panic!("a correct writer was read as malformed"),
             Peek::Ready { n, time, epoch } => {

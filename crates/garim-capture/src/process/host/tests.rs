@@ -24,7 +24,7 @@ use crate::process::fake::{
 };
 use crate::process::policy::{Answer, LookUp};
 use crate::process::records::{ChildState, Record};
-use crate::process::ring::{Writer, start_value_of};
+use crate::process::ring::{Writer, start_value};
 use crate::process::seams::{Exited, Notify};
 
 const LONG: Duration = Duration::from_secs(3600);
@@ -149,7 +149,7 @@ fn silence(receivers: &mut [FrameReceiver]) -> CaptureErrorKind {
 /// stamped `time`; `notify` says whether the frame signal is given.
 fn write_frame(child: &FakeChild, n_before: u64, time: CaptureTime, notify: bool) {
     let words = child.region.words();
-    let mut writer = Writer::new(words, size(), start_value_of(words).unwrap()).unwrap();
+    let mut writer = Writer::new(words, size(), start_value(words).unwrap()).unwrap();
     let picture = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
     let frame = picture.frame(garim_core::CaptureGeneration::next(), 0, time);
     for _ in 0..n_before {
@@ -278,7 +278,7 @@ fn a_frame_signal_and_a_frame_record_are_taken_the_same() {
     // macOS' form: a `FramePublished` record on the channel, no signal.
     rig.clock.advance(Duration::from_millis(1));
     let words = child.region.words();
-    let mut writer = Writer::new(words, size(), start_value_of(words).unwrap()).unwrap();
+    let mut writer = Writer::new(words, size(), start_value(words).unwrap()).unwrap();
     let picture = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
     let frame = picture.frame(garim_core::CaptureGeneration::next(), 0, rig.clock.now());
     assert!(writer.publish(&frame, 1, || {}));
@@ -288,6 +288,56 @@ fn a_frame_signal_and_a_frame_record_are_taken_the_same() {
         crate::process::seams::Put::Done
     );
     assert!(next(&mut receivers).is_ok());
+    rig.finish(camera);
+}
+
+/// Acts as a child that never opened its camera: once the host waits
+/// for `Opened`, a frame is published with its signal, which the host's
+/// wake (reporting frames before records) gives the open's wait; only
+/// then is `Opened` sent.
+fn frame_during_the_open_wait(rig: &Rig, n: usize) {
+    let child = rig.backend.child(n);
+    child.system.wait_opens(1);
+    child.host.wait_waits(1);
+    let given = child.host.given();
+    write_frame(&child, 0, rig.clock.now(), true);
+    while child.host.given() == given {
+        thread::yield_now();
+    }
+    assert_eq!(
+        child.send(&Record::Opened { size: size() }),
+        crate::process::seams::Put::Done
+    );
+}
+
+/// A frame signal the open's wait took is not lost: the frame is handed on
+/// (the child signals no second time while its first is not looked at).
+/// Hangs on a reader that waits for the next signal first.
+#[test]
+fn a_frame_signal_taken_during_the_open_wait_is_not_lost() {
+    // The first open.
+    let rig = Rig::new();
+    rig.backend.frames_before_records();
+    rig.backend.script([Script::NeverOpens]);
+    thread::scope(|scope| {
+        let opening = scope.spawn(|| rig.open());
+        frame_during_the_open_wait(&rig, 0);
+        let (camera, mut receivers) = opening.join().unwrap();
+        assert!(next(&mut receivers).is_ok());
+        rig.finish(camera);
+    });
+    // A reopen's.
+    let rig = Rig::new();
+    rig.backend.frames_before_records();
+    rig.backend.script([Script::Opens, Script::NeverOpens]);
+    let (camera, mut receivers) = rig.open();
+    rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
+    frame_during_the_open_wait(&rig, 1);
+    rig.backend
+        .book()
+        .wait_count(&Call::Answered(Answer::Opened), 1);
+    let first = next(&mut receivers);
+    assert!(first.is_ok() || next(&mut receivers).is_ok());
     rig.finish(camera);
 }
 
@@ -420,8 +470,20 @@ fn state_and_log_records_reach_the_policy_and_the_limiter() {
 #[test]
 fn records_drained_per_wake_are_bounded_and_the_rest_are_taken_without_a_new_wake() {
     let rig = Rig::new();
+    // The reader first looks without waiting; the burst comes once it has
+    // entered a wait (counted on its own thread, not the open's).
+    let entered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counting = Arc::clone(&entered);
+    rig.backend.on_next_wake_entry(Box::new(move || {
+        if thread::current().name() == Some("garim-capture-ring") {
+            counting.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
     let (camera, _receivers) = rig.open();
     let child = rig.backend.child(0);
+    while entered.load(Ordering::SeqCst) == 0 {
+        thread::yield_now();
+    }
     let given = child.host.given();
     let mut burst = Vec::new();
     for n in 0..40 {
@@ -932,6 +994,192 @@ fn closing_is_never_cleared() {
     rig.backend.join_children();
 }
 
+/// An end while a reopen waits for its new child: the reader thread gives
+/// the child up by terminating it, so the end says `Terminated`.
+#[test]
+fn an_end_during_a_reopens_wait_is_ended_by_terminating() {
+    let rig = Rig::new();
+    rig.backend.script([Script::Opens, Script::NeverOpens]);
+    let (camera, _receivers) = rig.open();
+    rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
+    rig.backend.child(1).system.wait_opens(1);
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
+    assert_eq!(ended(&mut *ending, start), How::Terminated);
+    rig.backend.join_children();
+}
+
+/// The places of a reopen the fakes can hold that `an_end_at_each_step…`
+/// does not: before step a (the turn's listing check holds it), at step c
+/// (the old child outlives its bound as the end comes), and between asking
+/// the new child to open and the second look at `closing` (the host's
+/// sends are held). Nothing starts after the end, and it ends.
+#[test]
+fn an_end_at_steps_a_and_c_and_inside_the_ask_starts_nothing_after() {
+    for step in ['a', 'c', 'w'] {
+        let rig = Rig::new();
+        match step {
+            'c' => rig.backend.script([Script::Ignores]),
+            'w' => rig.backend.script([Script::Opens, Script::NeverOpens]),
+            _ => {}
+        }
+        let (camera, mut receivers) = rig.open();
+        let shared = Arc::clone(&camera.shared);
+        let book = rig.backend.book();
+        match step {
+            'a' => {
+                rig.listing.hold();
+                assert_eq!(silence(&mut receivers), CaptureErrorKind::Timeout);
+            }
+            'w' => rig.backend.hold_sends(),
+            _ => {}
+        }
+        rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
+        match step {
+            'a' => rig.listing.wait_entered(1),
+            'c' => {
+                book.wait_count(&Call::Acted, 1);
+                let child = rig.backend.child(0);
+                while !child.process.is_waited() {
+                    thread::yield_now();
+                }
+            }
+            _ => rig.backend.child(1).to_child.wait_puts(1),
+        }
+        let starts = rig.backend.starts();
+        let start = Instant::now();
+        let mut ending = Box::new(camera).end(Haste::Ordinary, start);
+        if step == 'c' {
+            rig.clock.advance(END_FINAL_BOUND);
+        }
+        rig.listing.release();
+        for child in rig.backend.children() {
+            child.to_child.release_puts();
+        }
+        let late = start + END_ASK_BOUND;
+        for child in rig.backend.children() {
+            child.release();
+        }
+        assert!(
+            matches!(settled_ended(&mut *ending, late), EndState::Ended(_)),
+            "step {step}"
+        );
+        assert_eq!(rig.backend.starts(), starts, "step {step}");
+        if step == 'a' {
+            assert!(!book.calls().contains(&Call::Acted), "step {step}");
+        }
+        if step == 'w' {
+            assert!(rig.backend.child(1).process.terminated() >= 1);
+        }
+        assert!(shared.lock().closing, "step {step}");
+        wait_finished(&shared);
+        rig.backend.join_children();
+    }
+}
+
+/// A child that rewrites a slot's length under a frame: the stream fails
+/// at once (no wait for the receivers' timeout) and the child is ended.
+#[test]
+fn a_child_that_corrupts_a_slot_header_mid_stream_fails_the_stream_at_once() {
+    let rig = Rig::new();
+    let (camera, mut receivers) = rig.open();
+    let child = rig.backend.child(0);
+    rig.deliver(0);
+    assert!(next(&mut receivers).is_ok());
+    // The next publication's slot, its length word, written as no child
+    // writes it, then published with its signal.
+    let words = child.region.words();
+    let mut writer = Writer::new(words, size(), start_value(words).unwrap()).unwrap();
+    let picture = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let frame = picture.frame(garim_core::CaptureGeneration::next(), 0, rig.clock.now());
+    let mut signal = child.notify.clone();
+    let slot_length = crate::process::ring::slot_length_word(size(), 2).unwrap();
+    assert!(writer.publish_with(
+        &frame,
+        1,
+        || signal.frame(),
+        || words[slot_length].store(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    assert_eq!(
+        kind(next(&mut receivers).unwrap_err()),
+        CaptureErrorKind::Other
+    );
+    assert_eq!(child.process.wait_code(), FAKE_TERMINATED);
+    rig.finish(camera);
+}
+
+/// macOS' look-up: the device gone, the system's default (not the first
+/// listed) opens.
+#[test]
+fn the_device_gone_opens_the_systems_default_not_the_first_listed() {
+    let rig = Rig::new();
+    let (camera, _receivers) = rig.open_with(WhenGone::OpenDefault).unwrap();
+    let book = rig.backend.book();
+    book.use_the_default();
+    let (first, default) = (
+        DeviceId(String::from("first")),
+        DeviceId(String::from("default")),
+    );
+    rig.listing.set(Ok([&first, &default]
+        .map(|id| crate::capture::Device {
+            id: id.clone(),
+            name: id.0.clone(),
+        })
+        .to_vec()));
+    rig.listing.set_default(Ok(Some(default.clone())));
+    rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
+    book.wait_count(&Call::Answered(Answer::Opened), 1);
+    assert!(
+        book.calls()
+            .contains(&Call::DeviceRule(LookUp::TheDeviceOrDefault))
+    );
+    assert!(book.calls().contains(&Call::Reopened(default.clone())));
+    assert_eq!(rig.backend.child(1).system.opened_device(), Some(default));
+    rig.finish(camera);
+}
+
+/// A default the listing just read does not hold, or none, is no device;
+/// a default that cannot be read is a failed listing.
+#[test]
+fn a_default_not_listed_is_no_device_and_a_failed_one_is_a_failed_listing() {
+    let failed = StageError::capture(CaptureErrorKind::Other);
+    for (default, answer) in [
+        (
+            Ok(Some(DeviceId(String::from("elsewhere")))),
+            Answer::NoDevice,
+        ),
+        (Ok(None), Answer::NoDevice),
+        (Err(failed), Answer::ListingFailed),
+    ] {
+        let rig = Rig::new();
+        let (camera, _receivers) = rig.open_with(WhenGone::OpenDefault).unwrap();
+        let book = rig.backend.book();
+        book.use_the_default();
+        rig.listing.set(Ok(vec![crate::capture::Device {
+            id: DeviceId(String::from("another")),
+            name: String::from("another"),
+        }]));
+        rig.listing.set_default(default);
+        rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
+        book.wait_count(&Call::Answered(answer), 1);
+        assert_eq!(rig.backend.starts(), 1, "{answer:?}");
+        rig.finish(camera);
+    }
+}
+
+/// The limiter's choice: a code no one knows is logged as the code alone,
+/// without the child's three numbers; a known code with them.
+#[test]
+fn an_unknown_log_code_is_logged_without_its_numbers() {
+    let rig = Rig::new();
+    let numbers = [7, 8, 9];
+    let unknown = super::super::reader::logged(&rig.backend, 0x0200, numbers);
+    assert_eq!(unknown.numbers, None);
+    let known = super::super::reader::logged(&rig.backend, FAKE_LOG_CODE, numbers);
+    assert_eq!(known.numbers, Some(numbers));
+    assert_eq!(known.words, "the fake backend's line");
+}
+
 // ---- Reopen ---------------------------------------------------------------
 
 #[test]
@@ -1088,7 +1336,7 @@ fn two_children_never_share_a_generation() {
             &mut cursor,
             &mut key,
             child,
-            at,
+            &|| at,
         );
         assert_eq!(taken, super::super::reader::Taken::Handed);
         generations.push(
@@ -1100,6 +1348,43 @@ fn two_children_never_share_a_generation() {
         );
     }
     assert_ne!(generations[0], generations[1]);
+}
+
+/// The host's take reads its clock, then the child stamps a frame (later
+/// by the clock) and publishes it, then the take looks at the ring: a
+/// correct frame, not one "from the future".
+#[test]
+fn a_frame_stamped_after_the_hosts_clock_read_but_published_before_the_peek_is_ready() {
+    let clock = FakeClock::new(Duration::from_secs(100));
+    let words: Vec<_> = (0..crate::process::ring::words_for(size()).unwrap())
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect();
+    crate::process::ring::init(&words, size(), 9);
+    let mut writer = Writer::new(&words, size(), 9).unwrap();
+    let (mut publisher, mut receivers) =
+        crate::handoff::hand_off(size(), NonZeroU8::MIN, None).unwrap();
+    let reader = Reader::new(&words, size()).unwrap();
+    let mut cursor = super::super::reader::Cursor {
+        n: 0,
+        time: CaptureTime::from_duration(Duration::ZERO),
+    };
+    let mut key = None;
+    // A take that began here and read its clock now would judge the
+    // frame below from the future; the look reads it after the publish.
+    clock.advance(Duration::from_millis(1));
+    let picture = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let frame = picture.frame(garim_core::CaptureGeneration::next(), 0, clock.now());
+    assert!(writer.publish(&frame, 1, || {}));
+    let taken = super::super::reader::take_frame(
+        &reader,
+        &mut publisher,
+        &mut cursor,
+        &mut key,
+        1,
+        &|| clock.now(),
+    );
+    assert_eq!(taken, super::super::reader::Taken::Handed);
+    assert!(receivers[0].next_frame(Duration::ZERO).is_ok());
 }
 
 /// The publications the writer has made so far (`published / 2`).
@@ -1207,13 +1492,14 @@ fn each_of_the_seven_answers_reaches_the_policy() {
             rig.clock.advance(END_FINAL_BOUND);
         }
         book.wait_count(&Call::Answered(answer), 1);
+        // Counted once the reader thread has returned: no late second one.
+        rig.finish(camera);
         let answers = book
             .calls()
             .into_iter()
             .filter(|c| matches!(c, Call::Answered(_)))
             .count();
         assert_eq!(answers, 1, "{answer:?}");
-        rig.finish(camera);
     }
 }
 

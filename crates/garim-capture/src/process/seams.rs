@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The seams between the neutral half of the capture process and a
-//! system's backend (ADR-0032; D3, D3a): the shared memory, the channel's
+//! system's backend (ADR-0032): the shared memory, the channel's
 //! two halves, the wake, the frame signal and the child seen from the
 //! host. A backend fills them with what its system can wait on; the
 //! neutral loops in `child` (and the host's, later) use nothing else.
@@ -20,7 +20,7 @@ use super::policy::ReopenPolicy;
 use crate::capture::{DeviceId, WhenGone};
 
 /// The capture clock the host reads: `capture_now` in the product, a
-/// hand-moved one in tests (D11). The reopen policy's rules, the ready
+/// hand-moved one in tests. The reopen policy's rules, the ready
 /// bound and the ring's time check are all counted on it.
 pub type Clock = Arc<dyn Fn() -> CaptureTime + Send + Sync>;
 
@@ -28,7 +28,7 @@ pub type Clock = Arc<dyn Fn() -> CaptureTime + Send + Sync>;
 pub trait Region: Send + Sync + 'static {
     /// The ring's words: a sub-slice the backend designates in its mapping,
     /// 8-byte aligned, exactly `ring::words_for(size)` long, zero-filled at
-    /// the start (D9).
+    /// the start.
     fn words(&self) -> &[AtomicU64];
 }
 
@@ -45,11 +45,11 @@ pub enum Put {
 }
 
 /// The channel's end: the peer dropped its sender or its process ended
-/// (D3).
+///.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PeerGone;
 
-/// The sending half of a channel. Dropping it is the ASK to the peer (D3).
+/// The sending half of a channel. Dropping it is the ASK to the peer.
 pub trait Sender: Send + 'static {
     /// Writes all of `record` or none, never blocks, and is the only
     /// writer of its stream, so records never interleave.
@@ -60,7 +60,7 @@ pub trait Sender: Send + 'static {
 pub trait Receiver: Send + 'static {
     /// Copies the bytes that are there into the start of `into` and says
     /// how many; never blocks; `Ok(0)` when nothing is there; `Err` at the
-    /// channel's end (D3), once the bytes before it were taken.
+    /// channel's end, once the bytes before it were taken.
     fn take(&mut self, into: &mut [u8]) -> Result<usize, PeerGone>;
 }
 
@@ -82,7 +82,7 @@ pub enum Woke {
 /// Waits, without polling, for the first of: a record, a frame signal, a
 /// local ask, the peer's end, the timeout.
 ///
-/// Contract (D3a): an ask is sticky: one made before `wait` is entered, or
+/// Contract: an ask is sticky: one made before `wait` is entered, or
 /// during it, makes that `wait` return [`Woke::Asked`] once; an ask on a
 /// [`Waker`] whose `Wake` was dropped does nothing.
 pub trait Wake: Send + 'static {
@@ -160,10 +160,10 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<Started<Self>, StartError>;
 
     /// The reopen policy for one camera, made by the host's `open` with
-    /// the request's device and `WhenGone` (D17).
+    /// the request's device and `WhenGone`.
     fn policy(&self, device: &DeviceId, when_gone: WhenGone) -> Box<dyn ReopenPolicy>;
 
-    /// The fixed words of a log code the backend owns (0x0100 and above,
-    /// D20); `None` for a code it does not know.
+    /// The fixed words of a log code the backend owns (0x0100 and above;
+    /// the neutral half's are below); `None` for a code it does not know.
     fn log_line(&self, code: u16) -> Option<&'static str>;
 }

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The capture process's own loops (ADR-0032; design section 4, D5, D8,
-//! D10): a channel thread that reads the host's records and ends the
+//! The capture process's own loops (ADR-0032): a channel thread that reads the host's records and ends the
 //! process at the channel's end, and the camera thread that opens the
 //! camera the host asked for and copies its frames into the ring.
 //!
-//! Exit codes (D10): 1 the channel ended or failed (asked, or the host is
+//! Exit codes: 1 the channel ended or failed (asked, or the host is
 //! gone: the child does not tell them apart); 2 refused (not hardened, a
 //! region without the start's value or of another size, a record the host
 //! never sends); 3 a panic caught; 4 a camera error reported mid-stream.
@@ -14,7 +13,7 @@
 //! `put` never blocks, so the lock is held for one bounded copy. A full
 //! channel drops a `Log` and counts it (the count rides in the next `Log`
 //! that fits, under [`LOG_DROPPED`]); a full channel on any other record,
-//! or a peer that is gone, ends the child (D5). The child's `tracing` is
+//! or a peer that is gone, ends the child. The child's `tracing` is
 //! not set up; it logs only through `Log` records.
 //!
 //! After the camera is open, the frame path allocates nothing: a frame is
@@ -46,8 +45,8 @@ pub(crate) const EXIT_PANICKED: u8 = 3;
 pub(crate) const EXIT_CAMERA_FAILED: u8 = 4;
 
 /// The neutral half's log code for `Log` records a full channel dropped;
-/// its first number is how many (D20: the neutral half owns codes below
-/// 0x0100).
+/// its first number is how many (the neutral half owns codes below
+/// 0x0100, a backend those above).
 pub(crate) const LOG_DROPPED: u16 = 0x0001;
 
 /// How long one wait of the channel thread lasts before it looks again;
@@ -57,7 +56,7 @@ const CHANNEL_WAIT: Duration = Duration::from_secs(1);
 const FRAME_WAIT: Duration = Duration::from_secs(1);
 
 /// How the child's process ends: the backend's exit, which makes no error
-/// report and runs no tidy stop (D10); the fake's ends only its thread.
+/// report and runs no tidy stop; the fake's ends only its thread.
 pub(crate) type Exit = Arc<dyn Fn(u8) -> ! + Send + Sync>;
 
 /// The child's one sender, shared by everything that sends.
@@ -130,7 +129,7 @@ impl<R: Region, S: Sender, Rx: Receiver, W: Wake, N: Notify> ChildSide<R, S, Rx,
 
 /// Sends the camera's state to the host; for a backend's own threads,
 /// never a frame callback's path. A full channel or a host that is gone
-/// ends the child (D5).
+/// ends the child.
 #[derive(Clone)]
 pub(crate) struct StateSink {
     sender: SharedSender,
@@ -146,7 +145,7 @@ impl StateSink {
     }
 }
 
-/// Sends log lines to the host as fixed codes with numbers (D20).
+/// Sends log lines to the host as fixed codes with numbers.
 #[derive(Clone)]
 pub(crate) struct Logger {
     sender: SharedSender,
@@ -286,7 +285,7 @@ fn end(cell: &Cell, exit: &Exit, code: u8) -> ! {
 }
 
 /// The channel thread's body: reads records until the channel ends, which
-/// exits the process at once (D10). A panic exits with 3.
+/// exits the process at once. A panic exits with 3.
 fn channel_thread(mut receiver: impl Receiver, mut wake: impl Wake, cell: &Cell, exit: &Exit) {
     let _: Result<(), _> = catch_unwind(AssertUnwindSafe(|| {
         read_requests(&mut receiver, &mut wake, cell, exit)
@@ -385,7 +384,7 @@ impl Camera<'_> {
             Ok(request) => request,
             Err(code) => return code,
         };
-        // D8: the region must carry this start's value and the size asked.
+        // The region must carry this start's value and the size asked.
         let Some(mut writer) = Writer::new(self.region.words(), request.size, request.start_value)
         else {
             return EXIT_REFUSED;
@@ -396,7 +395,7 @@ impl Camera<'_> {
                 output_size: request.size,
                 fps: request.fps,
                 consumers: NonZeroU8::MIN,
-                // The child never reopens: the host decides (D6).
+                // The child never reopens: the host decides.
                 when_gone: WhenGone::NotFound,
             },
         );
@@ -433,7 +432,7 @@ impl Camera<'_> {
     }
 
     /// Tells the host the camera failed mid-stream: 4, or 1 when it could
-    /// not be told (D5).
+    /// not be told.
     fn report(&self, error: StageError) -> u8 {
         match send(
             self.sender,
@@ -778,7 +777,7 @@ mod tests {
             reader.clear_wake_pending();
             child.system.deliver(&picture.picture(), at(millis));
             child.wait_frame();
-            let peek = reader.peek(last.0, last.1, NOW);
+            let peek = reader.peek(last.0, last.1, &|| NOW);
             assert_eq!(
                 peek,
                 Peek::Ready {
@@ -809,7 +808,7 @@ mod tests {
         child.system.deliver(&picture.picture(), at(7));
         child.wait_frame();
         assert_eq!(
-            reader.peek(last.0, last.1, NOW),
+            reader.peek(last.0, last.1, &|| NOW),
             Peek::Ready {
                 n: 3,
                 time: at(7),

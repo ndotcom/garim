@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One child of a `ProcessCapture` at a time (ADR-0032; design 5.1, 5.2):
+//! One child of a `ProcessCapture` at a time (ADR-0032):
 //! the watch every holder of a child shares, the gate that is reserved
 //! before any start, and the guard that ends a started child until it is
 //! recorded.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The records the host and the capture process send each other over their
-//! channel: 64 bytes each, one parser for both directions (ADR-0032, D4).
+//! channel: 64 bytes each, one parser for both directions (ADR-0032).
 //!
 //! Byte 0 is the kind, byte 1 the version (1), byte 2 the payload's
 //! length, and the payload follows, little-endian, in the order its fields
@@ -104,7 +104,7 @@ impl DeviceChunk {
 /// host: the rest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Record {
-    /// The start's value, which the ring's header must carry (D8).
+    /// The start's value, which the ring's header must carry.
     Start {
         /// The value.
         value: u64,
@@ -133,7 +133,7 @@ pub(crate) enum Record {
         /// To what.
         what: ChildState,
     },
-    /// A log line: a fixed code and three numbers (D20).
+    /// A log line: a fixed code and three numbers.
     Log {
         /// The line's code.
         code: u16,

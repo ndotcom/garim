@@ -5,12 +5,12 @@
 
 mod child;
 #[cfg(any(test, feature = "fake", feature = "helper"))]
-mod fake;
+pub(crate) mod fake;
 mod gate;
 pub mod hardening;
-mod host;
+pub(crate) mod host;
 mod policy;
 pub(crate) mod reader;
 pub(crate) mod records;
 pub(crate) mod ring;
-mod seams;
+pub(crate) mod seams;

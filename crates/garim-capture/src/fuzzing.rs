@@ -49,7 +49,7 @@ pub fn ring_take(
         return Take::NoRing;
     };
     let at = |ns| CaptureTime::from_duration(Duration::from_nanos(ns));
-    match reader.peek(last_n, at(last_ns), at(now_ns)) {
+    match reader.peek(last_n, at(last_ns), &|| at(now_ns)) {
         Peek::Nothing => Take::Nothing,
         Peek::Torn => Take::Torn,
         Peek::Malformed => Take::Malformed,

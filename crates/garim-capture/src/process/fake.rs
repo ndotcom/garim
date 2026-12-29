@@ -120,7 +120,7 @@ impl FakeClock {
     }
 }
 
-/// A zero-filled region of words (D9).
+/// A zero-filled region of words.
 pub(crate) struct FakeRegion(Vec<AtomicU64>);
 
 impl FakeRegion {
@@ -154,6 +154,13 @@ struct PipeState {
     waits: u64,
     /// Waits that returned an event (not a timeout): the wakes given.
     given: u64,
+    /// The wake reports a frame signal before waiting records, as a
+    /// backend whose frame event is looked at first would.
+    frame_first: bool,
+    /// A `put` waits until released.
+    puts_held: bool,
+    /// `put`s entered.
+    puts: u64,
 }
 
 impl Pipe {
@@ -197,6 +204,9 @@ pub(crate) fn pipe_on(
             frame: false,
             waits: 0,
             given: 0,
+            frame_first: false,
+            puts_held: false,
+            puts: 0,
         }),
         changed: Condvar::new(),
     });
@@ -223,6 +233,13 @@ pub(crate) struct FakeSender(Arc<Pipe>);
 impl Sender for FakeSender {
     fn put(&mut self, record: &[u8]) -> Put {
         let mut state = self.0.lock();
+        state.puts += 1;
+        self.0.changed.notify_all();
+        let mut state = self
+            .0
+            .changed
+            .wait_while(state, |s| s.puts_held)
+            .unwrap_or_else(PoisonError::into_inner);
         if state.receiver_gone {
             return Put::PeerGone;
         }
@@ -285,6 +302,28 @@ impl Probe {
         self.0.lock().asked
     }
 
+    /// Holds every later `put` on this direction until
+    /// [`Probe::release_puts`].
+    pub(crate) fn hold_puts(&self) {
+        self.0.lock().puts_held = true;
+    }
+
+    /// Lets held and later `put`s go on.
+    pub(crate) fn release_puts(&self) {
+        self.0.change(|state| state.puts_held = false);
+    }
+
+    /// Waits until `count` `put`s were entered on this direction.
+    pub(crate) fn wait_puts(&self, count: u64) {
+        let state = self.0.lock();
+        drop(
+            self.0
+                .changed
+                .wait_while(state, |s| s.puts < count)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
     /// The wakes this direction's wake has given (waits that returned an
     /// event rather than a timeout).
     pub(crate) fn given(&self) -> u64 {
@@ -318,7 +357,7 @@ impl Probe {
 /// A hook run at the entry of each [`FakeWake::wait`], before it blocks.
 pub(crate) type EntryHook = Box<dyn FnMut() + Send>;
 
-/// The wake over one direction; its ask is sticky (D3a).
+/// The wake over one direction; its ask is sticky.
 pub(crate) struct FakeWake {
     pipe: Arc<Pipe>,
     on_entry: Option<EntryHook>,
@@ -340,6 +379,11 @@ impl FakeWake {
         self.pipe.lock().waits
     }
 
+    /// From now on a frame signal is reported before waiting records.
+    pub(crate) fn frames_first(&mut self) {
+        self.pipe.lock().frame_first = true;
+    }
+
     /// Makes `waker` panic, as scripted.
     pub(crate) fn panic_on_waker(&mut self) {
         self.panics_on_waker = true;
@@ -351,28 +395,32 @@ impl Wake for FakeWake {
         if let Some(hook) = &mut self.on_entry {
             hook();
         }
+        // The deadline is read before the wait is counted as entered: a
+        // test that moves the clock once it sees the wait entered must
+        // find the deadline already set.
+        let deadline = self.clock.as_ref().map(|clock| clock.deadline(timeout));
         let mut state = self.pipe.lock();
         state.waits += 1;
         self.pipe.changed.notify_all();
         let ready = |s: &PipeState| s.asked || !s.bytes.is_empty() || s.frame || s.sender_gone;
-        let mut state = match &self.clock {
-            None => {
+        let mut state = match (&self.clock, deadline) {
+            (Some(clock), Some(deadline)) => self
+                .pipe
+                .changed
+                .wait_while(state, |s| !ready(s) && !clock.passed(deadline))
+                .unwrap_or_else(PoisonError::into_inner),
+            _ => {
                 self.pipe
                     .changed
                     .wait_timeout_while(state, timeout, |s| !ready(s))
                     .unwrap_or_else(PoisonError::into_inner)
                     .0
             }
-            Some(clock) => {
-                let deadline = clock.deadline(timeout);
-                self.pipe
-                    .changed
-                    .wait_while(state, |s| !ready(s) && !clock.passed(deadline))
-                    .unwrap_or_else(PoisonError::into_inner)
-            }
         };
         let woke = if std::mem::take(&mut state.asked) {
             Woke::Asked
+        } else if state.frame_first && std::mem::take(&mut state.frame) {
+            Woke::Frame
         } else if !state.bytes.is_empty() {
             Woke::Record
         } else if std::mem::take(&mut state.frame) {
@@ -598,21 +646,21 @@ impl Exited for FakeProcess {
     }
 
     fn wait(&self, timeout: Duration) -> bool {
+        // As the wake's: the deadline is set before the wait is counted.
+        let deadline = self.clock.as_ref().map(|clock| clock.deadline(timeout));
         let mut state = self.lock();
         state.waiters += 1;
         self.exited.notify_all();
-        let mut state = match &self.clock {
-            None => {
+        let mut state = match (&self.clock, deadline) {
+            (Some(clock), Some(deadline)) => self
+                .exited
+                .wait_while(state, |s| s.code.is_none() && !clock.passed(deadline))
+                .unwrap_or_else(PoisonError::into_inner),
+            _ => {
                 self.exited
                     .wait_timeout_while(state, timeout, |s| s.code.is_none())
                     .unwrap_or_else(PoisonError::into_inner)
                     .0
-            }
-            Some(clock) => {
-                let deadline = clock.deadline(timeout);
-                self.exited
-                    .wait_while(state, |s| s.code.is_none() && !clock.passed(deadline))
-                    .unwrap_or_else(PoisonError::into_inner)
             }
         };
         state.waiters -= 1;
@@ -861,6 +909,8 @@ pub(crate) struct FakeChild {
     handles: Arc<Mutex<Option<ChildHandles>>>,
     /// The host's side of its channel to the host: the host's waits.
     pub(crate) host: Probe,
+    /// The host's channel to the child: the host's `put`s.
+    pub(crate) to_child: Probe,
     probe: Probe,
     camera: Mutex<Option<JoinHandle<()>>>,
 }
@@ -909,6 +959,7 @@ impl FakeChild {
 
     /// Lets a child that ignored the ask and the terminate go on.
     pub(crate) fn release(&self) {
+        self.to_child.release_puts();
         self.process.release();
     }
 
@@ -956,6 +1007,10 @@ struct BackendState {
     book: Arc<PolicyBook>,
     /// A hook for the next child's host-side wake.
     next_entry: Mutex<Option<EntryHook>>,
+    /// Every child's host-side wake reports frames before records.
+    frames_first: AtomicBool,
+    /// The next children's channels hold the host's `put`s.
+    sends_held: AtomicBool,
 }
 
 impl FakeBackend {
@@ -970,6 +1025,8 @@ impl FakeBackend {
             gate: StartGate::default(),
             book: Arc::default(),
             next_entry: Mutex::default(),
+            frames_first: AtomicBool::new(false),
+            sends_held: AtomicBool::new(false),
         }))
     }
 
@@ -977,6 +1034,18 @@ impl FakeBackend {
     /// wait, before it blocks.
     pub(crate) fn on_next_wake_entry(&self, hook: EntryHook) {
         *lock(&self.0.next_entry) = Some(hook);
+    }
+
+    /// From now on a new child's channel holds the host's `put`s until
+    /// its [`FakeChild::to_child`] releases them.
+    pub(crate) fn hold_sends(&self) {
+        self.0.sends_held.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on every child's host-side wake reports a frame signal
+    /// before waiting records.
+    pub(crate) fn frames_before_records(&self) {
+        self.0.frames_first.store(true, Ordering::SeqCst);
     }
 
     /// The next starts follow `scripts`, in order.
@@ -1084,9 +1153,16 @@ impl FakeBackend {
         let closing = system.clone();
         process.on_exit(Box::new(move || closing.close()));
         let probe = child_rx.probe();
+        let to_child = child_rx.probe();
+        if state.sends_held.load(Ordering::SeqCst) {
+            to_child.hold_puts();
+        }
         let host = host_rx.probe();
         if let Some(hook) = lock(&state.next_entry).take() {
             host_wake.on_entry(hook);
+        }
+        if state.frames_first.load(Ordering::SeqCst) {
+            host_wake.frames_first();
         }
         let to_host = Arc::new(Mutex::new(child_tx));
         let side = ChildSide::new(
@@ -1117,6 +1193,7 @@ impl FakeBackend {
             notify,
             handles,
             host,
+            to_child,
             probe,
             camera: Mutex::new(Some(camera)),
         });
@@ -1212,6 +1289,9 @@ pub(crate) struct PolicyBook {
     last_ask: AtomicU64,
     /// `reopening` while a request is set or a reopen is unanswered.
     reopening: AtomicBool,
+    /// A user's request under `OpenDefault` may open the system's default
+    /// (macOS' rule) rather than the first listed (Windows').
+    default_look_up: AtomicBool,
     /// The publisher's counts, as attached.
     counts: OnceLock<Counts>,
 }
@@ -1236,6 +1316,11 @@ impl PolicyBook {
     /// Waits until `call` has been made `count` times.
     pub(crate) fn wait_count(&self, call: &Call, count: usize) {
         self.wait_for(|calls| calls.iter().filter(|c| *c == call).count() >= count);
+    }
+
+    /// From now on a user's look-up falls back to the system's default.
+    pub(crate) fn use_the_default(&self) {
+        self.default_look_up.store(true, Ordering::SeqCst);
     }
 
     /// From now on a state record acts.
@@ -1332,6 +1417,11 @@ impl ReopenPolicy for FakePolicy {
 
     fn device_rule(&mut self) -> DeviceRule {
         let look_up = match (self.when_gone, self.merged) {
+            (WhenGone::OpenDefault, Some(ReopenCause::User))
+                if self.book.default_look_up.load(Ordering::SeqCst) =>
+            {
+                LookUp::TheDeviceOrDefault
+            }
             (WhenGone::OpenDefault, Some(ReopenCause::User)) => LookUp::TheDeviceOrFirstListed,
             _ => LookUp::TheDevice,
         };
@@ -1464,6 +1554,9 @@ struct ListingState {
 #[derive(Default)]
 struct ListingNow {
     devices: Option<Result<Vec<Device>, StageError>>,
+    /// What `default_device` answers; the trait's default (the first
+    /// listed) when `None`.
+    default: Option<Result<Option<DeviceId>, StageError>>,
     held: bool,
     entered: u64,
 }
@@ -1482,6 +1575,11 @@ impl FakeListing {
     /// What the next listings answer.
     pub(crate) fn set(&self, devices: Result<Vec<Device>, StageError>) {
         lock(&self.0.state).devices = Some(devices);
+    }
+
+    /// What `default_device` answers from now on.
+    pub(crate) fn set_default(&self, default: Result<Option<DeviceId>, StageError>) {
+        lock(&self.0.state).default = Some(default);
     }
 
     /// From now on a listing blocks until [`FakeListing::release`].
@@ -1529,6 +1627,14 @@ impl Capture for FakeListing {
 
     fn formats(&self, _device: &DeviceId) -> Result<Vec<DeviceFormat>, StageError> {
         Ok(Vec::new())
+    }
+
+    fn default_device(&self) -> Result<Option<DeviceId>, StageError> {
+        let set = lock(&self.0.state).default.clone();
+        match set {
+            Some(default) => default,
+            None => Ok(self.devices()?.into_iter().next().map(|device| device.id)),
+        }
     }
 
     fn open(

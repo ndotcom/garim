@@ -57,7 +57,7 @@ mod open_guard;
     not(test),
     expect(
         dead_code,
-        reason = "no product path uses the capture process until each system's switch (ADR-0032, D1)"
+        reason = "no product path uses the capture process until each system's switch (ADR-0032)"
     )
 )]
 mod process;
@@ -71,7 +71,7 @@ mod windows;
 #[cfg(all(target_os = "macos", feature = "helper"))]
 #[doc(hidden)]
 pub use macos::helper_roles;
-/// What a capture process checks of its own hardening (D13).
+/// What a capture process checks of its own hardening (ADR-0032).
 pub use process::hardening;
 // Test hooks for `tests/delay_load.rs` (test-only feature `fake`).
 #[cfg(all(windows, feature = "fake"))]

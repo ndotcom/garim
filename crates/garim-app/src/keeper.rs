@@ -321,7 +321,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use garim_capture::{Access, Device, DeviceId, EndState, Ending, Ends};
+use garim_capture::{Access, Device, DeviceId, EndState, Ending, Ends, Haste, How};
 use garim_core::{CaptureErrorKind, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::{ReaderCount, SessionState};
 
@@ -2445,7 +2445,7 @@ fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>, timing: &Timing) {
             let pending = pending.take().or_else(|| {
                 current
                     .take()
-                    .and_then(|running| stop(shared, running, After::Idle))
+                    .and_then(|running| stop(shared, running, After::Idle, Haste::Leaving))
             });
             end_at_quit(shared, pending, timing.now.as_ref());
             return;
@@ -2547,7 +2547,7 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
         }
         Step::Stop => {
             if let Some(running) = turn.current.take() {
-                *turn.pending = stop(shared, running, After::Idle);
+                *turn.pending = stop(shared, running, After::Idle, Haste::Ordinary);
             }
         }
         Step::EndPreviewDemand => {
@@ -2714,7 +2714,7 @@ fn look_at_running(
     {
         // Not a failure: this turn's step starts the stored choice, unless
         // the camera's end is pending (`start_allowed`).
-        *turn.pending = stop(shared, running, After::Idle);
+        *turn.pending = stop(shared, running, After::Idle, Haste::Ordinary);
         copy_readers(shared, count, None, None, look.now);
         return (false, look.failed);
     }
@@ -2887,7 +2887,7 @@ fn stop_and_record(
     after: After,
     pending: &mut Option<Pending>,
 ) -> Option<Failed> {
-    match stop(shared, running, after) {
+    match stop(shared, running, after, Haste::Ordinary) {
         Some(stopped) => {
             *pending = Some(stopped);
             None
@@ -3365,7 +3365,7 @@ fn publish(
 /// ending is returned as a [`Pending`] end with `after`, which the keeper's
 /// thread polls on every turn and which refuses every start while it lasts.
 #[must_use]
-fn stop(shared: &Shared, running: Current, after: After) -> Option<Pending> {
+fn stop(shared: &Shared, running: Current, after: After, haste: Haste) -> Option<Pending> {
     let asked_at = (shared.now)();
     let Current {
         camera,
@@ -3385,10 +3385,10 @@ fn stop(shared: &Shared, running: Current, after: After) -> Option<Pending> {
         stopper.stop();
     }
     pipeline.request_stop();
-    let mut ending = end_of(camera, asked_at);
+    let mut ending = end_of(camera, haste, asked_at);
     tracing::info!("loop stop: the camera's end was asked");
     let first = state_of(&mut ending, (shared.now)());
-    if first == EndState::Ended {
+    if matches!(first, EndState::Ended(_)) {
         ended_now(shared, asked_at);
     } else {
         publish_end(shared, camera_end_of(first));
@@ -3400,7 +3400,7 @@ fn stop(shared: &Shared, running: Current, after: After) -> Option<Pending> {
     let second = poll_after_join(shared, &mut ending, first, asked_at);
     let (kept_handle, kept_settings) = finish_stop(shared, &handle.status(), second);
     drop((kept_handle, kept_settings, handle));
-    (second != EndState::Ended).then_some(Pending {
+    (!matches!(second, EndState::Ended(_))).then_some(Pending {
         ending,
         after,
         asked_at,
@@ -3416,11 +3416,11 @@ fn poll_after_join(
     asked_at: Instant,
 ) -> EndState {
     match first {
-        EndState::Ended => EndState::Ended,
+        EndState::Ended(how @ (How::ByItself | How::Terminated)) => EndState::Ended(how),
         EndState::Ending | EndState::NotEnded => {
             let now = (shared.now)();
             let second = state_of(ending, now);
-            if second == EndState::Ended {
+            if matches!(second, EndState::Ended(_)) {
                 tracing::info!(end_ms = since_ms(asked_at, now), "the camera ended");
             }
             second
@@ -3446,7 +3446,7 @@ fn finish_stop(
     }
     let taken = (state.status.take(), state.loop_settings.take());
     state.camera_end = camera_end_of(second);
-    if second == EndState::Ended {
+    if matches!(second, EndState::Ended(_)) {
         state.phase = Phase::Idle;
     }
     shared.announce_phase(state);
@@ -3500,7 +3500,7 @@ fn camera_end_of(state: EndState) -> CameraEnd {
     match state {
         EndState::Ending => CameraEnd::Awaited,
         EndState::NotEnded => CameraEnd::Overdue,
-        EndState::Ended => CameraEnd::NotAwaited,
+        EndState::Ended(How::ByItself | How::Terminated) => CameraEnd::NotAwaited,
     }
 }
 
@@ -3572,7 +3572,7 @@ impl After {
 fn poll_pending(shared: &Shared, pending: &mut Option<Pending>, now: Instant) -> Option<Failed> {
     let mut stopped = pending.take()?;
     let state = state_of(&mut stopped.ending, now);
-    if state != EndState::Ended {
+    if !matches!(state, EndState::Ended(_)) {
         publish_end(shared, camera_end_of(state));
         *pending = Some(stopped);
         return None;
@@ -3635,12 +3635,13 @@ fn since_ms(began: Instant, now: Instant) -> u64 {
     u64::try_from(now.saturating_duration_since(began).as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Asks `camera` to end at `now` ([`Ends::end`], which returns at once). A
+/// Asks `camera` to end at `now` with `haste` ([`Ends::end`], which
+/// returns at once). A
 /// panic in that call is logged (no payload) and gives an ending of which
 /// nothing is known ([`Unknown`]): the stop goes on, and the device is
 /// taken as not released.
-fn end_of(camera: Box<dyn Ends>, now: Instant) -> Box<dyn Ending> {
-    catch_unwind(AssertUnwindSafe(move || camera.end(now))).unwrap_or_else(|_| {
+fn end_of(camera: Box<dyn Ends>, haste: Haste, now: Instant) -> Box<dyn Ending> {
+    catch_unwind(AssertUnwindSafe(move || camera.end(haste, now))).unwrap_or_else(|_| {
         tracing::error!("ending the camera panicked");
         Box::new(Unknown)
     })
@@ -5291,9 +5292,9 @@ mod tests {
     struct GatedCamera(garim_capture::fake::FakeCamera, GatedClose);
 
     impl Ends for GatedCamera {
-        fn end(self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+        fn end(self: Box<Self>, haste: Haste, now: Instant) -> Box<dyn Ending> {
             let GatedCamera(camera, gate) = *self;
-            let ending = Box::new(camera).end(now);
+            let ending = Box::new(camera).end(haste, now);
             drop(gate);
             ending
         }

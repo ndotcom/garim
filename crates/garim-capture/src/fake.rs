@@ -763,9 +763,101 @@ impl ProcessRing {
             &mut self.cursor,
             &mut self.key,
             1,
-            now,
+            &|| now,
         );
         taken == crate::process::reader::Taken::Handed
+    }
+}
+
+/// One process camera over the capture process's in-memory fakes, its
+/// reader thread's turns run on the caller's thread, for the allocation
+/// test: [`ProcessTurns::child_publishes`] is the child's side (outside
+/// what is counted) and [`ProcessTurns::turn_and_take`] one whole turn of
+/// the reader and the consumer's take. Dropping it ends the camera in
+/// haste and joins the fake child's threads.
+pub struct ProcessTurns {
+    clock: crate::process::fake::FakeClock,
+    backend: crate::process::fake::FakeBackend,
+    camera: Option<crate::process::host::ProcessCamera<crate::process::fake::FakeBackend>>,
+    reader: crate::process::reader::ReaderThread<
+        crate::process::fake::FakeBackend,
+        crate::process::fake::FakeListing,
+    >,
+    receiver: FrameReceiver,
+    size: FrameSize,
+    picture: garim_core::FrameBuffer,
+}
+
+impl ProcessTurns {
+    /// A camera of frames of `size` (its width even), opened.
+    pub fn new(size: FrameSize) -> Option<ProcessTurns> {
+        use crate::process::fake::{FakeBackend, FakeClock, FakeListing, FakeSystem};
+        let clock = FakeClock::new(std::time::Duration::from_secs(100));
+        let backend = FakeBackend::new(&clock, 64);
+        let capture = crate::process::host::ProcessCapture::new(
+            backend.clone(),
+            FakeListing::new(),
+            clock.as_clock(),
+            std::time::Duration::from_secs(15),
+        );
+        let request = CaptureRequest {
+            output_size: size,
+            fps: std::num::NonZeroU32::MIN,
+            consumers: NonZeroU8::MIN,
+            when_gone: WhenGone::NotFound,
+        };
+        let (camera, reader, mut receivers) = capture
+            .open_unstarted(&FakeSystem::device(), request)
+            .ok()?;
+        let picture = garim_core::FrameBuffer::new(garim_core::PixelFormat::Bgra8, size).ok()?;
+        Some(ProcessTurns {
+            clock,
+            backend,
+            camera: Some(camera),
+            reader,
+            receiver: receivers.pop()?,
+            size,
+            picture,
+        })
+    }
+
+    /// The child's side: a frame published into its ring, stamped a
+    /// millisecond later, and its `FramePublished` record sent (macOS'
+    /// form, which goes through the reader's record decoder).
+    pub fn child_publishes(&mut self) {
+        let child = self.backend.child(0);
+        self.clock.advance(std::time::Duration::from_millis(1));
+        let words = crate::process::seams::Region::words(&*child.region);
+        let frame = self
+            .picture
+            .frame(garim_core::CaptureGeneration::next(), 0, self.clock.now());
+        let start = crate::process::ring::start_value(words);
+        let published = start
+            .and_then(|start| crate::process::ring::Writer::new(words, self.size, start))
+            .is_some_and(|mut writer| writer.publish(&frame, 1, || {}));
+        if published {
+            let _ = child.send(&crate::process::records::Record::FramePublished);
+        }
+    }
+
+    /// One turn of the reader thread, then the consumer's take; true when a
+    /// frame reached the consumer.
+    pub fn turn_and_take(&mut self) -> bool {
+        self.reader.turn();
+        self.receiver.next_frame(std::time::Duration::ZERO).is_ok()
+    }
+}
+
+impl Drop for ProcessTurns {
+    fn drop(&mut self) {
+        if let Some(camera) = self.camera.take() {
+            let now = Instant::now();
+            let mut ending = Box::new(camera).end(Haste::Leaving, now);
+            while !matches!(ending.state(now), EndState::Ended(_)) {
+                std::thread::yield_now();
+            }
+        }
+        self.backend.join_children();
     }
 }
 

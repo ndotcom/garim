@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The host's reader thread, `garim-capture-ring` (ADR-0032; design 5.4,
-//! 5.5, 5.7): it takes the child's records and frames, hands frames on
+//! The host's reader thread, `garim-capture-ring` (ADR-0032): it takes the child's records and frames, hands frames on
 //! through the camera's publisher, runs the listing check the policy asks
 //! for and every reopen, and is the only thread that starts children after
 //! `open`. So once it has finished no child of its camera can be started
@@ -24,7 +23,7 @@ use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, StageError};
 use super::child::LOG_DROPPED;
 use super::gate::{Gate, Reservation, StartedGuard, Watch};
 use super::host::{Asking, Shared, TURN};
-use super::policy::{Answer, NoDevice};
+use super::policy::{Answer, LookUp, NoDevice};
 use super::records::{Decoded, Decoder, Record, device_chunks};
 use super::ring::{CopyOutcome, Peek, Reader, init};
 use super::seams::{Backend, Clock, Put, Receiver, Region, Sender, Started, Wake, Waker, Woke};
@@ -35,7 +34,7 @@ use crate::handoff::{Fill, Published, Publisher};
 /// turn takes more without waiting, so leftovers never sit behind an
 /// edge-triggered wake.
 const RECORDS_PER_TURN: usize = 32;
-/// Log lines a child may have written per second (design 5.4).
+/// Log lines a child may have written per second.
 const LINES_PER_SECOND: u32 = 20;
 
 fn capture_error(kind: CaptureErrorKind) -> StageError {
@@ -75,7 +74,7 @@ pub(crate) struct Begun<B: Backend> {
     pub(crate) value: u64,
 }
 
-/// Starts one child (design 5.2, 5.5 e and f): the gate knows the process
+/// Starts one child: the gate knows the process
 /// before anything else can go wrong, and from `start`'s return a guard
 /// ends it on any early way out or panic. Nothing is sent to it yet: its
 /// owner records it first, so a child started while the camera closes is
@@ -123,7 +122,8 @@ pub(crate) fn begin_child<B: Backend>(
     })
 }
 
-/// This start's value (D8): a counter of this process mixed with the
+/// This start's value, which the child checks in its ring's header so
+/// that it writes only into the region of its own start: a counter of this process mixed with the
 /// clock and the process id; it says the region belongs to this start and
 /// is not a secret.
 fn start_value(clock: &Clock) -> u64 {
@@ -134,7 +134,7 @@ fn start_value(clock: &Clock) -> u64 {
 }
 
 /// Sends `Start`, the id's chunks and `Open`; false when any did not go
-/// (D5: a full channel at open is `ProcessNotStarted`).
+/// (a full channel at open is `ProcessNotStarted`, as a refused start is).
 pub(crate) fn ask_to_open<S: Sender>(
     sender: &mut S,
     value: u64,
@@ -236,7 +236,7 @@ pub(crate) fn take_frame(
     cursor: &mut Cursor,
     key: &mut Option<(u64, u64)>,
     child_index: u64,
-    now: CaptureTime,
+    now: &dyn Fn() -> CaptureTime,
 ) -> Taken {
     reader.clear_wake_pending();
     let (n, time, epoch) = match reader.peek(cursor.n, cursor.time, now) {
@@ -266,7 +266,7 @@ pub(crate) fn take_frame(
     }
 }
 
-/// One bucket for all of a child's `Log` records (design 5.4): at most
+/// One bucket for all of a child's `Log` records: at most
 /// [`LINES_PER_SECOND`] lines a second of capture time; the lines dropped
 /// are logged once, as a count, before the next allowed line. Fixed size.
 #[derive(Default)]
@@ -296,8 +296,8 @@ impl Limiter {
         Some(std::mem::take(&mut self.dropped))
     }
 
-    /// Logs the child's line `code` with its numbers, in fixed words
-    /// (D20): the neutral half's below 0x0100, the backend's above.
+    /// Logs the child's line `code` with its numbers, in fixed words: the
+    /// neutral half's below 0x0100, the backend's above.
     pub(crate) fn log<B: Backend>(
         &mut self,
         backend: &B,
@@ -314,22 +314,14 @@ impl Limiter {
                 "the capture process logged too fast; lines dropped"
             );
         }
-        let [a, b, c] = numbers;
-        let line = match code {
-            LOG_DROPPED => Some("the capture process's channel was full; log lines dropped"),
-            0x0100.. => backend.log_line(code),
-            _ => None,
-        };
-        match line {
-            // The backend's fixed words go as a field: no message is formatted.
-            Some(line) => tracing::warn!(code, a, b, c, line, "the capture process logged a line"),
-            None => tracing::warn!(
-                code,
-                a,
-                b,
-                c,
-                "the capture process sent an unknown log code"
-            ),
+        let line = logged(backend, code, numbers);
+        match line.numbers {
+            // The fixed words go as a field: no message is formatted.
+            Some([a, b, c]) => {
+                let words = line.words;
+                tracing::warn!(code, a, b, c, words, "the capture process logged a line");
+            }
+            None => tracing::warn!(code, "the capture process sent an unknown log code"),
         }
     }
 
@@ -337,6 +329,36 @@ impl Limiter {
     #[cfg(test)]
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped
+    }
+}
+
+/// What one of a child's log lines becomes in the host's log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Logged {
+    /// The fixed words of its code.
+    pub(crate) words: &'static str,
+    /// Its numbers: only for a code someone knows, so that a faulty child
+    /// cannot put bytes of its choosing into the host's log.
+    pub(crate) numbers: Option<[u64; 3]>,
+}
+
+/// The neutral half's words below 0x0100, the backend's from there; an
+/// unknown code is logged as the code alone.
+pub(crate) fn logged<B: Backend>(backend: &B, code: u16, numbers: [u64; 3]) -> Logged {
+    let known = match code {
+        LOG_DROPPED => Some("the capture process's channel was full; log lines dropped"),
+        0x0100.. => backend.log_line(code),
+        _ => None,
+    };
+    match known {
+        Some(words) => Logged {
+            words,
+            numbers: Some(numbers),
+        },
+        None => Logged {
+            words: "the capture process sent an unknown log code",
+            numbers: None,
+        },
     }
 }
 
@@ -357,7 +379,9 @@ pub(crate) struct ReaderThread<B: Backend, L> {
     key: Option<(u64, u64)>,
     /// The old children a reopen answered `OldChildNotEnded` for.
     not_ended: Vec<Arc<Watch>>,
-    /// The last turn took the most records: take more before waiting.
+    /// Take records and look at the ring before the next wait: the last
+    /// turn took the most records, or an open's wait may have taken a frame
+    /// signal (the child signals again only once the host has looked).
     more: bool,
 }
 
@@ -393,7 +417,9 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
             limiter,
             key: None,
             not_ended: Vec::new(),
-            more: false,
+            // The open's wait may have taken a frame signal, or left
+            // records behind `Opened`: look before the first wait.
+            more: true,
         }
     }
 
@@ -409,8 +435,8 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
         self.close();
     }
 
-    /// One turn of the loop (design 5.4); false once the camera closes.
-    fn turn(&mut self) -> bool {
+    /// One turn of the loop; false once the camera closes.
+    pub(crate) fn turn(&mut self) -> bool {
         let do_reopen = {
             let mut state = self.shared.lock();
             if state.closing {
@@ -470,7 +496,7 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
     }
 
     /// Step 2b: the policy's listing check, with no lock held across the
-    /// listing (design 5.7). Starts nothing.
+    /// listing. Starts nothing.
     fn listing_check(&mut self) {
         let now = self.now();
         if !self.shared.lock().policy.wants_listing_check(now) {
@@ -570,23 +596,23 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
         true
     }
 
-    /// The newest frame, if any; a malformed slot fails the stream.
+    /// The newest frame, if any; a malformed slot, or a region no ring of
+    /// the host's size fits, fails the stream.
     fn take(&mut self) {
-        let now = self.now();
         let Some(live) = self.live.as_mut() else {
             return;
         };
-        let Some(reader) = Reader::new(live.region.words(), self.asking.0) else {
-            return;
+        let taken = match Reader::new(live.region.words(), self.asking.0) {
+            Some(reader) => take_frame(
+                &reader,
+                &mut self.publisher,
+                &mut live.cursor,
+                &mut self.key,
+                live.index,
+                &*self.clock,
+            ),
+            None => Taken::Malformed,
         };
-        let taken = take_frame(
-            &reader,
-            &mut self.publisher,
-            &mut live.cursor,
-            &mut self.key,
-            live.index,
-            now,
-        );
         self.shared
             .pool_drops
             .store(self.publisher.dropped_frames(), Ordering::Relaxed);
@@ -596,7 +622,7 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
     }
 
     /// The stream fails with `kind`, the policy is told, and the child is
-    /// given up. Nothing restarts by itself (D6c).
+    /// given up. Nothing restarts by itself.
     fn lose(&mut self, kind: CaptureErrorKind) {
         self.publisher.fail(capture_error(kind));
         let now = self.now();
@@ -619,7 +645,8 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
         drop(sender);
     }
 
-    /// REOPEN (design 5.5), steps a to g.
+    /// A reopen, in steps: a, the act; b and c, the old children; d, the
+    /// look-up; e and f, the next child's start and record; g, its answer.
     fn reopen(&mut self) {
         if !self.act() || !self.end_old_children() {
             return;
@@ -701,7 +728,19 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
                 return None;
             }
         };
-        match rule.choose(&listed) {
+        let default = if rule.look_up == LookUp::TheDeviceOrDefault && !rule.listed_in(&listed) {
+            match self.listing.default_device() {
+                Ok(default) => default,
+                Err(error) => {
+                    self.publisher.fail(error);
+                    self.answer(Answer::ListingFailed);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        match rule.choose(&listed, default.as_ref()) {
             Ok(device) if device_chunks(&device).is_some() => Some(device),
             Ok(_) | Err(NoDevice) => {
                 self.publisher
@@ -815,9 +854,14 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
         let now = self.now();
         match awaited {
             Awaited::Opened => {
-                let mut state = self.shared.lock();
-                state.policy.reopened(device, now);
-                state.policy.answered(Answer::Opened, now);
+                {
+                    let mut state = self.shared.lock();
+                    state.policy.reopened(device, now);
+                    state.policy.answered(Answer::Opened, now);
+                }
+                // As after the first open: a frame signal the wait took is
+                // looked at before the next wait.
+                self.more = true;
             }
             Awaited::Failed(kind) => self.failed_next(kind),
             Awaited::Malformed => self.failed_next(CaptureErrorKind::Other),

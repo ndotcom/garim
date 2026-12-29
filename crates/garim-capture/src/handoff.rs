@@ -208,7 +208,7 @@ struct Current {
     not(any(test, feature = "fake")),
     expect(
         dead_code,
-        reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032, D1)"
+        reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
     )
 )]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -224,7 +224,7 @@ pub(crate) enum Fill {
     not(any(test, feature = "fake")),
     expect(
         dead_code,
-        reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032, D1)"
+        reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
     )
 )]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -415,7 +415,7 @@ impl Publisher {
         not(any(test, feature = "fake")),
         expect(
             dead_code,
-            reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032, D1)"
+            reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
         )
     )]
     pub(crate) fn publish_with(
@@ -451,7 +451,7 @@ impl Publisher {
         not(any(test, feature = "fake")),
         expect(
             dead_code,
-            reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032, D1)"
+            reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
         )
     )]
     pub(crate) fn new_generation(&mut self) {

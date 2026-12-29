@@ -260,8 +260,9 @@ fn core_limit_to_zero() -> Outcome {
 
 /// The signals whose default action dumps core, which is what makes the
 /// system write a crash report (XNU's `SA_CORE` list, `bsd/sys/signalvar.h`).
-/// Their one home is `garim_capture::hardening` (D13), which a capture
-/// process checks against; the test below pins them to `libc`'s names.
+/// Their one home is `garim_capture::hardening` (ADR-0032: a capture
+/// process checks its own hardening against these); the test below pins
+/// them to `libc`'s names.
 #[cfg(target_os = "macos")]
 const FATAL_SIGNALS: [libc::c_int; 9] = garim_capture::hardening::MACOS_FATAL_SIGNALS;
 
@@ -445,9 +446,11 @@ pub(crate) fn narrow_library_import_search(_library: &std::path::Path) -> std::i
 mod tests {
     use super::*;
 
-    /// D13: the values a capture process checks of itself
-    /// (`garim_capture::hardening`) are the ones this module sets, until
-    /// this module reads them from there.
+    /// ADR-0032: a capture process checks its own hardening against these.
+    /// This module READS the core limit, the macOS fatal signals and their
+    /// exit status from `garim_capture::hardening`; the two Windows values
+    /// (the error mode and the fault-reporting flags) are only COMPARED
+    /// here with the ones this module sets.
     #[test]
     fn the_childs_hardening_values_equal_hardens() {
         use garim_capture::hardening;
