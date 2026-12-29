@@ -75,10 +75,21 @@ settings.
   copy of that bundled model in Garim's cache folder. It holds the model
   and nothing of yours. Apple's runtime keeps a cache of its own for the
   same compiled model. Neither is removed when Garim is dragged to the bin.
-- Garim writes no log file. Its log lines go to the standard error
-  stream; the camera extension's lines (macOS) go to the system log, and
-  the camera filter's (Windows) to the debugger output. None holds a
-  picture.
+- On Windows, a log: at most three files of 1 MB in `logs` inside Garim's
+  configuration folder (`%LOCALAPPDATA%\garim\logs`). It holds the fixed
+  words and numbers Garim logs about itself (that it started, that a
+  camera's close did not return, and the like), each line with its time:
+  so the file shows WHEN Garim's window was opened and when its camera
+  was started and stopped, for as far back as three megabytes of lines
+  reach (weeks to months of ordinary use). It holds nothing else: never
+  a picture, a face's position, a file path under your folder or a name.
+  Only the running Garim writes it; another program on your computer can
+  read it, and could add lines to it. It stays after uninstalling; delete
+  that folder to remove it.
+  On macOS and Linux Garim writes no log file. Everywhere its log lines
+  also go to the standard error stream; the camera extension's lines
+  (macOS) go to the system log, and the camera filter's (Windows) to the
+  debugger output. None holds a picture.
 - On Linux, if you switch on the setting that lets a program's use of Garim
   Camera start Garim, one autostart entry.
 
