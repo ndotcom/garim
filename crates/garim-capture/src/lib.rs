@@ -51,6 +51,14 @@ mod no_backend;
     expect(dead_code, reason = "only the system backends open a camera")
 )]
 mod open_guard;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used by the capture process's later slices (ADR-0032)"
+    )
+)]
+mod process;
 #[cfg(windows)]
 #[expect(
     unsafe_code,
