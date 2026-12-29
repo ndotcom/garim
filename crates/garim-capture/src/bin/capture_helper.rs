@@ -10,6 +10,8 @@ use std::process::ExitCode;
 
 #[cfg(target_os = "macos")]
 use garim_capture::helper_roles;
+#[cfg(windows)]
+use garim_capture::windows_helper_roles;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -48,6 +50,62 @@ fn main() -> ExitCode {
         Some("macos-bare-start") => helper_roles::bare_start(rest, &mut out),
         #[cfg(target_os = "macos")]
         Some("macos-unchecked-start") => helper_roles::unchecked_start(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-child-silent") => windows_helper_roles::child_silent(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-child-open-panics") => {
+            windows_helper_roles::child_open_panics(rest, &mut out)
+        }
+        #[cfg(windows)]
+        Some("windows-child-hang") => windows_helper_roles::child_hang(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-child-unhardened") => windows_helper_roles::child_unhardened(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-child-capture-panics") => {
+            windows_helper_roles::child_capture_panics(rest, &mut out)
+        }
+        #[cfg(windows)]
+        Some("windows-child-frames") => windows_helper_roles::child_frames(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-child-dies") => windows_helper_roles::child_dies(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-child-torn") => windows_helper_roles::child_torn(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-host-code") => windows_helper_roles::host_code(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-host-stream") => windows_helper_roles::host_stream(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-host-torn") => windows_helper_roles::host_torn(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-host-job-fails") => windows_helper_roles::host_job_fails(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-host-hold") => windows_helper_roles::host_hold(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-outer") => windows_helper_roles::outer(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-child-park") => windows_helper_roles::child_park(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-host-bad-tokens") => windows_helper_roles::host_bad_tokens(rest, &mut out),
+        #[cfg(windows)]
+        Some("windows-host-terminate-suspended") => {
+            windows_helper_roles::host_terminate_suspended(rest, &mut out)
+        }
+        #[cfg(windows)]
+        Some("windows-host-terminate-ignoring") => {
+            windows_helper_roles::host_terminate_ignoring(rest, &mut out)
+        }
+        #[cfg(windows)]
+        Some("windows-host-dropped-watch") => {
+            windows_helper_roles::host_dropped_watch(rest, &mut out)
+        }
+        #[cfg(windows)]
+        Some("windows-host-outer-ui-job") => {
+            windows_helper_roles::host_outer_ui_job(rest, &mut out)
+        }
+        #[cfg(windows)]
+        Some("windows-host-nothing-inherited") => {
+            windows_helper_roles::host_nothing_inherited(rest, &mut out)
+        }
         _ => {
             // Where no arm above exists, these are what the roles would use.
             let _ = (rest, &mut out);

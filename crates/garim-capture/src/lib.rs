@@ -73,6 +73,10 @@ mod windows;
 pub use macos::helper_roles;
 /// What a capture process checks of its own hardening (ADR-0032).
 pub use process::hardening;
+/// Roles of the test helper binary; not an API.
+#[cfg(all(windows, feature = "helper"))]
+#[doc(hidden)]
+pub use windows::process::roles as windows_helper_roles;
 // Test hooks for `tests/delay_load.rs` (test-only feature `fake`).
 #[cfg(all(windows, feature = "fake"))]
 pub use windows::media_foundation_libraries_loaded;

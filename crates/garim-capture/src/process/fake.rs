@@ -1044,7 +1044,13 @@ struct BackendState {
     frames_first: AtomicBool,
     /// The next children's channels hold the host's `put`s.
     sends_held: AtomicBool,
+    /// Makes the policies in place of [`FakePolicy`], when given.
+    policies: Option<PolicyMaker>,
 }
+
+/// Makes a camera's reopen policy from the open's device and `WhenGone`.
+pub(crate) type PolicyMaker =
+    Box<dyn Fn(&DeviceId, WhenGone) -> Box<dyn ReopenPolicy> + Send + Sync>;
 
 impl FakeBackend {
     /// A backend whose children's channels to the host hold
@@ -1060,6 +1066,33 @@ impl FakeBackend {
             next_entry: Mutex::default(),
             frames_first: AtomicBool::new(false),
             sends_held: AtomicBool::new(false),
+            policies: None,
+        }))
+    }
+
+    /// The same as [`FakeBackend::new`], whose `policy` is made by
+    /// `policies` in place of [`FakePolicy`] (whose [`PolicyBook`] then
+    /// records nothing).
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows backend's policy tests use it")
+    )]
+    pub(crate) fn with_policies(
+        clock: &FakeClock,
+        records_to_host: usize,
+        policies: PolicyMaker,
+    ) -> FakeBackend {
+        FakeBackend(Arc::new(BackendState {
+            clock: clock.clone(),
+            scripts: Mutex::default(),
+            children: Mutex::default(),
+            records_to_host,
+            gate: StartGate::default(),
+            book: Arc::default(),
+            next_entry: Mutex::default(),
+            frames_first: AtomicBool::new(false),
+            sends_held: AtomicBool::new(false),
+            policies: Some(policies),
         }))
     }
 
@@ -1270,6 +1303,9 @@ impl Backend for FakeBackend {
     }
 
     fn policy(&self, device: &DeviceId, when_gone: WhenGone) -> Box<dyn ReopenPolicy> {
+        if let Some(policies) = &self.0.policies {
+            return policies(device, when_gone);
+        }
         Box::new(FakePolicy {
             device: device.clone(),
             when_gone,
