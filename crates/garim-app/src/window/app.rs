@@ -785,10 +785,14 @@ impl RestartSeam {
             successor: marker.successor,
             frontmost: Box::new(platform::frontmost),
             release: Box::new(move || {
-                emptied.empty();
                 // The app logs the failure; the error's kind decides nothing.
-                lock.try_borrow_mut()
-                    .is_ok_and(|mut held| held.release().is_ok())
+                // The slot is emptied only once the lock is in hand, so a
+                // borrow that fails leaves this process writing the file it
+                // still owns.
+                lock.try_borrow_mut().is_ok_and(|mut held| {
+                    emptied.empty();
+                    held.release().is_ok()
+                })
             }),
             retake: Box::new(move || match retaken.try_borrow_mut() {
                 Ok(mut held) => match held.retake() {

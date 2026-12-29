@@ -216,7 +216,8 @@ impl Sink {
     /// Writes `buf`, cut to [`LIMIT`], rotating first when it would pass
     /// the bound. `None` when the rotation left no file; a failed write
     /// loses the record and keeps the file for the next (a full disk may
-    /// recover).
+    /// recover). The record's whole length is counted whether or not the
+    /// write succeeded.
     fn record(mut self, buf: &[u8]) -> Option<Sink> {
         let cut = usize::try_from(LIMIT).unwrap_or(usize::MAX);
         let buf = &buf[..buf.len().min(cut)];
@@ -224,9 +225,10 @@ impl Sink {
         if self.size.saturating_add(len) > LIMIT {
             self = self.rotate()?;
         }
-        if self.file.write_all(buf).is_ok() {
-            self.size = self.size.saturating_add(len);
-        }
+        // A failed write may have written part of the record; counting it
+        // all keeps the bound, and only makes the next rotation come early.
+        let _ = self.file.write_all(buf);
+        self.size = self.size.saturating_add(len);
         Some(self)
     }
 

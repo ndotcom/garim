@@ -2070,6 +2070,56 @@ mod tests {
         }
     }
 
+    /// Only a camera start that opens its host holds the lock long enough
+    /// to write the file; every early return ends before the slot is filled.
+    #[test]
+    fn a_camera_start_with_a_host_fills_the_slot_and_its_early_returns_do_not() {
+        let (_, settled) = settled();
+        let scratch = Scratch::new("log-camera-host");
+        let logs = scratch.dir().join("logs");
+        let slot = LogSlot::new(Some(logs.clone()), 0);
+        tracing::subscriber::with_default(file_logger(&slot), || {
+            let open = |_: &Settled, _: SharedLock| {
+                tracing::info!("inside-the-camera-start");
+                ExitCode::from(OPENED)
+            };
+            let code = by_camera(&settled, true, quiet_reads(), &slot, open, a_lock(&scratch));
+            assert_eq!(code, ExitCode::from(OPENED));
+            tracing::info!("after-the-camera-start");
+        });
+        let text = log_text(&logs);
+        assert!(text.contains("inside-the-camera-start"), "{text}");
+        assert!(!text.contains("after-the-camera-start"), "{text}");
+        for (name, console, has_host, held) in [
+            ("held", true, true, true),
+            ("off-console", false, true, false),
+            ("no-host", true, false, false),
+        ] {
+            let scratch = Scratch::new(&format!("log-camera-{name}"));
+            let logs = scratch.dir().join("logs");
+            let slot = LogSlot::new(Some(logs.clone()), 0);
+            let camera_reads = if console {
+                quiet_reads()
+            } else {
+                reads(console_no)
+            };
+            tracing::subscriber::with_default(file_logger(&slot), || {
+                let open = |_: &Settled, _: SharedLock| ExitCode::from(OPENED);
+                let free = a_lock(&scratch);
+                let lock = |start| {
+                    if held {
+                        Err(Refusal::Held)
+                    } else {
+                        free(start)
+                    }
+                };
+                let code = by_camera(&settled, has_host, camera_reads, &slot, open, lock);
+                assert_ne!(code, ExitCode::from(OPENED), "{name}");
+            });
+            assert!(!logs.exists(), "{name}");
+        }
+    }
+
     /// Through `run`: a start by a camera reader with a free lock and a
     /// display opens its host exactly where this system has one, and the
     /// dispatch asks the platform's answer for this system.
