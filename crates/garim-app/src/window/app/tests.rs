@@ -27519,6 +27519,29 @@ fn a_double_click_on_the_version_row_opens_nothing_on_the_log_folder_row() {
     assert_eq!(script.asks(), 0);
 }
 
+/// The pointer guard, not the layout, is what drops a double click's
+/// second click on the log folder's link: a second click on 버전's row
+/// after the guard has ended is a click on that link and asks for the log
+/// folder (the same holds for 만든이's address rows).
+#[test]
+fn a_late_second_click_on_the_version_row_opens_the_log_folder() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    script.set(newer());
+    let asked = opener_on(&mut app);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::VERSION_ID);
+    clock.pass(&mut app, vec![Event::PointerMoved(at)]);
+    clock.pass(&mut app, vec![primary(at, true)]);
+    let start = clock.time;
+    clock.at(&mut app, start + STEP, vec![primary(at, false)]);
+    assert_eq!(app.screen, Screen::Version, "the first click");
+    clock.at(&mut app, start + 0.3, Vec::new());
+    clock.at(&mut app, start + 0.7, vec![primary(at, true)]);
+    clock.at(&mut app, start + 0.75, vec![primary(at, false)]);
+    clock.pass(&mut app, Vec::new());
+    assert_eq!(*asked.borrow(), [Address::LogFolder]);
+}
+
 /// The same for 오픈소스 라이선스's row: at the window's real size the
 /// second click lands below the screen's one link, on no control; it stays
 /// open, asks for nothing and focuses nothing.
