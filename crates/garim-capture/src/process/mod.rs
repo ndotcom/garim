@@ -3,13 +3,13 @@
 //! the child share on every system, with no platform code and no `unsafe`.
 //! The backends supply the memory, the channel and the wake behind seams.
 
-mod child;
+pub(crate) mod child;
 #[cfg(any(test, feature = "fake", feature = "helper"))]
 pub(crate) mod fake;
 mod gate;
 pub mod hardening;
 pub(crate) mod host;
-mod policy;
+pub(crate) mod policy;
 pub(crate) mod reader;
 pub(crate) mod records;
 pub(crate) mod ring;

@@ -78,3 +78,10 @@ path = "fuzz_targets/capture_records.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "capture_queue_take"
+path = "fuzz_targets/capture_queue_take.rs"
+test = false
+doc = false
+bench = false

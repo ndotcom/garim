@@ -21,6 +21,14 @@ pub(crate) mod available;
 mod callback;
 mod clock;
 mod owner;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the capture process (ADR-0032): no product path calls it until the switch"
+    )
+)]
+pub(crate) mod process;
 mod reopen;
 mod sample;
 #[cfg(test)]
