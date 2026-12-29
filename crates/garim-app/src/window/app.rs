@@ -124,8 +124,9 @@ use crate::artwork::{
 use crate::i18n::Strings;
 use crate::instance::{Refusal as LockRefusal, SharedLock};
 use crate::keeper::{
-    self, CameraChoice, CameraList, Keeper, LoopSource, QuitOutcome, RetryCause, Timing,
+    self, CameraChoice, CameraEnd, CameraList, Keeper, LoopSource, QuitOutcome, RetryCause, Timing,
 };
+use crate::log_file::LogSlot;
 use crate::own_cover;
 use crate::platform::{
     self, Address, Frontmost, Handed, Launch, LockWatch, NoTray, PickDone, ReopenHook,
@@ -772,22 +773,33 @@ impl RestartSeam {
     /// what this process was started with. The launch's answer is kept
     /// (the first, if the system gives more) for `result`, and the wake is
     /// called; the handler runs on a system thread and does nothing else.
-    /// Never fails.
-    pub fn of(lock: SharedLock, marker: RestartMarker) -> RestartSeam {
+    /// `log` is emptied before the lock is let go, so a successor never
+    /// shares the log file with this process, and filled again after a
+    /// retake that took the lock (`start::note_fill`). Never fails.
+    pub fn of(lock: SharedLock, marker: RestartMarker, log: LogSlot) -> RestartSeam {
         let answer: Arc<Mutex<Option<Launch>>> = Arc::default();
         let (given, read) = (Arc::clone(&answer), answer);
         let retaken = Rc::clone(&lock);
+        let emptied = log.clone();
         RestartSeam {
             successor: marker.successor,
             frontmost: Box::new(platform::frontmost),
             release: Box::new(move || {
                 // The app logs the failure; the error's kind decides nothing.
-                lock.try_borrow_mut()
-                    .is_ok_and(|mut held| held.release().is_ok())
+                // The slot is emptied only once the lock is in hand, so a
+                // borrow that fails leaves this process writing the file it
+                // still owns.
+                lock.try_borrow_mut().is_ok_and(|mut held| {
+                    emptied.empty();
+                    held.release().is_ok()
+                })
             }),
             retake: Box::new(move || match retaken.try_borrow_mut() {
                 Ok(mut held) => match held.retake() {
-                    Ok(()) => Retake::Taken,
+                    Ok(()) => {
+                        crate::start::note_fill(&log);
+                        Retake::Taken
+                    }
                     Err(LockRefusal::Held) => Retake::Held,
                     Err(LockRefusal::Unavailable(_) | LockRefusal::BelowMedium) => {
                         Retake::Unavailable
@@ -2109,6 +2121,10 @@ struct App {
     /// The last facts said a start failed: a list is asked on the edge
     /// into a failed start, while none was made.
     start_failed_seen: bool,
+    /// The warning that the camera's end has not returned was given for
+    /// the end now overdue; cleared by a pass that reads no end awaited or
+    /// an end only awaited (a new stop).
+    end_overdue_logged: bool,
     /// The platform's lock watch ([`platform::watch_lock`]), held only so
     /// that it runs for the app's life: dropping it at quit stops it
     /// without waiting. `None` off Windows, in tests, and when its thread
@@ -2573,6 +2589,7 @@ impl App {
             focus_camera_group: false,
             list_wish: None,
             start_failed_seen: false,
+            end_overdue_logged: false,
             lock_watch: None,
             opened_again: mpsc::channel().1,
             reopen_hook: None,
@@ -6092,6 +6109,7 @@ impl App {
             self.keeper.list_cameras();
         }
         self.start_failed_seen = facts.start_failed;
+        self.log_overdue_end(facts.camera_end);
         if let Some(tray) = self.tray.as_mut() {
             let view = tray_view(facts, wanted, setup);
             let shown = Shown {
@@ -6102,6 +6120,21 @@ impl App {
             tray.refresh(now);
         }
         self.sync_reader_starts();
+    }
+
+    /// One warning, in fixed words, at the first pass (drawn or not) whose
+    /// facts read the camera's end overdue, and none more for that end: the
+    /// mark is cleared by a pass that reads no end awaited or an end only
+    /// awaited, since a newly awaited end is always a new stop.
+    fn log_overdue_end(&mut self, end: CameraEnd) {
+        match end {
+            CameraEnd::Overdue if !self.end_overdue_logged => {
+                tracing::warn!("the camera's end has not returned");
+                self.end_overdue_logged = true;
+            }
+            CameraEnd::NotAwaited | CameraEnd::Awaited => self.end_overdue_logged = false,
+            CameraEnd::Overdue => {}
+        }
     }
 
     /// One INFO line when the setup frame the window shows or would show,

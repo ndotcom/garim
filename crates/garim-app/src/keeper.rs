@@ -141,9 +141,14 @@
 //! window's demand and the same stop.
 //!
 //! Who closes the camera: the loop's owner holds the camera handle by value
-//! ([`Started::camera`]) and closing it is its drop. That is
+//! ([`Started::camera`]) and ending it is its drop. That is
 //! `garim-capture`'s contract for `Capture::Camera` (`Send`; "when the drop
-//! returns, capture has stopped", ADR-0008). LinuxBroadcast
+//! returns, capture has stopped", ADR-0008). What the keeper knows is only
+//! that the drop returned: on Windows the drop may return at its own
+//! one-second bound rather than at the device's release, so the keeper
+//! says that the camera's end returned, never that the camera closed. From
+//! the stop's first moment until that return the view says the end is
+//! awaited, and overdue from [`END_BOUND`] on ([`CameraEnd`]). LinuxBroadcast
 //! (<https://github.com/Pedrojok01/linux-broadcast>,
 //! `crates/pipeline/src/lazy.rs`) does the same: its feeder thread owns its
 //! source, starts it itself when it engages (`start_source`) and takes it
@@ -355,6 +360,14 @@ const NOT_FED: StageError = StageError {
 ///
 /// Accepted for now on 2026-12-03; the maintainer confirms.
 pub(crate) const OUTDATED_REPLACE_AFTER: Duration = Duration::from_secs(5);
+
+/// How long after a stop began the camera's end may take before the
+/// surfaces say that the camera was not released. Nothing is ended at it.
+/// [`Keeper::view`] reads it against the keeper's clock and no wake comes
+/// when it passes: the interface thread's logic pass, which runs every
+/// `TRAY_POLL` (500 ms) whether the window is shown or not, is what bounds
+/// how late the surfaces see it.
+pub(crate) const END_BOUND: Duration = Duration::from_secs(5);
 
 /// The keeper's durations, its clock and its gate of settings. [`Keeper::spawn`]
 /// uses the default; the app sets [`Timing::stall_bound`],
@@ -783,6 +796,20 @@ pub enum Phase {
     Stopping,
 }
 
+/// Whether a stop still waits for its camera to be ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CameraEnd {
+    /// No end is awaited: no loop, a loop that runs or starts, or a stop
+    /// whose camera has been ended (it may still be joining its threads).
+    NotAwaited,
+    /// A stop began less than [`END_BOUND`] ago and the function that ends
+    /// its camera has not returned.
+    Awaited,
+    /// As `Awaited`, for [`END_BOUND`] or longer. It ends when the function
+    /// returns after all.
+    Overdue,
+}
+
 /// What the window needs for one pass, read by [`Keeper::view`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LoopView {
@@ -872,6 +899,9 @@ pub struct LoopView {
     pub reader_lately: bool,
     /// Which of the user's settings the loop holds in replaced form.
     pub replaced: Replaced,
+    /// Whether the stop under way still waits for its camera to be ended,
+    /// read against the keeper's clock now.
+    pub camera_end: CameraEnd,
 }
 
 /// Which of the user's settings the loop holds in replaced form
@@ -1066,6 +1096,11 @@ struct State {
     cameras: Option<Arc<CameraList>>,
     /// Lists made.
     cameras_listed: u64,
+    /// The keeper's clock when the stop under way asked for its camera's
+    /// end: set in `stop`'s first critical section with `Phase::Stopping`,
+    /// cleared right after the function that ends the camera returned;
+    /// `None` otherwise. [`Keeper::view`] reads [`CameraEnd`] from it.
+    end_asked_at: Option<Instant>,
     quit: bool,
     /// The keeper thread has returned from `run` and dropped its source
     /// ([`ThreadEnd`]).
@@ -2003,6 +2038,7 @@ impl Keeper {
             .is_some_and(|started_on| *started_on != state.camera);
         let cameras_listed = state.cameras_listed;
         let replaced = replaced_in(&state, &self.shared, now);
+        let camera_end = camera_end_at(state.end_asked_at, now);
         drop(state);
         let reopening = reopening.is_some_and(|reopening| self.shared.ask_reopening(&reopening));
         let status = handle.as_ref().map(StatusHandle::status);
@@ -2044,6 +2080,7 @@ impl Keeper {
                 )
             }),
             replaced,
+            camera_end,
         }
     }
 
@@ -2153,6 +2190,7 @@ impl State {
             listed_at_device: 0,
             cameras: None,
             cameras_listed: 0,
+            end_asked_at: None,
             quit: false,
             thread_ended: false,
             poked: false,
@@ -3186,12 +3224,13 @@ fn publish(
     }
 }
 
-/// Stops `running` on this thread. The window sees `Stopping` first; then
-/// the preview's copies end, the loop is asked to stop, the camera is
-/// closed, and only then is the loop joined, so the camera goes off without
-/// waiting for the loop's threads, and the loop takes the closed feed for
-/// the stop rather than a capture error. The status stays readable while
-/// the join runs; then `Idle`.
+/// Stops `running` on this thread. The window sees `Stopping` with the
+/// camera's end awaited first; then the preview's copies end, the loop is
+/// asked to stop, the camera is ended (and the window sees that the end
+/// returned), and only then is the loop joined, so the camera goes off
+/// without waiting for the loop's threads, and the loop takes the closed
+/// feed for the stop rather than a capture error. The status stays readable
+/// while the join runs; then `Idle`.
 fn stop(shared: &Shared, running: Current) {
     let Current {
         camera,
@@ -3212,8 +3251,9 @@ fn stop(shared: &Shared, running: Current) {
     }
     pipeline.request_stop();
     // The two durations of a stop, so a slow quit names its cause.
-    let close_ms = timed_ms(shared, || close_camera(camera));
-    tracing::info!(close_ms, "loop stop: camera closed");
+    let close_ms = timed_ms(shared, || end_camera(camera));
+    end_returned(shared);
+    tracing::info!(close_ms, "loop stop: the camera's end returned");
     drop((reader, kept_stopper, kept_signals, stopper, signals));
     drop((reopening, reopen));
     let join_ms = timed_ms(shared, || pipeline.stop());
@@ -3243,11 +3283,13 @@ type TakenAtStop = (
     Option<Reopening>,
 );
 
-/// `stop`'s first critical section: the window sees `Stopping`, can no
-/// longer reopen, and the state's copies of the loop's handles are taken.
+/// `stop`'s first critical section: the window sees `Stopping` with the
+/// camera's end awaited from now, can no longer reopen, and the state's
+/// copies of the loop's handles are taken.
 fn begin_stopping(shared: &Shared) -> TakenAtStop {
     let mut state = shared.lock();
     state.phase = Phase::Stopping;
+    state.end_asked_at = Some((shared.now)());
     state.can_reopen = false;
     state.started_on = None;
     state.reader_last_known = None;
@@ -3261,6 +3303,23 @@ fn begin_stopping(shared: &Shared) -> TakenAtStop {
     taken
 }
 
+/// The camera's end returned: the window stops seeing it awaited, with the
+/// phase still `Stopping` while the loop is joined.
+fn end_returned(shared: &Shared) {
+    let mut state = shared.lock();
+    state.end_asked_at = None;
+    shared.announce_phase(state);
+}
+
+/// What the view says of a camera's end asked for at `asked_at`, at `now`.
+fn camera_end_at(asked_at: Option<Instant>, now: Instant) -> CameraEnd {
+    match asked_at {
+        None => CameraEnd::NotAwaited,
+        Some(at) if now.saturating_duration_since(at) >= END_BOUND => CameraEnd::Overdue,
+        Some(_) => CameraEnd::Awaited,
+    }
+}
+
 /// Runs `step` and returns how long it took, in whole milliseconds on the
 /// keeper's clock.
 fn timed_ms(shared: &Shared, step: impl FnOnce()) -> u64 {
@@ -3270,9 +3329,15 @@ fn timed_ms(shared: &Shared, step: impl FnOnce()) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Drops the camera, which closes it; a panic in that drop is logged (no
-/// payload) and the stop goes on.
-fn close_camera(camera: Box<dyn Send>) {
+/// Ends the camera by dropping its handle; a panic in that drop is logged
+/// (no payload) and the stop goes on. When it returns, the handle's drop
+/// has returned, and that is all the keeper knows: on Windows the drop may
+/// return at its own one-second bound rather than at the device's release
+/// (`garim-capture`'s Windows backend). ADR-0032's explicit end of the
+/// capture trait brings an outcome (ended by itself, ended by termination,
+/// not ended yet, ended after all), which the keeper publishes through the
+/// same [`LoopView::camera_end`] once it calls that end.
+fn end_camera(camera: Box<dyn Send>) {
     if catch_unwind(AssertUnwindSafe(move || drop(camera))).is_err() {
         tracing::error!("closing the camera panicked");
     }

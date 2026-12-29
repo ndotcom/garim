@@ -1548,3 +1548,7 @@ item is registered by default, put with the recommendation "yes": "전부
 권고대로 진행"):** the item is registered by default, in the shape above
 (piece E); no switch in Garim's Settings. A user who switches it off in
 Login Items & Extensions is left alone.
+
+## Amendment, 2026-12-29: rule 3 ends the camera, it does not drop it (ADR-0032)
+
+Rule 3 ("Release at once") closed the camera by dropping it, and the keeper took the drop's return for the close. With ADR-0032 the camera is ENDED (`Ends::end`), not dropped, before the loop's threads are joined, and a start waits for `Ended`: while an end is pending no start is made (ADR-0032, point 11). The times this record states for the close (the close beginning 0.5 to 2.1 s after the count reads zero) are unchanged; what changes is that the end's outcome is known and said. Built by the keeper's slice L2b; not built at this writing. (Entered by the coordinator; wording to be reviewed by the maintainer.)

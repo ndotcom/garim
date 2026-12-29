@@ -40,6 +40,7 @@ use crate::harden::{Outcome, Report};
 use crate::i18n::{self, LanguageChoice, Locale, Strings};
 use crate::install::{self, Paths};
 use crate::instance::{InstanceLock, Refusal, SharedLock};
+use crate::log_file::{Emptied, Filled, LogSlot};
 use garim_vision::SegmenterKind;
 
 use crate::pipeline::{landmark_factory, multiclass_shape_check, segmenter_factory, yunet_factory};
@@ -126,11 +127,35 @@ pub struct UsageError {
 /// Runtime switches. A second call changes nothing. Drops every event of
 /// the HTTP client and TLS (`updater::QUIET_LOG_TARGETS`), of the inference
 /// runtime's crate (`RUNTIME_LOG_TARGETS`) and of their modules: they log
-/// error texts and paths, which this log never carries.
-pub fn logging() {
+/// error texts and paths, which this log never carries. Garim's own
+/// records also go to `file` while it is filled (`log_file`); other
+/// libraries' records go to standard error alone.
+pub fn logging(file: LogSlot) {
     use tracing_subscriber::util::SubscriberInitExt as _;
     // An error means a logger is already installed; that one stays.
-    let _ = subscriber(std::io::stderr).try_init();
+    let _ = subscriber(writer(std::io::stderr, file)).try_init();
+}
+
+/// The writer of [`logging`]: every record to `standard_error`, and Garim's
+/// own ([`own`]) to `file` as well. The filter is asked before the slot's
+/// lock is taken, so other libraries' records take no lock.
+fn writer<E>(
+    standard_error: E,
+    file: LogSlot,
+) -> impl for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static
+where
+    E: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    use tracing_subscriber::fmt::writer::MakeWriterExt as _;
+    standard_error.and(file.with_filter(|meta| own(meta.target())))
+}
+
+/// Whether `target` is one of Garim's own crates or a module under one:
+/// its first path segment is `garim` or begins with `garim_` (every crate
+/// of the workspace).
+fn own(target: &str) -> bool {
+    let first = target.split("::").next().unwrap_or(target);
+    first == "garim" || first.starts_with("garim_")
 }
 
 /// The subscriber of [`logging`], writing to `writer`, without colour, at
@@ -324,6 +349,9 @@ pub enum Start {
 /// start again may have left it in a state the standard library does not
 /// promise (std resets `SIGPIPE` before `execve`).
 ///
+/// `log` is filled once the one-instance lock is held and emptied before
+/// it goes (`with_shared`); a start that holds no lock never fills it.
+///
 /// `Mode::Idle` with `Settled` first calls `lock(Start::Window)` for the
 /// one-instance lock (`instance`, ADR-0012 rule 2; `main`'s lock step
 /// first asks a running Garim to show its window, [`Start`]) and holds
@@ -387,6 +415,7 @@ pub fn run(
     accept_development: bool,
     hardened: &Report,
     environment: &StartEnvironment,
+    log: &LogSlot,
     open_window: impl FnOnce(&Settled, Option<Paths>, SharedLock, Option<Token>) -> ExitCode,
     open_camera: impl FnOnce(&Settled, SharedLock) -> ExitCode,
     reads: CameraReads,
@@ -401,13 +430,13 @@ pub fn run(
     match parse(args, accept_development) {
         Ok(Mode::Idle(paths)) => match environment {
             StartEnvironment::Settled(settled) => {
-                open_locked(settled, paths, None, open_window, lock, messages)
+                open_locked(settled, paths, None, log, open_window, lock, messages)
             }
             _ => no_window(environment, messages),
         },
         Ok(Mode::UpdateOutcome(token)) => match environment {
             StartEnvironment::Settled(settled) => {
-                open_locked(settled, None, Some(token), open_window, lock, messages)
+                open_locked(settled, None, Some(token), log, open_window, lock, messages)
             }
             _ => no_window(environment, messages),
         },
@@ -416,6 +445,7 @@ pub fn run(
             environment,
             crate::platform::camera_start_has_host(crate::platform::SYSTEM),
             reads,
+            log,
             open_camera,
             lock,
         ),
@@ -470,6 +500,7 @@ fn by_camera(
     environment: &StartEnvironment,
     has_host: bool,
     reads: CameraReads,
+    log: &LogSlot,
     open_camera: impl FnOnce(&Settled, SharedLock) -> ExitCode,
     lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
 ) -> ExitCode {
@@ -487,7 +518,7 @@ fn by_camera(
     }
     match environment {
         StartEnvironment::Settled(settled) if has_host => {
-            with_shared(instance, |lock| open_camera(settled, lock))
+            with_shared(instance, log, |lock| open_camera(settled, lock))
         }
         _ => {
             tracing::info!(
@@ -530,12 +561,46 @@ fn camera_refused(refusal: Refusal, taken: bool) -> ExitCode {
 
 /// Runs `f` with a second handle to `instance`, keeping this one until `f`
 /// has returned, so the lock outlives whatever `f` opens on every path, a
-/// failed window's included.
-fn with_shared(instance: InstanceLock, f: impl FnOnce(SharedLock) -> ExitCode) -> ExitCode {
+/// failed window's included. `log` is filled once the lock is held and
+/// emptied before this handle goes, so only the holder of the lock writes
+/// the log file: on a return by the explicit drop of the slot's guard
+/// before the lock's, and on an unwind because the guard, declared after
+/// the lock, drops first.
+fn with_shared(
+    instance: InstanceLock,
+    log: &LogSlot,
+    f: impl FnOnce(SharedLock) -> ExitCode,
+) -> ExitCode {
     let instance = SharedLock::new(std::cell::RefCell::new(instance));
+    let emptied = opened(log);
     let code = f(SharedLock::clone(&instance));
+    drop(emptied);
     drop(instance);
     code
+}
+
+/// Fills `log` and says how it went: one INFO line, with this build's
+/// version and architecture and how many start-up protection steps
+/// failed, when the file was opened (the only line in the file about what
+/// happened before the lock); one warning with the error's kind when it
+/// could not be had; nothing when the slot is off.
+pub(crate) fn note_fill(log: &LogSlot) {
+    match log.fill() {
+        Ok(Filled::Open) => tracing::info!(
+            version = env!("CARGO_PKG_VERSION"),
+            arch = std::env::consts::ARCH,
+            failed_steps = log.failed_steps(),
+            "log file opened"
+        ),
+        Ok(Filled::Off) => {}
+        Err(kind) => tracing::warn!(?kind, "log file not available"),
+    }
+}
+
+/// [`note_fill`], and the guard that empties `log` when it is dropped.
+fn opened(log: &LogSlot) -> Emptied {
+    note_fill(log);
+    Emptied(log.clone())
 }
 
 /// Takes the one-instance lock and opens the window while holding it; the
@@ -548,6 +613,7 @@ fn open_locked(
     settled: &Settled,
     paths: Option<Paths>,
     token: Option<Token>,
+    log: &LogSlot,
     open_window: impl FnOnce(&Settled, Option<Paths>, SharedLock, Option<Token>) -> ExitCode,
     lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
@@ -587,7 +653,9 @@ fn open_locked(
             return ExitCode::FAILURE;
         }
     };
-    with_shared(instance, |lock| open_window(settled, paths, lock, token))
+    with_shared(instance, log, |lock| {
+        open_window(settled, paths, lock, token)
+    })
 }
 
 /// The locale of the start lines. The settings file has no language yet,
@@ -1002,6 +1070,7 @@ mod tests {
             accept_development,
             hardened,
             environment,
+            &LogSlot::off(),
             opener,
             camera_opener,
             quiet_reads(),
@@ -1053,6 +1122,7 @@ mod tests {
                 false,
                 &done,
                 &settled,
+                &LogSlot::off(),
                 opener,
                 no_camera_host,
                 quiet_reads(),
@@ -1198,6 +1268,7 @@ mod tests {
                 true,
                 &done,
                 environment,
+                &LogSlot::off(),
                 opener,
                 no_camera_host,
                 quiet_reads(),
@@ -1552,6 +1623,10 @@ mod tests {
             ("installed", Token::Installed),
             ("in-use", Token::InUse),
             ("failed", Token::Failed),
+            // Sent by the Windows setup program when Garim itself holds its
+            // program file: well-formed and unknown, shown by the general
+            // sentence.
+            ("held-by-garim", Token::Unknown),
             ("restarted-later", Token::Unknown),
             ("-", Token::Unknown),
             (longest.as_str(), Token::Unknown),
@@ -1862,7 +1937,15 @@ mod tests {
                 step("lock");
                 lock(start)
             };
-            code = Some(by_camera(environment, has_host, reads, open, recorded));
+            let log = LogSlot::off();
+            code = Some(by_camera(
+                environment,
+                has_host,
+                reads,
+                &log,
+                open,
+                recorded,
+            ));
         });
         ByCamera {
             code: code.unwrap(),
@@ -1954,7 +2037,7 @@ mod tests {
         let dir = scratch.dir();
         let mut during = None;
         let held = instance::acquire(Some(&dir), 1, &mut || {}).unwrap();
-        let code = with_shared(held, |lock| {
+        let code = with_shared(held, &LogSlot::off(), |lock| {
             drop(lock);
             during = Some(instance::acquire(Some(&dir), 1, &mut || {}).err());
             ExitCode::from(OPENED)
@@ -1984,6 +2067,56 @@ mod tests {
             assert_eq!(steps(), ["event", "lock"]);
             assert_eq!(result.text.lines().count(), 1, "{}", result.text);
             assert!(result.text.contains("taken=true"), "{}", result.text);
+        }
+    }
+
+    /// Only a camera start that opens its host holds the lock long enough
+    /// to write the file; every early return ends before the slot is filled.
+    #[test]
+    fn a_camera_start_with_a_host_fills_the_slot_and_its_early_returns_do_not() {
+        let (_, settled) = settled();
+        let scratch = Scratch::new("log-camera-host");
+        let logs = scratch.dir().join("logs");
+        let slot = LogSlot::new(Some(logs.clone()), 0);
+        tracing::subscriber::with_default(file_logger(&slot), || {
+            let open = |_: &Settled, _: SharedLock| {
+                tracing::info!("inside-the-camera-start");
+                ExitCode::from(OPENED)
+            };
+            let code = by_camera(&settled, true, quiet_reads(), &slot, open, a_lock(&scratch));
+            assert_eq!(code, ExitCode::from(OPENED));
+            tracing::info!("after-the-camera-start");
+        });
+        let text = log_text(&logs);
+        assert!(text.contains("inside-the-camera-start"), "{text}");
+        assert!(!text.contains("after-the-camera-start"), "{text}");
+        for (name, console, has_host, held) in [
+            ("held", true, true, true),
+            ("off-console", false, true, false),
+            ("no-host", true, false, false),
+        ] {
+            let scratch = Scratch::new(&format!("log-camera-{name}"));
+            let logs = scratch.dir().join("logs");
+            let slot = LogSlot::new(Some(logs.clone()), 0);
+            let camera_reads = if console {
+                quiet_reads()
+            } else {
+                reads(console_no)
+            };
+            tracing::subscriber::with_default(file_logger(&slot), || {
+                let open = |_: &Settled, _: SharedLock| ExitCode::from(OPENED);
+                let free = a_lock(&scratch);
+                let lock = |start| {
+                    if held {
+                        Err(Refusal::Held)
+                    } else {
+                        free(start)
+                    }
+                };
+                let code = by_camera(&settled, has_host, camera_reads, &slot, open, lock);
+                assert_ne!(code, ExitCode::from(OPENED), "{name}");
+            });
+            assert!(!logs.exists(), "{name}");
         }
     }
 
@@ -2119,6 +2252,7 @@ mod tests {
             true,
             &done(),
             &settled,
+            &LogSlot::off(),
             opener,
             no_camera_host,
             quiet_reads(),
@@ -2153,6 +2287,7 @@ mod tests {
             true,
             &done(),
             &settled,
+            &LogSlot::off(),
             opener,
             no_camera_host,
             quiet_reads(),
@@ -2182,6 +2317,7 @@ mod tests {
                 true,
                 &done(),
                 &settled,
+                &LogSlot::off(),
                 opener,
                 no_camera_host,
                 quiet_reads(),
@@ -2413,5 +2549,184 @@ mod tests {
             tracing::Subscriber::max_level_hint(&subscriber(std::io::sink)),
             Some(LevelFilter::INFO)
         );
+    }
+
+    /// The text of the log file in `dir`, empty when there is none.
+    fn log_text(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("garim.log")).unwrap_or_default()
+    }
+
+    /// The writer `logging` builds, with `kept` in place of standard error.
+    #[test]
+    fn only_garims_own_records_reach_the_file() {
+        for target in ["garim", "garim_core::a", "garim_app::keeper"] {
+            assert!(own(target), "{target}");
+        }
+        for target in ["garimx", "ort", "eframe", "garimx::garim_app"] {
+            assert!(!own(target), "{target}");
+        }
+        let scratch = Scratch::new("log-own");
+        let dir = scratch.dir();
+        let slot = LogSlot::new(Some(dir.clone()), 0);
+        assert_eq!(slot.fill(), Ok(Filled::Open));
+        let kept = Kept::default();
+        let other = kept.clone();
+        let made = subscriber(writer(move || other.clone(), slot.clone()));
+        tracing::subscriber::with_default(made, || {
+            tracing::info!(target: "garim_app::x", "own-record");
+            tracing::info!(target: "eframe", "other-record");
+        });
+        let file = log_text(&dir);
+        assert!(file.contains("own-record"), "{file}");
+        assert!(!file.contains("other-record"), "{file}");
+        let text = kept.text();
+        assert!(text.contains("own-record") && text.contains("other-record"));
+    }
+
+    /// A slot on `logs` and the logger `logging` builds over it, with
+    /// standard error replaced by nothing.
+    fn file_logger(slot: &LogSlot) -> impl tracing::Subscriber + Send + Sync {
+        subscriber(writer(std::io::sink, slot.clone()))
+    }
+
+    #[test]
+    fn the_slot_is_filled_only_inside_the_lock_and_emptied_after() {
+        let scratch = Scratch::new("log-inside");
+        let logs = scratch.dir().join("logs");
+        let slot = LogSlot::new(Some(logs.clone()), 0);
+        let (_, settled) = settled();
+        let mut inside = None;
+        tracing::subscriber::with_default(file_logger(&slot), || {
+            let opener = |_: &Settled, _, _, _| {
+                tracing::info!("inside-the-window");
+                inside = Some(log_text(&logs));
+                ExitCode::from(OPENED)
+            };
+            let code = run(
+                args(&[]),
+                true,
+                &done(),
+                &settled,
+                &slot,
+                opener,
+                no_camera_host,
+                quiet_reads(),
+                a_lock(&scratch),
+                &mut Vec::new(),
+            );
+            assert_eq!(code, ExitCode::from(OPENED));
+            tracing::info!("after-the-run");
+        });
+        let inside = inside.unwrap();
+        assert!(inside.contains("inside-the-window"), "{inside}");
+        let after = log_text(&logs);
+        assert!(after.contains("inside-the-window"), "{after}");
+        assert!(!after.contains("after-the-run"), "{after}");
+        for (name, list) in [("held", args(&[])), ("self-check", a_missing_runtime())] {
+            let scratch = Scratch::new(&format!("log-none-{name}"));
+            let logs = scratch.dir().join("logs");
+            let slot = LogSlot::new(Some(logs.clone()), 0);
+            tracing::subscriber::with_default(file_logger(&slot), || {
+                let held = |_| Err(Refusal::Held);
+                let opener = |_: &Settled, _, _, _| ExitCode::from(OPENED);
+                let code = run(
+                    list.clone(),
+                    true,
+                    &done(),
+                    &settled,
+                    &slot,
+                    opener,
+                    no_camera_host,
+                    quiet_reads(),
+                    held,
+                    &mut Vec::new(),
+                );
+                assert_ne!(code, ExitCode::from(OPENED), "{name}");
+                tracing::info!("after-a-start-without-the-lock");
+            });
+            assert!(!logs.exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_window_still_empties_the_slot() {
+        let scratch = Scratch::new("log-panic");
+        let logs = scratch.dir().join("logs");
+        let slot = LogSlot::new(Some(logs.clone()), 0);
+        let held = instance::acquire(Some(&scratch.dir()), 1, &mut || {}).unwrap();
+        tracing::subscriber::with_default(file_logger(&slot), || {
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_shared(held, &slot, |_| {
+                    tracing::info!("before-the-panic");
+                    panic!("the window fails");
+                })
+            }));
+            assert!(failed.is_err());
+            tracing::info!("after-the-panic");
+        });
+        let text = log_text(&logs);
+        assert!(text.contains("before-the-panic"), "{text}");
+        assert!(!text.contains("after-the-panic"), "{text}");
+        assert!(instance::acquire(Some(&scratch.dir()), 1, &mut || {}).is_ok());
+    }
+
+    #[test]
+    fn a_record_before_the_fill_is_not_in_the_file_and_the_opened_line_is() {
+        let scratch = Scratch::new("log-opened");
+        let logs = scratch.dir().join("logs");
+        let slot = LogSlot::new(Some(logs.clone()), 2);
+        tracing::subscriber::with_default(file_logger(&slot), || {
+            tracing::info!("before-the-fill");
+            let emptied = opened(&slot);
+            tracing::info!("while-filled");
+            drop(emptied);
+            tracing::info!("after-the-guard");
+        });
+        let text = log_text(&logs);
+        assert!(!text.contains("before-the-fill"), "{text}");
+        assert!(!text.contains("after-the-guard"), "{text}");
+        assert!(text.contains("while-filled"), "{text}");
+        let line = text.lines().find(|line| line.contains("log file opened"));
+        let line = line.unwrap_or_else(|| panic!("no opened-line in {text}"));
+        assert!(line.contains(" INFO "), "{line}");
+        assert!(line.contains("version=") && line.contains(env!("CARGO_PKG_VERSION")));
+        assert!(line.contains("arch=") && line.contains(std::env::consts::ARCH));
+        assert!(line.contains("failed_steps=2"), "{line}");
+    }
+
+    /// On return and on unwind the slot is emptied before the lock goes:
+    /// the order of the drops, which no behaviour shows, is pinned here.
+    #[test]
+    fn with_shared_empties_the_log_before_the_lock_goes() {
+        let text = include_str!("start.rs").replace("\r\n", "\n");
+        let product: Vec<&str> = text
+            .lines()
+            .take_while(|line| line.trim() != "#[cfg(test)]")
+            .collect();
+        let Some(start) = product
+            .iter()
+            .position(|l| l.starts_with("fn with_shared("))
+        else {
+            panic!("start.rs has no line starting with `fn with_shared(`");
+        };
+        let Some(length) = product[start..].iter().position(|l| *l == "}") else {
+            panic!("`with_shared` has no closing brace at column 0");
+        };
+        let compact: String = product[start..=start + length]
+            .iter()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .copied()
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let body = compact.split_once("ExitCode{").map(|(_, body)| body);
+        let expected = concat!(
+            "letinstance=SharedLock::new(std::cell::RefCell::new(instance));",
+            "letemptied=opened(log);",
+            "letcode=f(SharedLock::clone(&instance));",
+            "drop(emptied);drop(instance);code}"
+        );
+        assert_eq!(body, Some(expected), "{compact}");
     }
 }
