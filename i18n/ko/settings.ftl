@@ -46,6 +46,9 @@ language-name-de = Deutsch
 language-name-es = Español
 language-name-fr = Français
 language-name-pt-br = Português (Brasil)
+language-name-id = Bahasa Indonesia
+language-name-pl = Polski
+language-name-tr = Türkçe
 # draft (A4-6): not yet confirmed by the maintainer
 settings-language-note = 다음에 가림을 열 때 바뀌어요.
 # 자동 업데이트 (ADR-0029), shown on macOS and Windows (not on Linux).

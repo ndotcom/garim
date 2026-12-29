@@ -60,6 +60,9 @@ const DE_FILES: [&str; 9] = files!("de");
 const FR_FILES: [&str; 9] = files!("fr");
 const ES_FILES: [&str; 9] = files!("es");
 const PT_BR_FILES: [&str; 9] = files!("pt-BR");
+const PL_FILES: [&str; 9] = files!("pl");
+const TR_FILES: [&str; 9] = files!("tr");
+const ID_FILES: [&str; 9] = files!("id");
 
 // The files by name, for the tests that read one of them.
 #[cfg(test)]
@@ -129,6 +132,12 @@ pub enum Locale {
     Es,
     /// Portuguese as written in Brazil.
     PtBr,
+    /// Polish.
+    Pl,
+    /// Turkish.
+    Tr,
+    /// Indonesian.
+    Id,
     /// `en` through the pseudo transform (accents, longer text, brackets);
     /// for tests and debug builds only.
     Pseudo,
@@ -153,18 +162,27 @@ pub enum LanguageChoice {
     Es,
     /// Portuguese as written in Brazil, whatever the system says.
     PtBr,
+    /// Polish, whatever the system says.
+    Pl,
+    /// Turkish, whatever the system says.
+    Tr,
+    /// Indonesian, whatever the system says.
+    Id,
 }
 
 impl Locale {
     /// The shipped languages in the order the Language select lists them:
     /// by their own names in code-point order. [`Locale::Pseudo`] is not
     /// among them.
-    pub const SHIPPED: [Locale; 6] = [
+    pub const SHIPPED: [Locale; 9] = [
+        Locale::Id,
         Locale::De,
         Locale::En,
         Locale::Es,
         Locale::Fr,
+        Locale::Pl,
         Locale::PtBr,
+        Locale::Tr,
         Locale::Ko,
     ];
 
@@ -179,6 +197,9 @@ impl Locale {
             Locale::Fr => "fr",
             Locale::Es => "es",
             Locale::PtBr => "pt-BR",
+            Locale::Pl => "pl",
+            Locale::Tr => "tr",
+            Locale::Id => "id",
             Locale::Pseudo => "en-XA",
         }
     }
@@ -194,6 +215,9 @@ impl Locale {
             Locale::Fr => "language-name-fr",
             Locale::Es => "language-name-es",
             Locale::PtBr => "language-name-pt-br",
+            Locale::Pl => "language-name-pl",
+            Locale::Tr => "language-name-tr",
+            Locale::Id => "language-name-id",
         }
     }
 
@@ -206,6 +230,9 @@ impl Locale {
             Locale::Fr => &FR_FILES,
             Locale::Es => &ES_FILES,
             Locale::PtBr => &PT_BR_FILES,
+            Locale::Pl => &PL_FILES,
+            Locale::Tr => &TR_FILES,
+            Locale::Id => &ID_FILES,
         }
     }
 
@@ -230,6 +257,9 @@ impl LanguageChoice {
             LanguageChoice::Fr => Some(Locale::Fr),
             LanguageChoice::Es => Some(Locale::Es),
             LanguageChoice::PtBr => Some(Locale::PtBr),
+            LanguageChoice::Pl => Some(Locale::Pl),
+            LanguageChoice::Tr => Some(Locale::Tr),
+            LanguageChoice::Id => Some(Locale::Id),
         }
     }
 
@@ -242,6 +272,9 @@ impl LanguageChoice {
             Locale::Fr => Some(LanguageChoice::Fr),
             Locale::Es => Some(LanguageChoice::Es),
             Locale::PtBr => Some(LanguageChoice::PtBr),
+            Locale::Pl => Some(LanguageChoice::Pl),
+            Locale::Tr => Some(LanguageChoice::Tr),
+            Locale::Id => Some(LanguageChoice::Id),
             Locale::Pseudo => None,
         }
     }
@@ -864,6 +897,9 @@ mod tests {
             Locale::Fr => [("installer", FR_INSTALLER), ("macos", FR_MACOS)],
             Locale::Es => [("installer", ES_INSTALLER), ("macos", ES_MACOS)],
             Locale::PtBr => [("installer", PT_BR_INSTALLER), ("macos", PT_BR_MACOS)],
+            Locale::Pl => [("installer", PL_INSTALLER), ("macos", PL_MACOS)],
+            Locale::Tr => [("installer", TR_INSTALLER), ("macos", TR_MACOS)],
+            Locale::Id => [("installer", ID_INSTALLER), ("macos", ID_MACOS)],
         }
     }
 
@@ -1487,6 +1523,9 @@ mod tests {
     const FR_MACOS: &str = include_str!("../../../i18n/fr/macos.ftl");
     const ES_MACOS: &str = include_str!("../../../i18n/es/macos.ftl");
     const PT_BR_MACOS: &str = include_str!("../../../i18n/pt-BR/macos.ftl");
+    const PL_MACOS: &str = include_str!("../../../i18n/pl/macos.ftl");
+    const TR_MACOS: &str = include_str!("../../../i18n/tr/macos.ftl");
+    const ID_MACOS: &str = include_str!("../../../i18n/id/macos.ftl");
     const MACOS_USAGE_ID: &str = "camera-usage-description";
 
     #[test]
@@ -1558,6 +1597,9 @@ mod tests {
     const FR_INSTALLER: &str = include_str!("../../../i18n/fr/installer.ftl");
     const ES_INSTALLER: &str = include_str!("../../../i18n/es/installer.ftl");
     const PT_BR_INSTALLER: &str = include_str!("../../../i18n/pt-BR/installer.ftl");
+    const PL_INSTALLER: &str = include_str!("../../../i18n/pl/installer.ftl");
+    const TR_INSTALLER: &str = include_str!("../../../i18n/tr/installer.ftl");
+    const ID_INSTALLER: &str = include_str!("../../../i18n/id/installer.ftl");
     const INSTALLER_IDS: [&str; 33] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
@@ -3073,8 +3115,140 @@ mod tests {
                 words: &["epi"],
                 parts: PT_BR_FORBIDDEN_PARTS,
             },
+            Locale::Pl => Forbidden {
+                words: &[],
+                parts: PL_FORBIDDEN_PARTS,
+            },
+            Locale::Tr => TR_FORBIDDEN,
+            Locale::Id => Forbidden {
+                words: &[],
+                parts: ID_FORBIDDEN_PARTS,
+            },
         }
     }
+
+    /// Polish's forbidden parts, from the Polish glossary's "Forbidden word
+    /// stems" (`ukry[wtćj]` as its four spellings). Of `nadz[oó]r` the
+    /// nouns `nadzór`, `nadzoru` and `nadzorem` are parts; the stem `nadzor`
+    /// itself stays out, because Polish Help names "nadzorowania
+    /// egzaminów", the proctoring software the story is about, not anything
+    /// Garim does.
+    const PL_FORBIDDEN_PARTS: &[&str] = &[
+        "anonim",
+        "tożsam",
+        "identyfik",
+        "ukryw",
+        "ukryt",
+        "ukryć",
+        "ukryj",
+        "skryw",
+        "rozpozna",
+        "maskow",
+        "maseczk",
+        "chirurg",
+        "ffp",
+        "respirator",
+        "ochron",
+        "prywatno",
+        "zasłon",
+        "kamufl",
+        "przebran",
+        "incognito",
+        "inwigil",
+        "nadzór",
+        "nadzoru",
+        "nadzorem",
+        "monitorow",
+        "bezpiecz",
+    ];
+
+    /// Turkish's forbidden wording, from the Turkish glossary's "Forbidden
+    /// word stems", read in Turkish lower case ([`lowered`]). The verb
+    /// `maskele…` is caught by its parts and its imperative as a whole word,
+    /// so that the plural noun "maskeler" and its case forms stay allowed;
+    /// the verb's own form "maskeler" cannot be told from that noun.
+    /// `tanı(ma|mak|n[ıa]|r|yor|yabil)` is spelled out as parts, so that
+    /// "tanıştırıldığım" passes. `gözetim` is left out: Turkish Help names
+    /// "sınav gözetimi", the proctoring software the story is about, not
+    /// anything Garim does.
+    const TR_FORBIDDEN: Forbidden = Forbidden {
+        words: &["maskele"],
+        parts: &[
+            "anonim",
+            "kimlik",
+            "kimliğ",
+            "gizle",
+            "gizli",
+            "sakla",
+            "saklı",
+            "tanıma",
+            "tanını",
+            "tanına",
+            "tanır",
+            "tanıyor",
+            "tanıyabil",
+            "koru",
+            "cerrahi",
+            "tıbbi",
+            "solunum",
+            "ffp",
+            "n95",
+            "maskelem",
+            "maskelen",
+            "maskeled",
+            "maskeley",
+            "maskeliyor",
+            "maskelet",
+            "örtbas",
+            "örtün",
+            "peçe",
+            "tesettür",
+            "gözetle",
+            "mahrem",
+            "kamufla",
+            "kılık",
+            "casus",
+        ],
+    };
+
+    /// Indonesian's forbidden parts, from the Indonesian glossary's
+    /// "Forbidden word stems", the nasalised forms its prefixes make
+    /// included. Of `awas` the forms `awasan` and `awasi` are parts; the bare
+    /// stem stays out, because Indonesian Help names "pengawas ujian", the
+    /// proctor of the story, not anything Garim does.
+    const ID_FORBIDDEN_PARTS: &[&str] = &[
+        "anonim",
+        "identitas",
+        "sembunyi",
+        "nyembunyi",
+        "samar",
+        "nyamar",
+        "rahasia",
+        "kenal",
+        "ngenal",
+        "lindung",
+        "medis",
+        "bedah",
+        "respirator",
+        "n95",
+        "kamuflase",
+        "kedok",
+        "topeng",
+        "cadar",
+        "niqab",
+        "burqa",
+        "burka",
+        "hijab",
+        "jilbab",
+        "kerudung",
+        "penutup wajah",
+        "awasan",
+        "awasi",
+        "pantau",
+        "mantau",
+        "intai",
+        "privasi",
+    ];
 
     /// French's forbidden wording, from the French glossary's "Forbidden
     /// word stems". Whole words where a part would catch an allowed word:
@@ -3184,23 +3358,47 @@ mod tests {
     ];
 
     /// Each forbidden word or part `texts` hold in `locale`, with its text.
+    /// The language's own words and parts are looked for in its own lower
+    /// case ([`lowered`]), English's words in the standard one.
     fn forbidden_problems(locale: Locale, texts: &[String]) -> Vec<String> {
         let forbidden = forbidden(locale);
         // English's whole words count in every language's Help as well: an
         // English word left in a translation is as much a claim.
-        let mut all_words: Vec<&str> = forbidden.words.to_vec();
-        if !matches!(locale, Locale::En | Locale::Pseudo) {
-            all_words.extend(self::forbidden(Locale::En).words);
-        }
+        let english: &[&str] = match locale {
+            Locale::En | Locale::Pseudo => &[],
+            _ => self::forbidden(Locale::En).words,
+        };
         let mut problems = Vec::new();
         for text in texts {
-            let lower = text.to_lowercase();
-            let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
-            let found = all_words.iter().filter(|word| words.contains(word));
-            let found = found.chain(forbidden.parts.iter().filter(|part| lower.contains(*part)));
+            let plain = text.to_lowercase();
+            let folded = lowered(locale, text);
+            let is_split = |c: char| !c.is_alphanumeric();
+            let plain_words: Vec<&str> = plain.split(is_split).collect();
+            let folded_words: Vec<&str> = folded.split(is_split).collect();
+            let found = forbidden.words.iter().filter(|w| folded_words.contains(w));
+            let found = found.chain(english.iter().filter(|w| plain_words.contains(w)));
+            let found = found.chain(forbidden.parts.iter().filter(|p| folded.contains(*p)));
             problems.extend(found.map(|hit| format!("{hit}: {text}")));
         }
         problems
+    }
+
+    /// `text` in lower case as `locale` writes it. Turkish has two pairs of
+    /// the letter I (İ/i and I/ı), which the standard lower-casing does not
+    /// know.
+    fn lowered(locale: Locale, text: &str) -> String {
+        match locale {
+            Locale::Tr => text.replace('İ', "i").replace('I', "ı").to_lowercase(),
+            Locale::En
+            | Locale::Ko
+            | Locale::De
+            | Locale::Fr
+            | Locale::Es
+            | Locale::PtBr
+            | Locale::Pl
+            | Locale::Id
+            | Locale::Pseudo => text.to_lowercase(),
+        }
     }
 
     /// Every message of `locale`'s `help.ftl` as each system's window
@@ -3271,6 +3469,73 @@ mod tests {
         assert_eq!(forbidden_problems(Locale::PtBr, &portuguese).len(), 1);
         let portuguese = texts(&["Garim cobre seu rosto com a máscara."]);
         assert!(forbidden_problems(Locale::PtBr, &portuguese).is_empty());
+        let polish = texts(&["Garim ukrywa twarz."]);
+        assert_eq!(forbidden_problems(Locale::Pl, &polish).len(), 1);
+        let polish = texts(&["Garim zakrywa twarz maską."]);
+        assert!(forbidden_problems(Locale::Pl, &polish).is_empty());
+        let turkish = texts(&["Garim yüzünüzü gizler."]);
+        assert_eq!(forbidden_problems(Locale::Tr, &turkish).len(), 1);
+        let turkish = texts(&["Garim yüzünüze maske yerleştirir."]);
+        assert!(forbidden_problems(Locale::Tr, &turkish).is_empty());
+        let indonesian = texts(&["Garim menyembunyikan wajah."]);
+        assert!(!forbidden_problems(Locale::Id, &indonesian).is_empty());
+        let indonesian = texts(&["Garim menutupi wajah dengan masker."]);
+        assert!(forbidden_problems(Locale::Id, &indonesian).is_empty());
+    }
+
+    /// The Turkish guard reads Turkish's own stems in Turkish lower case,
+    /// where `I` is `ı` and `İ` is `i`, so an upper-case forbidden word is
+    /// caught; English's words are read in the standard lower case, so an
+    /// English word in capitals is caught too. The plural noun "maskeler"
+    /// passes; the verb `maskele…` (its causative included) does not. Each
+    /// case names the stems the guard must report, and only those.
+    #[test]
+    fn the_turkish_guard_folds_its_two_letters_i() {
+        let cases: [(&str, &[&str]); 10] = [
+            ("KILIK değiştirmek", &["kılık"]),
+            ("SAKLI", &["saklı"]),
+            ("Gİzle", &["gizle"]),
+            ("TANIMA", &["tanıma"]),
+            ("Garim PRIVATE değil.", &["private"]),
+            ("Garim yüzünüzü maskeleyerek örter.", &["maskeley"]),
+            ("Yüzü maskeletmek", &["maskelet"]),
+            ("Yüz örtülüyor", &[]),
+            ("maskeler", &[]),
+            ("Maskeler ve maskelerin rengi", &[]),
+        ];
+        let mut wrong = Vec::new();
+        for (text, expected) in cases {
+            let problems = forbidden_problems(Locale::Tr, &[text.to_owned()]);
+            let found: Vec<&str> = problems
+                .iter()
+                .filter_map(|problem| problem.split_once(": "))
+                .map(|(hit, _)| hit)
+                .collect();
+            if found != expected {
+                wrong.push(format!("{text}: found {found:?}, expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The names of the files among `files` (name, text) that hold a
+    /// combining dot above (U+0307): in Turkish a decomposed `İ` (`I` and U+0307) would not fold to `i`
+    /// in [`lowered`], so the guard could miss a forbidden stem.
+    fn combining_dots(files: &[(&str, &str)]) -> Vec<String> {
+        files
+            .iter()
+            .filter(|(_, text)| text.contains('\u{0307}'))
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    }
+
+    /// No Turkish file holds a combining dot above; the check finds one.
+    #[test]
+    fn the_turkish_files_hold_no_combining_dot() {
+        let found = combining_dots(&all_files_of(Locale::Tr));
+        assert!(found.is_empty(), "{found:?}");
+        let fixture = [("good", "Gİzle"), ("bad", "GI\u{0307}zle")];
+        assert_eq!(combining_dots(&fixture), ["bad"]);
     }
 
     /// The sentence the confirmation adds after its body where "show as
@@ -3426,6 +3691,53 @@ mod tests {
                     // main, Files/Languages/BrazilianPortuguese.isl):
                     // ButtonInstall=&Instalar.
                     "Instalar",
+                ],
+            },
+            // Polish marks „so”. The terms and their sources are the
+            // translators' `quotes.txt`.
+            Locale::Pl => Quotes {
+                open: '„',
+                close: '”',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (pl), "System software from developer
+                // “%@” was blocked from loading." -> "Wczytywanie
+                // oprogramowania systemowego od dewelopera „%@” zostało
+                // zablokowane."
+                alert_blocked: Some("zablokowane"),
+                platform: &[
+                    // Inno Setup Polish.isl (jrsoftware/issrc main,
+                    // Files/Languages/Polish.isl, official):
+                    // ButtonInstall=&Instaluj.
+                    "Instaluj",
+                ],
+            },
+            Locale::Tr => Quotes {
+                open: '“',
+                close: '”',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (tr), "System software from developer
+                // “%@” was blocked from loading." -> "“%@” geliştiricisine
+                // ait sistem yazılımının yüklenmesi engellendi."
+                alert_blocked: Some("engellendi"),
+                platform: &[
+                    // Inno Setup Turkish.isl (jrsoftware/issrc main,
+                    // Files/Languages/Turkish.isl, official): ButtonInstall=&Kur.
+                    "Kur",
+                ],
+            },
+            Locale::Id => Quotes {
+                open: '“',
+                close: '”',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (id), "System software from developer
+                // “%@” was blocked from loading." -> "Perangkat lunak sistem
+                // dari pengembang “%@” diblokir dari pemuatan."
+                alert_blocked: Some("diblokir"),
+                platform: &[
+                    // Inno Setup Default.isl at is-6_7_1: ButtonInstall=&Install.
+                    // Setup is shown in English for this language: Inno Setup
+                    // ships Indonesian.isl only among its unofficial files.
+                    "Install",
                 ],
             },
         }
@@ -4004,12 +4316,44 @@ mod tests {
         assert_eq!(resolve(LanguageChoice::System, &tags), Locale::De);
     }
 
+    /// A Polish, Turkish or Indonesian system gets that language whatever
+    /// its region or form. The old code `in` (deprecated in the IANA
+    /// language subtag registry, its preferred value `id`) is not read as
+    /// Indonesian: it is skipped as any unknown tag is, so the next language
+    /// decides.
+    #[test]
+    fn resolve_finds_polish_turkish_and_indonesian() {
+        let cases = [
+            (Locale::Pl, &["pl", "pl-PL"][..]),
+            (Locale::Tr, &["tr", "tr-TR", "tr-CY"][..]),
+            (Locale::Id, &["id", "id-ID", "id_ID.UTF-8"][..]),
+        ];
+        for (expected, tags) in cases {
+            for tag in tags {
+                let found = resolve(LanguageChoice::System, &system(&[tag]));
+                assert_eq!(found, expected, "{tag}");
+            }
+        }
+        let tags = system(&["in"]);
+        assert_eq!(resolve(LanguageChoice::System, &tags), Locale::En);
+        let tags = system(&["in-ID", "pl"]);
+        assert_eq!(resolve(LanguageChoice::System, &tags), Locale::Pl);
+    }
+
     /// Every language but the pseudo locale is shipped, once, and its tag
     /// and its choice lead back to it.
     #[test]
     fn shipped_holds_every_language_but_pseudo_once() {
         let must_ship = |locale: Locale| match locale {
-            Locale::En | Locale::Ko | Locale::De | Locale::Fr | Locale::Es | Locale::PtBr => true,
+            Locale::En
+            | Locale::Ko
+            | Locale::De
+            | Locale::Fr
+            | Locale::Es
+            | Locale::PtBr
+            | Locale::Pl
+            | Locale::Tr
+            | Locale::Id => true,
             Locale::Pseudo => false,
         };
         // Every variant by hand: `must_ship` cannot be left incomplete, and
@@ -4022,6 +4366,9 @@ mod tests {
             Locale::Fr,
             Locale::PtBr,
             Locale::Ko,
+            Locale::Pl,
+            Locale::Tr,
+            Locale::Id,
             Locale::Pseudo,
         ];
         for locale in every {
@@ -4095,13 +4442,16 @@ mod tests {
         assert_eq!(LanguageChoice::default(), LanguageChoice::System);
     }
 
-    const LANGUAGE_NAMES: [(&str, &str); 6] = [
+    const LANGUAGE_NAMES: [(&str, &str); 9] = [
         ("language-name-de", "Deutsch"),
         ("language-name-en", "English"),
         ("language-name-es", "Español"),
         ("language-name-fr", "Français"),
+        ("language-name-id", "Bahasa Indonesia"),
         ("language-name-ko", "한국어"),
+        ("language-name-pl", "Polski"),
         ("language-name-pt-br", "Português (Brasil)"),
+        ("language-name-tr", "Türkçe"),
     ];
 
     /// Each language is named in its own language whatever the window's

@@ -2847,7 +2847,9 @@ mod tests {
     /// Language select's entry, labelled through `Locale::endonym_id`);
     /// `LanguageChoice::Ko` stands twice in `i18n.rs`
     /// (`LanguageChoice::locale` and `fixed`), once in `settings.rs`
-    /// (`ALL_LANGUAGES`) and once in `settings_view.rs` (`LANGUAGES`). Those
+    /// (`ALL_LANGUAGES`) and once in `settings_view.rs` (`LANGUAGES`). A tag
+    /// literal that product code also uses for something else is counted
+    /// with those uses ([`other_uses`]). Those
     /// two hand lists are held to `Locale::SHIPPED` by their own tests
     /// (`the_languages_are_system_then_the_shipped_ones` and
     /// `language_row_lists_no_pseudo_locale`). English is left out: its tag
@@ -2859,7 +2861,19 @@ mod tests {
         let at = |file: &str, count: usize| (format!("src/{file}"), count);
         for locale in Locale::SHIPPED.into_iter().filter(|l| *l != Locale::En) {
             let tag = format!("\"{}\"", locale.tag());
-            assert_eq!(occurrences(&files, &tag), [at("i18n.rs", 2)], "{tag}");
+            let mut expected_tag: Vec<(String, usize)> = other_uses(locale)
+                .iter()
+                .map(|(file, count)| at(file, *count))
+                .chain([at("i18n.rs", 2)])
+                .collect();
+            expected_tag.sort();
+            assert_eq!(
+                occurrences(&files, &tag),
+                expected_tag,
+                "{tag}: besides i18n.rs, only the uses `other_uses` names \
+                 (the stored camera's key and a debug field); update \
+                 `other_uses` if a legitimate use was added"
+            );
             let named = format!("Locale::{locale:?}");
             let outside: Vec<(String, usize)> = occurrences(&files, &named)
                 .into_iter()
@@ -2873,6 +2887,28 @@ mod tests {
                 at("window/settings_view.rs", 1),
             ];
             assert_eq!(occurrences(&files, &chosen), expected, "{chosen}");
+        }
+    }
+
+    /// The product files (under `src/`) that use `locale`'s tag literal for
+    /// something other than the language, with how often; checked by
+    /// `no_second_list_of_languages_stands_in_product_code`.
+    fn other_uses(locale: garim_app::i18n::Locale) -> &'static [(&'static str, usize)] {
+        use garim_app::i18n::Locale;
+        match locale {
+            Locale::En
+            | Locale::Ko
+            | Locale::De
+            | Locale::Fr
+            | Locale::Es
+            | Locale::PtBr
+            | Locale::Pl
+            | Locale::Tr
+            | Locale::Pseudo => &[],
+            // `"id"` is also the key of the stored camera's identifier in
+            // the settings file's `[camera]` table (read and written) and a
+            // field name in `artwork.rs`'s `Debug` output.
+            Locale::Id => &[("artwork.rs", 1), ("settings.rs", 2)],
         }
     }
 

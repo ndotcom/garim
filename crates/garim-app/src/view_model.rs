@@ -8878,9 +8878,15 @@ mod tests {
         let unit = match locale {
             // French systems show megabytes as "Mo" (mégaoctet).
             Locale::Fr => "Mo",
-            Locale::En | Locale::Ko | Locale::De | Locale::Es | Locale::PtBr | Locale::Pseudo => {
-                "MB"
-            }
+            Locale::En
+            | Locale::Ko
+            | Locale::De
+            | Locale::Es
+            | Locale::PtBr
+            | Locale::Pl
+            | Locale::Tr
+            | Locale::Id
+            | Locale::Pseudo => "MB",
         };
         let megabytes = format!("{}{unit}", crate::own_cover::MAX_BYTES / (1024 * 1024));
         // `char::is_whitespace` covers U+00A0 and U+202F too.
