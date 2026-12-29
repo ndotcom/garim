@@ -67,7 +67,11 @@ paths:
   address `https://github.com/ndotcom`; the second and the releases page
   added on the maintainer's word of 2026-12-08, "응", the maker's GitHub
   address on their word of 2026-12-14, "열리게"; ADR-0007) and
-  never one built from input or read from a file (issue #220); and the
+  never one built from input or read from a file (issue #220), and the
+  folder of Garim's own log file, whose path Garim computes from the
+  system's known folder and the fixed names `garim` and `logs`, never
+  from input, a setting or a file (ADR-0032; the maintainer's word of
+  2026-12-29, "승인", to this clause as it was shown to them); and the
   same module may tell the user that the window cannot be opened: one
   `MessageBoxW` call through `windows-sys`, on the main thread, once,
   when the drawing surface cannot be made, with a title and a text that
