@@ -566,10 +566,19 @@ fn only_three_send_errors_hand_the_message_back() {
     );
 }
 
+/// Two strangers, then THE request of this process: with a patience of
+/// two messages the strangers spend it, so the request behind them is
+/// never answered. A host that did not count strangers would take it and
+/// answer. The request dies queued with the endpoint, and its reply port
+/// gets only the kernel's send-once notice.
 #[test]
 fn strangers_spend_the_patience() {
     let endpoint = Endpoint::open().unwrap();
     let to = send_right_to(&endpoint);
+    // A checked-in endpoint queues two messages (measured); three are
+    // lined up here. In this one process the send right's name is the
+    // endpoint's receive right's name too.
+    assert_eq!(mach::set_queue_limit(to.name(), 5), 0);
     let value = fresh_value();
     for _ in 0..2 {
         assert_eq!(
@@ -577,14 +586,19 @@ fn strangers_spend_the_patience() {
             0
         );
     }
-    let name = endpoint.name().to_owned();
+    let reply_on = mach::reply_port().unwrap();
+    mach::send(&to, REQUEST_ID, value.bytes(), Some(&reply_on), LONG).unwrap();
     let memory = MemoryEntry::new(SMALL).unwrap();
     let host = endpoint.admit(&own(), &value, &memory, patience(2));
     assert_eq!(host.err(), Some(RendezvousError::NobodyCame));
-    // The endpoint is gone with the spent patience: a child that comes
-    // after it is not admitted.
-    let late = join(&name, &value, &own(), patience(1));
-    assert!(matches!(late, Err(RendezvousError::Mach(_))));
+    assert_eq!(
+        mach::receive(&reply_on, LONG).unwrap().id,
+        mach::NOTIFY_SEND_ONCE
+    );
+    assert_eq!(
+        mach::receive(&reply_on, Duration::ZERO).err(),
+        Some(mach::MachError::TimedOut)
+    );
 }
 
 /// A descriptor of another type (out-of-line memory, type 1) where a port

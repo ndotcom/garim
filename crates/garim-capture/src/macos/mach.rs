@@ -382,8 +382,8 @@ pub(crate) fn reply_port() -> Result<ReceiveRight, MachError> {
 
 /// A simple message to `to`: `id` and `body` (padded to whole words with
 /// zeros); `reply` becomes a send-once right the receiver may answer on.
-/// Waits at most `wait` for room in `to`'s queue. Rights the kernel hands
-/// back after a timed-out send are released.
+/// Waits at most `wait` for room in `to`'s queue. Rights are released
+/// after a send that was handed back (see `Buffer::after_send`).
 pub(crate) fn send(
     to: &SendRight,
     id: i32,
@@ -667,10 +667,23 @@ impl Buffer {
     /// released: when the body's copy-in fails after the header's, the
     /// kernel has itself destroyed the header's rights (a moved reply
     /// right included), and releasing that name again could release
-    /// another right that has since been given the same name. The accepted
-    /// cost: after a header copy-in error other than an invalid
-    /// destination (which the well-formed messages of this module do not
-    /// cause), a moved reply right stays in this process until it ends.
+    /// another right that has since been given the same name.
+    ///
+    /// Unlike Apple's function, which compares the code exactly, the code
+    /// is read here with its modifier bits masked off ([`classify`]). That
+    /// is safe: a modifier bit says that some copy-out ran short of space,
+    /// and a name whose copy-out failed comes back null or dead, which the
+    /// releases here skip. The kernel itself compares a masked code where
+    /// it handles the receive body error.
+    ///
+    /// The accepted cost: after a header copy-in error other than an
+    /// invalid destination (which the well-formed messages of this module
+    /// do not cause), a moved reply right stays in this process until it
+    /// ends. So it does after `MACH_SEND_NO_BUFFER`, which has two origins,
+    /// only one of which hands the message back; they cannot be told apart,
+    /// so nothing is released. In `answer` the moved reply right can then
+    /// stay until the process ends, and the requester waits out its own
+    /// bound.
     fn after_send(&mut self, code: kern_return_t) -> Result<(), MachError> {
         let error = match classify(code) {
             Outcome::Success => return Ok(()),
@@ -820,6 +833,13 @@ unsafe extern "C" {
         flavor: c_int,
         info: *mut u32,
         count: *mut u32,
+    ) -> kern_return_t;
+    fn mach_port_set_attributes(
+        task: mach_port_t,
+        name: mach_port_t,
+        flavor: c_int,
+        info: *const u32,
+        count: u32,
     ) -> kern_return_t;
     fn mach_port_request_notification(
         task: mach_port_t,
@@ -1034,4 +1054,14 @@ pub(crate) fn request_notification(
     unsafe {
         mach_port_request_notification(task(), name, id, 1, notify.0, MAKE_SEND_ONCE, &mut previous)
     }
+}
+
+/// Sets the queue limit of the port whose receive right `name` denotes in
+/// this process (`MACH_PORT_LIMITS_INFO`, `mach/port.h`): a checked-in
+/// endpoint queues fewer messages than a test may need to line up.
+#[cfg(test)]
+pub(crate) fn set_queue_limit(name: mach_port_t, limit: u32) -> kern_return_t {
+    // SAFETY: `limit` is the one word of `mach_port_limits_t`, read by the
+    // call while it lives.
+    unsafe { mach_port_set_attributes(task(), name, 1, &limit, 1) }
 }
