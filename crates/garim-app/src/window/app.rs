@@ -2110,7 +2110,8 @@ struct App {
     /// into a failed start, while none was made.
     start_failed_seen: bool,
     /// The warning that the camera's end has not returned was given for
-    /// the end now overdue; cleared by a pass that reads no end awaited.
+    /// the end now overdue; cleared by a pass that reads no end awaited or
+    /// an end only awaited (a new stop).
     end_overdue_logged: bool,
     /// The platform's lock watch ([`platform::watch_lock`]), held only so
     /// that it runs for the app's life: dropping it at quit stops it
@@ -6111,15 +6112,16 @@ impl App {
 
     /// One warning, in fixed words, at the first pass (drawn or not) whose
     /// facts read the camera's end overdue, and none more for that end: the
-    /// mark is cleared by a pass that reads no end awaited.
+    /// mark is cleared by a pass that reads no end awaited or an end only
+    /// awaited, since a newly awaited end is always a new stop.
     fn log_overdue_end(&mut self, end: CameraEnd) {
         match end {
             CameraEnd::Overdue if !self.end_overdue_logged => {
                 tracing::warn!("the camera's end has not returned");
                 self.end_overdue_logged = true;
             }
-            CameraEnd::NotAwaited => self.end_overdue_logged = false,
-            CameraEnd::Overdue | CameraEnd::Awaited => {}
+            CameraEnd::NotAwaited | CameraEnd::Awaited => self.end_overdue_logged = false,
+            CameraEnd::Overdue => {}
         }
     }
 

@@ -3333,10 +3333,10 @@ fn timed_ms(shared: &Shared, step: impl FnOnce()) -> u64 {
 /// (no payload) and the stop goes on. When it returns, the handle's drop
 /// has returned, and that is all the keeper knows: on Windows the drop may
 /// return at its own one-second bound rather than at the device's release
-/// (`garim-capture`'s Windows backend). The capture trait's explicit end
-/// will bring an outcome (ended by itself, ended by termination, not ended
-/// yet, ended after all), which the keeper will publish through the same
-/// [`LoopView::camera_end`].
+/// (`garim-capture`'s Windows backend). ADR-0032's explicit end of the
+/// capture trait brings an outcome (ended by itself, ended by termination,
+/// not ended yet, ended after all), which the keeper publishes through the
+/// same [`LoopView::camera_end`] once it calls that end.
 fn end_camera(camera: Box<dyn Send>) {
     if catch_unwind(AssertUnwindSafe(move || drop(camera))).is_err() {
         tracing::error!("closing the camera panicked");

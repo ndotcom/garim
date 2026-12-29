@@ -98,9 +98,10 @@ pub struct TrayView {
 ///    row's glyph, with the window's badge as the sentence; so a start under
 ///    way that nothing wants shows the window row's own "getting ready".
 ///
-/// What Resting claims: no process this Garim started holds a camera (no
-/// loop runs, starts, or waits for its camera's end). Garim does not see
-/// the camera's light, so it claims nothing about the device itself.
+/// What Resting claims: no loop runs or starts, and the ending of the last
+/// loop's camera handle has returned. That is all Garim knows: on Windows
+/// the handle's drop can return at its own bound before the device is
+/// released, and Garim does not see the camera's light.
 ///
 /// Why rule 6 exists: with no loop, the keeper reports an unknown reader
 /// count and either "not started" or a start error it kept, which the
@@ -2143,6 +2144,32 @@ mod tests {
                     assert_eq!(shown.sentence, warning, "{row:?} {end:?}");
                 }
             }
+        }
+    }
+
+    /// Rules 2 and 3 of [`tray_view`] come before rule 4: a set-up step and
+    /// the normal camera in use are said while a camera's end is awaited or
+    /// overdue.
+    #[test]
+    fn a_setup_step_and_the_normal_camera_outrank_the_cameras_end() {
+        let preparing = Message::plain("state-badge-preparing");
+        for end in [CameraEnd::Awaited, CameraEnd::Overdue] {
+            let input = stopping(end);
+            let shown = tray_view(&input, false, STEP);
+            assert_eq!(shown.glyph, Glyph::MaskWithDot, "{end:?}");
+            assert_eq!(shown.sentence, Message::plain(SETUP), "{end:?}");
+            let shown = tray_view(&input, false, Some(SetupStep::Checking));
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{end:?}");
+            assert_eq!(shown.sentence, preparing, "{end:?}");
+            let camera = Facts {
+                normal_camera_in_use: true,
+                ..stopping(end)
+            };
+            assert_eq!(
+                tray_view(&camera, false, None).glyph,
+                Glyph::Camera,
+                "{end:?}"
+            );
         }
     }
 

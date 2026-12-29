@@ -37809,6 +37809,28 @@ fn the_overdue_end_is_logged_once() {
     gate.send(()).expect("sent");
 }
 
+/// A newly awaited end is always a new stop, so it clears the mark: a
+/// second overdue end is warned of even when no pass read no end awaited
+/// between the two.
+#[test]
+fn a_second_overdue_end_is_logged_even_without_a_pass_between() {
+    use crate::keeper::CameraEnd;
+    let (_ctx, mut app) = no_camera_app();
+    let said = "the camera's end has not returned";
+    let ((), warnings) = crate::test_log::warnings_during(|| {
+        for end in [
+            CameraEnd::Overdue,
+            CameraEnd::Overdue,
+            CameraEnd::Awaited,
+            CameraEnd::Overdue,
+        ] {
+            app.log_overdue_end(end);
+        }
+    });
+    let count = warnings.iter().filter(|line| line.contains(said)).count();
+    assert_eq!(count, 2, "{warnings:?}");
+}
+
 #[test]
 fn a_still_sub_screen_asks_for_exactly_the_tray_pace() {
     let (ctx, mut app) = no_camera_app();
