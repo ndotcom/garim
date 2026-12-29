@@ -3946,8 +3946,8 @@ mod tests {
     }
 
     /// Russian and Ukrainian sentences that each make one claim the guard
-    /// must catch once: the everyday forms of hiding and protecting that a
-    /// list of bare stems missed, and each language's first glossary row.
+    /// must catch once: the everyday forms of hiding and protecting, and
+    /// each language's first glossary row.
     const CYRILLIC_FORBIDDEN_SENTENCES: &[(Locale, &str)] = &[
         (Locale::Ru, "Garim защищает лицо."),
         (Locale::Ru, "Garim прячет лицо."),
