@@ -13,8 +13,10 @@
 #
 # Some cases cannot return on a wrong runner: a runner that runs the
 # scripts one after another blocks in `scripts_run_side_by_side`; one
-# that does not start its scripts blocks the interrupt case; and one that
-# catches TERM and keeps running blocks the interrupt case's `wait`. Such
+# that does not start its scripts blocks the interrupt case; one that
+# catches TERM and keeps running blocks the interrupt case's `wait`; and
+# one that prints no group line before all its scripts have ended (or
+# none at all) blocks the failing-first case's first read. Such
 # a regression shows in CI as the step's time limit, not as a FAIL line.
 #
 # usage: scripts/tests/run-all-test.sh
@@ -156,15 +158,18 @@ check "side by side: the groups stand in name order" test -n "$aa_group" -a "${a
 
 # a_script_that_fails_first_is_reported_after_one_that_ends_later: bb
 # fails at once; aa cannot end before the test lets it, so the test sees
-# the runner's first group line while bb has failed and aa still runs. A
-# runner that reports scripts as they end (also one that polls) prints
-# bb's group first. Who opens what, when:
+# the runner's first group line while aa still runs. A runner that
+# reports scripts as they end (also one that polls) prints bb's group
+# first. Who opens what, when:
 # - The runner's output goes to the named pipe `out`: the runner's open
 #   for writing and the test's `exec 4<` each block until the other comes,
 #   in either order.
 # - aa opens `release` for reading as it starts and blocks there. Only
 #   after the first group line does the test open `release` read-write
-#   (that open never blocks) and write one line, which aa then reads; the
+#   (that open never blocks) and write one line, which aa then reads. aa
+#   is usually already blocked in its open of the pipe by then; that open
+#   and the write release it (checked by running on macOS: a reader
+#   blocked first is released by a later read-write open and write). The
 #   test keeps that descriptor until the runner's output has ended, so the
 #   line is there whenever aa opens the pipe and a runner that never
 #   starts aa does not hang the test either.
