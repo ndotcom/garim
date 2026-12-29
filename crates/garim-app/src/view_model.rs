@@ -9083,6 +9083,7 @@ mod tests {
             | Locale::Pl
             | Locale::Tr
             | Locale::Id
+            | Locale::Vi
             | Locale::Pseudo => "MB",
         };
         let megabytes = format!("{}{unit}", crate::own_cover::MAX_BYTES / (1024 * 1024));

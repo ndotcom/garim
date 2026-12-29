@@ -72,6 +72,7 @@ language-name-pl = Polski
 language-name-tr = Türkçe
 language-name-ru = Русский
 language-name-uk = Українська
+language-name-vi = Tiếng Việt
 # draft (A4-6): not yet confirmed by the maintainer
 settings-language-note = Muda na próxima vez que o Garim for aberto.
 # 자동 업데이트 (ADR-0029), shown on macOS and Windows (not on Linux).

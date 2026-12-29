@@ -42,7 +42,7 @@
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `background` | `none`, `blur`, `image` |
 //! | `background-picture` | `warm-living`, `cool-living`, `warm-desk`, `blue-desk`, `warm-cafe`, `arch-cafe`, `forest-window`, `misty-lake`, `hanok-day`, `hanok-dusk`, `cream-wall`, `green-wall`, `blush-room`, `lilac-lake`, `flat-coral`, `flat-blue`, `night-amber`, `night-violet`, `pastel-glow`, `layered-waves`, `low-poly-room`, `pixel-room`, `space-window`, `underwater-window` |
-//! | `language` | `system`, `id`, `de`, `en`, `es`, `fr`, `pl`, `pt-BR`, `tr`, `ru`, `uk`, `ko`; a value this version does not know reads as `system` and is written back as `system` by the next [`save`] (written after any choice the user makes in the window); [`save_guide_done`] and [`save_update_tried`] leave it as it is |
+//! | `language` | `system`, `id`, `de`, `en`, `es`, `fr`, `pl`, `pt-BR`, `vi`, `tr`, `ru`, `uk`, `ko`; a value this version does not know reads as `system` and is written back as `system` by the next [`save`] (written after any choice the user makes in the window); [`save_guide_done`] and [`save_update_tried`] leave it as it is |
 //! | `auto-update` | `on`, `off`; a missing key reads as `on`, any other value (another string, or not a string) as `off`; read and written on every system; shown and in effect on macOS only |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, the id non-empty, the name possibly empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
@@ -894,7 +894,7 @@ const fn background_name(background: BackgroundEffect) -> &'static str {
 
 /// `System`, then [`crate::i18n::Locale::SHIPPED`]'s languages in its
 /// order (a test holds the two together).
-const ALL_LANGUAGES: [LanguageChoice; 12] = [
+const ALL_LANGUAGES: [LanguageChoice; 13] = [
     LanguageChoice::System,
     LanguageChoice::Id,
     LanguageChoice::De,
@@ -903,6 +903,7 @@ const ALL_LANGUAGES: [LanguageChoice; 12] = [
     LanguageChoice::Fr,
     LanguageChoice::Pl,
     LanguageChoice::PtBr,
+    LanguageChoice::Vi,
     LanguageChoice::Tr,
     LanguageChoice::Ru,
     LanguageChoice::Uk,

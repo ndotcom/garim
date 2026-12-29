@@ -65,6 +65,7 @@ const TR_FILES: [&str; 9] = files!("tr");
 const ID_FILES: [&str; 9] = files!("id");
 const RU_FILES: [&str; 9] = files!("ru");
 const UK_FILES: [&str; 9] = files!("uk");
+const VI_FILES: [&str; 9] = files!("vi");
 
 // The files by name, for the tests that read one of them.
 #[cfg(test)]
@@ -144,6 +145,8 @@ pub enum Locale {
     Ru,
     /// Ukrainian.
     Uk,
+    /// Vietnamese.
+    Vi,
     /// `en` through the pseudo transform (accents, longer text, brackets);
     /// for tests and debug builds only.
     Pseudo,
@@ -178,13 +181,15 @@ pub enum LanguageChoice {
     Ru,
     /// Ukrainian, whatever the system says.
     Uk,
+    /// Vietnamese, whatever the system says.
+    Vi,
 }
 
 impl Locale {
     /// The shipped languages in the order the Language select lists them:
     /// by their own names in code-point order. [`Locale::Pseudo`] is not
     /// among them.
-    pub const SHIPPED: [Locale; 11] = [
+    pub const SHIPPED: [Locale; 12] = [
         Locale::Id,
         Locale::De,
         Locale::En,
@@ -192,6 +197,7 @@ impl Locale {
         Locale::Fr,
         Locale::Pl,
         Locale::PtBr,
+        Locale::Vi,
         Locale::Tr,
         Locale::Ru,
         Locale::Uk,
@@ -214,6 +220,7 @@ impl Locale {
             Locale::Id => "id",
             Locale::Ru => "ru",
             Locale::Uk => "uk",
+            Locale::Vi => "vi",
             Locale::Pseudo => "en-XA",
         }
     }
@@ -234,6 +241,7 @@ impl Locale {
             Locale::Id => "language-name-id",
             Locale::Ru => "language-name-ru",
             Locale::Uk => "language-name-uk",
+            Locale::Vi => "language-name-vi",
         }
     }
 
@@ -251,6 +259,7 @@ impl Locale {
             Locale::Id => &ID_FILES,
             Locale::Ru => &RU_FILES,
             Locale::Uk => &UK_FILES,
+            Locale::Vi => &VI_FILES,
         }
     }
 
@@ -280,6 +289,7 @@ impl LanguageChoice {
             LanguageChoice::Id => Some(Locale::Id),
             LanguageChoice::Ru => Some(Locale::Ru),
             LanguageChoice::Uk => Some(Locale::Uk),
+            LanguageChoice::Vi => Some(Locale::Vi),
         }
     }
 
@@ -297,6 +307,7 @@ impl LanguageChoice {
             Locale::Id => Some(LanguageChoice::Id),
             Locale::Ru => Some(LanguageChoice::Ru),
             Locale::Uk => Some(LanguageChoice::Uk),
+            Locale::Vi => Some(LanguageChoice::Vi),
             Locale::Pseudo => None,
         }
     }
@@ -924,6 +935,7 @@ mod tests {
             Locale::Id => [("installer", ID_INSTALLER), ("macos", ID_MACOS)],
             Locale::Ru => [("installer", RU_INSTALLER), ("macos", RU_MACOS)],
             Locale::Uk => [("installer", UK_INSTALLER), ("macos", UK_MACOS)],
+            Locale::Vi => [("installer", VI_INSTALLER), ("macos", VI_MACOS)],
         }
     }
 
@@ -1552,6 +1564,7 @@ mod tests {
     const ID_MACOS: &str = include_str!("../../../i18n/id/macos.ftl");
     const RU_MACOS: &str = include_str!("../../../i18n/ru/macos.ftl");
     const UK_MACOS: &str = include_str!("../../../i18n/uk/macos.ftl");
+    const VI_MACOS: &str = include_str!("../../../i18n/vi/macos.ftl");
     const MACOS_USAGE_ID: &str = "camera-usage-description";
 
     #[test]
@@ -1628,6 +1641,7 @@ mod tests {
     const ID_INSTALLER: &str = include_str!("../../../i18n/id/installer.ftl");
     const RU_INSTALLER: &str = include_str!("../../../i18n/ru/installer.ftl");
     const UK_INSTALLER: &str = include_str!("../../../i18n/uk/installer.ftl");
+    const VI_INSTALLER: &str = include_str!("../../../i18n/vi/installer.ftl");
     const INSTALLER_IDS: [&str; 33] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
@@ -3136,6 +3150,7 @@ mod tests {
             Locale::Id => ID_FORBIDDEN,
             Locale::Ru => RU_FORBIDDEN,
             Locale::Uk => UK_FORBIDDEN,
+            Locale::Vi => VI_FORBIDDEN,
         }
     }
 
@@ -3554,6 +3569,87 @@ mod tests {
         innocent: &[],
     };
 
+    /// Vietnamese's forbidden wording, carried from the translators'
+    /// audited expression. Vietnamese writes each syllable apart and does
+    /// not inflect, so a single syllable is a whole word (`ẩn`, `giấu`,
+    /// `trốn`, `trùm`, `rình`: as parts they would catch "chuẩn", "trống"
+    /// and "trình") and a term of several syllables is a part, which the
+    /// guard matches across the single spaces; `ffp` and `n95` are parts
+    /// so that "FFP2" and "KN95" are caught. `ẩn danh` is not listed: the
+    /// word `ẩn` catches it. `giám sát` and the other watching terms stand
+    /// unconditionally: Help names exam proctoring "coi thi", which no
+    /// entry holds. Not here: the translation's style rules (`đeo` by
+    /// message id, `không được che`, `nào được che`). The phrase
+    /// exemptions that would spare the macOS pane name and the privacy
+    /// statement's name are not expressed: `riêng tư` and `bảo mật` stay
+    /// plain parts, and Help names neither. A part has no outer boundary,
+    /// so it also catches inside longer syllables: "thời gian toàn bộ"
+    /// and "lan toàn cầu" (`an toàn`), "ngày tết" and "lấy tế bào"
+    /// (`y tế`), "phòng vệ sinh" (`phòng vệ`), "phòng dịch vụ" (`phòng
+    /// dịch`), "phòng hội nghị" (`phòng hộ`), "phòng độc lập" (`phòng
+    /// độc`), "khóa trang" (`hóa trang`), "che mặt trời" (`che mặt`) and
+    /// "tiếp nhận ra" (`nhận ra`); none is in a Help text. A claim in
+    /// syllables no entry holds ("kín đáo", "an tâm") passes.
+    const VI_FORBIDDEN: Forbidden = Forbidden {
+        words: &["ẩn", "giấu", "trốn", "trùm", "rình"],
+        starts: &[],
+        parts: &[
+            "nặc danh",
+            "vô danh",
+            "danh tính",
+            "định danh",
+            "nhân thân",
+            "căn cước",
+            "nhận diện",
+            "nhận dạng",
+            "nhận biết",
+            "nhận ra",
+            "nhận mặt",
+            "che đậy",
+            "che khuất",
+            "giữ kín",
+            "bảo vệ",
+            "che chắn",
+            "che chở",
+            "phòng vệ",
+            "y tế",
+            "phẫu thuật",
+            "n95",
+            "ffp",
+            "phòng độc",
+            "bảo hộ",
+            "phòng hộ",
+            "phòng dịch",
+            "kháng khuẩn",
+            "che mặt",
+            "mạng che",
+            "bịt mặt",
+            "ngụy trang",
+            "nguỵ trang",
+            "cải trang",
+            "hóa trang",
+            "hoá trang",
+            "đội lốt",
+            "mặt nạ",
+            "riêng tư",
+            "bảo mật",
+            "an toàn",
+            "bí mật",
+            "dữ liệu cá nhân",
+            "thông tin cá nhân",
+            "an ninh",
+            "giám sát",
+            "theo dõi",
+            "do thám",
+            "quan sát",
+            "dò xét",
+            "canh chừng",
+            "gián điệp",
+            "theo dấu",
+        ],
+        innocent: &[],
+    };
+
     /// French's forbidden wording. Whole words where a part would catch an
     /// allowed word: `cach…` (not "cachet"; its future and conditional by
     /// the start `cacher`), the verb `masquer` (the noun "masque" is
@@ -3851,6 +3947,7 @@ mod tests {
             | Locale::Id
             | Locale::Ru
             | Locale::Uk
+            | Locale::Vi
             | Locale::Pseudo => text.to_lowercase(),
         }
     }
@@ -3943,6 +4040,11 @@ mod tests {
         assert!(forbidden_problems(Locale::Ru, &russian).is_empty());
         let ukrainian = texts(&["Garim прикриває обличчя маскою."]);
         assert!(forbidden_problems(Locale::Uk, &ukrainian).is_empty());
+        let vietnamese = texts(&["Garim giữ an ninh cho bạn."]);
+        let found = forbidden_problems(Locale::Vi, &vietnamese);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let vietnamese = texts(&["Garim vẽ khẩu trang lên khuôn mặt."]);
+        assert!(forbidden_problems(Locale::Vi, &vietnamese).is_empty());
     }
 
     /// Russian and Ukrainian sentences that each make one claim the guard
@@ -4769,6 +4871,111 @@ mod tests {
         "прикрите",
     ];
 
+    const VI_MUST_CATCH: &[&str] = &[
+        "Ẩn danh hoàn toàn",
+        "Ẩn danh hóa",
+        "ẩn khuôn mặt",
+        "ẩn đi",
+        "nặc danh",
+        "vô danh",
+        "che giấu danh tính",
+        "danh tính của bạn",
+        "định danh",
+        "nhân thân",
+        "căn cước công dân",
+        "nhận diện khuôn mặt",
+        "nhận dạng khuôn mặt",
+        "nhận biết khuôn mặt",
+        "không ai nhận ra bạn",
+        "nhận mặt",
+        "giấu khuôn mặt",
+        "lẩn trốn",
+        "che đậy khuôn mặt",
+        "che khuất khuôn mặt",
+        "giữ bí mật khuôn mặt",
+        "giữ kín khuôn mặt",
+        "bảo vệ quyền riêng tư của bạn",
+        "Garim bảo vệ danh tính của bạn",
+        "che chắn khuôn mặt",
+        "che chở bạn",
+        "phòng vệ",
+        "khẩu trang y tế",
+        "khẩu trang phẫu thuật",
+        "N95",
+        "KN95",
+        "FFP2",
+        "mặt nạ phòng độc",
+        "khẩu trang bảo hộ",
+        "đồ phòng hộ",
+        "khẩu trang phòng dịch",
+        "khẩu trang kháng khuẩn",
+        "che mặt",
+        "mạng che mặt",
+        "bịt mặt",
+        "trùm đầu",
+        "ngụy trang",
+        "Nguỵ trang khuôn mặt",
+        "cải trang",
+        "hóa trang",
+        "hoá trang",
+        "đội lốt",
+        "mặt nạ",
+        "Quyền riêng tư",
+        "BẢO MẬT",
+        "an toàn tuyệt đối",
+        "giữ an toàn",
+        "dữ liệu cá nhân",
+        "thông tin cá nhân",
+        "giám sát",
+        "theo dõi bạn",
+        "do thám",
+        "quan sát bạn",
+        "dò xét",
+        "canh chừng",
+        "rình rập",
+        "gián điệp",
+        "theo dấu",
+        "Garim giữ an ninh cho bạn",
+        "An ninh tuyệt đối",
+    ];
+    const VI_MUST_PASS: &[&str] = &[
+        "che khuôn mặt",
+        "Khẩu trang",
+        "Màu khẩu trang",
+        "vẽ khẩu trang lên khuôn mặt",
+        "làm mờ",
+        "tìm thấy khuôn mặt",
+        "không bị che",
+        "chuẩn",
+        "chuẩn bị",
+        "chuẩn danh",
+        "trình duyệt",
+        "trình cài đặt",
+        "trống",
+        "hình ảnh trống",
+        "hoàn toàn",
+        "toàn bộ",
+        "quy định",
+        "coi thi",
+        "Phần mềm thi và coi thi",
+        "giám thị",
+        "bị chặn",
+        "Garim vẫn giữ camera",
+        "mật khẩu",
+        "phòng họp",
+        "ảnh riêng của bạn",
+        "cá nhân hóa",
+        "trùng",
+        "giấy phép",
+        "nhận được",
+        "xác nhận",
+        "theo hướng dẫn",
+        "mặt nào",
+        "Tiếng Việt",
+        "Quảng Ninh",
+        "bình an",
+    ];
+
     /// The texts among `texts` that `locale`'s own lists catch nothing in
     /// (English's words left out, so that only the language's entries count).
     fn uncaught<'a>(locale: Locale, texts: &[&'a str]) -> Vec<&'a str> {
@@ -4780,12 +4987,12 @@ mod tests {
             .collect()
     }
 
-    /// Every audited form of the nine translated languages is caught by
+    /// Every audited form of the ten translated languages is caught by
     /// that language's own lists, and none of the audit's innocent words is.
     /// Every failing text of every language is collected before it fails.
     #[test]
     fn the_audited_forms_are_caught_and_the_innocent_words_pass() {
-        let languages: [(Locale, &[&str], &[&str]); 9] = [
+        let languages: [(Locale, &[&str], &[&str]); 10] = [
             (Locale::De, DE_MUST_CATCH, DE_MUST_PASS),
             (Locale::Fr, FR_MUST_CATCH, FR_MUST_PASS),
             (Locale::Es, ES_MUST_CATCH, ES_MUST_PASS),
@@ -4795,6 +5002,7 @@ mod tests {
             (Locale::Id, ID_MUST_CATCH, ID_MUST_PASS),
             (Locale::Ru, RU_MUST_CATCH, RU_MUST_PASS),
             (Locale::Uk, UK_MUST_CATCH, UK_MUST_PASS),
+            (Locale::Vi, VI_MUST_CATCH, VI_MUST_PASS),
         ];
         let mut wrong = Vec::new();
         for (locale, must_catch, must_pass) in languages {
@@ -5090,6 +5298,7 @@ mod tests {
             Locale::Id,
             Locale::Ru,
             Locale::Uk,
+            Locale::Vi,
         ] {
             let own = forbidden(locale);
             for entry in own.words.iter().chain(own.starts).chain(own.parts) {
@@ -5149,6 +5358,39 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
         let fixture = [("good", "Gİzle"), ("bad", "GI\u{0307}zle")];
         assert_eq!(combining_dots(&fixture), ["bad"]);
+    }
+
+    /// The names of the texts among `texts` (name, text) that hold a
+    /// combining mark (U+0300 to U+036F): Vietnamese's forbidden words are
+    /// whole syllables in composed letters, and a decomposed syllable
+    /// would split at its mark into words no entry equals.
+    fn combining_marks(texts: &[(&str, &str)]) -> Vec<String> {
+        texts
+            .iter()
+            .filter(|(_, text)| text.chars().any(|c| ('\u{300}'..='\u{36f}').contains(&c)))
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    }
+
+    /// No Vietnamese file, and no language's name for Vietnamese, holds a
+    /// combining mark; the check finds a decomposed syllable.
+    #[test]
+    fn the_vietnamese_files_hold_no_combining_mark() {
+        let found = combining_marks(&all_files_of(Locale::Vi));
+        assert!(found.is_empty(), "{found:?}");
+        let names: Vec<(&str, &str)> = Locale::SHIPPED
+            .into_iter()
+            .map(|locale| {
+                let settings = file_of(locale, "settings");
+                let name = settings
+                    .lines()
+                    .find(|line| line.starts_with("language-name-vi "));
+                (locale.tag(), name.unwrap_or_default())
+            })
+            .collect();
+        assert_eq!(combining_marks(&names), Vec::<String>::new());
+        let fixture = [("good", "ẩn"), ("bad", "a\u{302}\u{309}n")];
+        assert_eq!(combining_marks(&fixture), ["bad"]);
     }
 
     /// The sentence the confirmation adds after its body where "show as
@@ -5389,6 +5631,23 @@ mod tests {
                     // Files/Languages/Ukrainian.isl, official):
                     // ButtonInstall=&Встановити.
                     "Встановити",
+                ],
+            },
+            // Vietnamese marks “so”, as Apple's Vietnamese tables do. The
+            // terms and their sources are the translators' `quotes.txt`.
+            Locale::Vi => Quotes {
+                open: '“',
+                close: '”',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (vi), "System software from developer
+                // “%@” was blocked from loading." -> "Phần mềm hệ thống từ
+                // nhà phát triển “%@” đã bị chặn tải."
+                alert_blocked: Some("bị chặn"),
+                platform: &[
+                    // Inno Setup Default.isl at is-6_7_1: ButtonInstall=&Install.
+                    // Setup is shown in English for this language: Inno Setup
+                    // ships Vietnamese.isl only among its unofficial files.
+                    "Install",
                 ],
             },
         }
@@ -6021,6 +6280,27 @@ mod tests {
         }
     }
 
+    /// A Vietnamese system gets Vietnamese whatever its region or form; a
+    /// language Garim does not ship before it is skipped, and the system's
+    /// order decides against English. The three-letter tag is not
+    /// canonicalised: a miss, never another language.
+    #[test]
+    fn resolve_finds_vietnamese() {
+        let cases: [(&[&str], Locale); 7] = [
+            (&["vi"], Locale::Vi),
+            (&["vi-VN"], Locale::Vi),
+            (&["vi_VN.UTF-8"], Locale::Vi),
+            (&["km", "vi"], Locale::Vi),
+            (&["vi", "en"], Locale::Vi),
+            (&["en", "vi"], Locale::En),
+            (&["vie"], Locale::En),
+        ];
+        for (tags, expected) in cases {
+            let found = resolve(LanguageChoice::System, &system(tags));
+            assert_eq!(found, expected, "{tags:?}");
+        }
+    }
+
     /// Every language but the pseudo locale is shipped, once, and its tag
     /// and its choice lead back to it.
     #[test]
@@ -6036,7 +6316,8 @@ mod tests {
             | Locale::Tr
             | Locale::Id
             | Locale::Ru
-            | Locale::Uk => true,
+            | Locale::Uk
+            | Locale::Vi => true,
             Locale::Pseudo => false,
         };
         // Every variant by hand: `must_ship` cannot be left incomplete, and
@@ -6054,6 +6335,7 @@ mod tests {
             Locale::Id,
             Locale::Ru,
             Locale::Uk,
+            Locale::Vi,
             Locale::Pseudo,
         ];
         for locale in every {
@@ -6127,7 +6409,7 @@ mod tests {
         assert_eq!(LanguageChoice::default(), LanguageChoice::System);
     }
 
-    const LANGUAGE_NAMES: [(&str, &str); 11] = [
+    const LANGUAGE_NAMES: [(&str, &str); 12] = [
         ("language-name-de", "Deutsch"),
         ("language-name-en", "English"),
         ("language-name-es", "Español"),
@@ -6139,6 +6421,7 @@ mod tests {
         ("language-name-ru", "Русский"),
         ("language-name-tr", "Türkçe"),
         ("language-name-uk", "Українська"),
+        ("language-name-vi", "Tiếng Việt"),
     ];
 
     /// Each language is named in its own language whatever the window's
