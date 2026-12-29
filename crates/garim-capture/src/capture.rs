@@ -169,11 +169,11 @@ pub enum EndState {
 /// outcome is reported for that device.
 pub trait Ends: Send + 'static {
     /// Starts ending the camera and returns at once, without waiting for
-    /// the close. No frame is published once the close begins: the
-    /// Windows camera and the fake stop publishing at the call; the macOS
-    /// camera publishes until its close runs on the thread that drops it,
-    /// and the Linux camera can still publish a frame it dequeued before
-    /// its wake. `now` is the moment [`END_FINAL_BOUND`] is counted from.
+    /// the close. When publishing stops depends on the system: the
+    /// Windows camera and the fake stop at the call; the macOS camera
+    /// publishes until its close runs on the thread that drops it; the
+    /// Linux camera can still publish a frame it dequeued before its wake.
+    /// `now` is the moment [`END_FINAL_BOUND`] is counted from.
     fn end(self: Box<Self>, now: Instant) -> Box<dyn Ending>;
 }
 
