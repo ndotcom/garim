@@ -56,10 +56,9 @@ fn main() -> ExitCode {
         .filter(|(_, outcome)| matches!(outcome, garim_app::harden::Outcome::Failed(_)))
         .count();
     let log = match garim_app::platform::SYSTEM {
-        garim_app::platform::System::Windows => garim_app::log_file::LogSlot::new(
-            garim_app::settings::config_dir().map(|dir| dir.join("logs")),
-            failed_steps,
-        ),
+        garim_app::platform::System::Windows => {
+            garim_app::log_file::LogSlot::new(garim_app::log_file::directory(), failed_steps)
+        }
         _ => garim_app::log_file::LogSlot::off(),
     };
     garim_app::start::logging(log.clone());
@@ -918,10 +917,8 @@ mod tests {
             ".filter(|(_, outcome)| matches!(outcome, garim_app::harden::Outcome::Failed(_)))",
             ".count();",
             "let log = match garim_app::platform::SYSTEM {",
-            "garim_app::platform::System::Windows => garim_app::log_file::LogSlot::new(",
-            "garim_app::settings::config_dir().map(|dir| dir.join(\"logs\")),",
-            "failed_steps,",
-            "),",
+            "garim_app::platform::System::Windows => {",
+            "garim_app::log_file::LogSlot::new(garim_app::log_file::directory(), failed_steps)",
             "_ => garim_app::log_file::LogSlot::off(),",
             "};",
             "garim_app::start::logging(log.clone());",
@@ -929,6 +926,31 @@ mod tests {
             "let environment = garim_app::platform::settle_start_environment();",
         ];
         assert_only(&lines, &allowed, "`main` before the lock step");
+    }
+
+    /// The log slot and the Version screen's folder row take the folder
+    /// from one function, and the opener asks the shell only through the
+    /// directory check, so the folder opened is the folder written.
+    #[test]
+    fn the_log_folder_written_and_opened_comes_from_one_function() {
+        for ending in ["\n", "\r\n"] {
+            let main = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            assert_eq!(
+                main.matches("LogSlot::new(garim_app::log_file::directory(),")
+                    .count(),
+                1,
+                "main.rs"
+            );
+            let opener =
+                compact_outside_tests(&with_ending(include_str!("platform/windows.rs"), ending));
+            assert_eq!(
+                opener
+                    .matches("super::folder_to_open(crate::log_file::directory())")
+                    .count(),
+                1,
+                "platform/windows.rs"
+            );
+        }
     }
 
     /// `take_instance_lock` up to `instance::acquire(` holds only the
@@ -1212,7 +1234,8 @@ mod tests {
     }
 
     /// Every `.rs` file under the app's `src` and then under
-    /// `garim-vision`'s, `garim-capture`'s and `garim-vcam`'s, that is not a
+    /// `garim-vision`'s, `garim-capture`'s, `garim-vcam`'s, `garim-core`'s
+    /// and `garim-render`'s, that is not a
     /// whole test file (`tests.rs`, anything under a `tests` directory,
     /// `test_log.rs`) nor one of the Linux lane's ([`linux_lane`]), as its
     /// path from its `src` with `/` separators (the crate's name and `/`
@@ -1221,7 +1244,13 @@ mod tests {
     fn product_sources() -> Vec<(String, String)> {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = sources_under(&manifest.join("src"), "");
-        for name in ["garim-vision", "garim-capture", "garim-vcam"] {
+        for name in [
+            "garim-vision",
+            "garim-capture",
+            "garim-vcam",
+            "garim-core",
+            "garim-render",
+        ] {
             let src = manifest.join(format!("../{name}/src"));
             // A missing crate would make the scan pass on nothing.
             assert!(src.is_dir(), "{name}'s sources are not at {src:?}");
@@ -1255,6 +1284,31 @@ mod tests {
         ] {
             assert!(!linux_lane(shown), "{shown}");
         }
+    }
+
+    /// Every workspace crate named `garim-…` with a `src` directory is linked
+    /// into the app, so its records reach the log file (`start::own`); the
+    /// scan must read each one, and the app's own sources, or a crate added
+    /// later would log unread.
+    #[test]
+    fn the_scan_reads_every_crate_whose_records_reach_the_log_file() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = product_sources();
+        let mut missing = Vec::new();
+        for entry in std::fs::read_dir(&crates).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.starts_with("garim-") || name == "garim-app" || !path.join("src").is_dir() {
+                continue;
+            }
+            let prefix = format!("{name}/");
+            if !files.iter().any(|(shown, _)| shown.starts_with(&prefix)) {
+                missing.push(name);
+            }
+        }
+        missing.sort();
+        assert!(missing.is_empty(), "not scanned: {missing:?}");
+        assert!(files.iter().any(|(shown, _)| shown == "main.rs"));
     }
 
     /// `product_sources` for one `src` directory, each name after `prefix`.
@@ -1466,6 +1520,9 @@ mod tests {
         // `Option<bool>` twice.
         ("platform/windows.rs", "took=?next.took", 1),
         ("platform/windows.rs", "held=?next.held", 1),
+        // `Address` (fieldless) on the line for a log folder that is not
+        // there; never the folder's path.
+        ("platform/windows.rs", "kind=?address", 1),
         // `Raised` in both calls (output and inference threads): two
         // `RaiseStep`s (fieldless, or an `i32` code).
         ("pipeline/mod.rs", "?raised", 2),
@@ -1803,7 +1860,8 @@ mod tests {
     /// source wraps a value in tracing's `display`/`debug` helpers outside a
     /// call ([`wrapped_value_uses`]).
     ///
-    /// It reads the app's sources, `garim-vision`'s, and `garim-capture`'s
+    /// It reads the app's sources, `garim-vision`'s, `garim-core`'s,
+    /// `garim-render`'s, and `garim-capture`'s
     /// and `garim-vcam`'s without the Linux lane's paths (both `linux/`
     /// directories and `garim-vcam/src/helper.rs`): their lines are shown in
     /// the app's log as its own are. The Linux lane's are left out for who
@@ -1859,9 +1917,10 @@ mod tests {
         }
         // These files mark a `#[cfg(test)]` item before real log calls, or
         // are the vision crate's files that log; the first three of the
-        // other crates' hold calls after a marked statement, and the last
-        // holds listed fixed-text calls: a walk that missed them
-        // would pass on nothing.
+        // other crates' hold calls after a marked statement, the fourth
+        // holds listed fixed-text calls, and the last is the render
+        // crate's file that logs: a walk that missed them would pass on
+        // nothing.
         for file in [
             "window/controls.rs",
             "platform/mod.rs",
@@ -1872,6 +1931,7 @@ mod tests {
             "garim-capture/windows/owner.rs",
             "garim-vcam/windows/watch.rs",
             "garim-vcam/macos/setup.rs",
+            "garim-render/frame_cover.rs",
         ] {
             assert!(seen.get(file).is_some_and(|&n| n >= 1), "{file}: {seen:?}");
         }

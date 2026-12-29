@@ -94,6 +94,8 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     UPDATE_FAILED_ID,
     UPDATE_CANNOT_READ_ID,
     UPDATE_RELEASES_ID,
+    LOG_FOLDER_SENTENCE_ID,
+    LOG_FOLDER_OPEN_ID,
     INSTALL_NOW_ID,
     INSTALL_LINE_IDS[0],
     INSTALL_LINE_IDS[1],
@@ -222,6 +224,9 @@ const UPDATE_LATEST_ID: &str = "about-update-latest";
 const UPDATE_FAILED_ID: &str = "about-update-failed";
 const UPDATE_CANNOT_READ_ID: &str = "about-update-cannot-read";
 const UPDATE_RELEASES_ID: &str = "about-update-releases";
+/// The log folder's sentence and its link (Windows only).
+const LOG_FOLDER_SENTENCE_ID: &str = "about-log-folder-sentence";
+const LOG_FOLDER_OPEN_ID: &str = "about-log-folder-open";
 
 /// What the user asked for on 만든이, 버전 or 오픈소스 라이선스 in one
 /// pass. It reaches the app through the one path the pointer guard filters,
@@ -628,10 +633,11 @@ fn address_rows(ui: &mut Ui, strings: &Strings, system: System) -> Option<AboutA
 /// Draws 버전 into `ui` as laid out on `system`: `warning`, when given, as
 /// a strip at the top that stays put, then the plain row 버전 with this
 /// build's version, or, when `update` is given (see [`ResultShown`]), the
-/// update check's rows in its place. Returns what was asked in this pass: a
-/// press of 지금 확인 (never while the look is `Checking` or a download or
-/// an install runs), a press of 지금 설치 (never while it is disabled) or
-/// the releases page (never on Linux). Never fails.
+/// update check's rows in its place; on Windows the log folder's row last.
+/// Returns what was asked in this pass: a press of 지금 확인 (never while
+/// the look is `Checking` or a download or an install runs), a press of
+/// 지금 설치 (never while it is disabled), the releases page (never on
+/// Linux) or the log folder (Windows only). Never fails.
 pub(crate) fn version(
     ui: &mut Ui,
     strings: &Strings,
@@ -639,19 +645,37 @@ pub(crate) fn version(
     warning: Option<&str>,
     update: Option<&ResultShown>,
 ) -> Option<AboutAction> {
-    // Without a key the row fits any view; with one the button is a stop.
-    screen(
-        ui,
-        ("garim-info-version", None),
-        warning,
-        |ui| match update {
+    // Without a key the screen holds no button: on Windows the log folder's
+    // link is its one tab stop; with a key the button is a stop.
+    screen(ui, ("garim-info-version", None), warning, |ui| {
+        let asked = match update {
             None => {
                 row(ui, &strings.label(VERSION_ID), |ui| plain(ui, VERSION));
                 None
             }
             Some(update) => update_rows(ui, strings, system, update),
-        },
-    )
+        };
+        // After the update rows have returned: their bring-into-view
+        // measures to the cursor at their own end, which must not reach
+        // this row.
+        let log_folder = log_folder_rows(ui, strings, system);
+        asked.or(log_folder.then_some(AboutAction::Open(Address::LogFolder)))
+    })
+}
+
+/// The log folder's row, on Windows only (nothing elsewhere: no other
+/// system writes the log file): the sentence, drawn as the update sentence
+/// is, then a link named by the button's words with no address shown, so
+/// the folder's path is never put on screen. Whether the link was
+/// activated.
+fn log_folder_rows(ui: &mut Ui, strings: &Strings, system: System) -> bool {
+    if system != System::Windows {
+        return false;
+    }
+    let sentence = strings.label(LOG_FOLDER_SENTENCE_ID);
+    padded(ui, ROW, |ui| text(ui, &sentence, &tokens::T3_REGULAR, true));
+    let open = strings.label(LOG_FOLDER_OPEN_ID);
+    link_row(ui, Id::unique("garim-about-log-folder"), &open, "")
 }
 
 /// The version row with 지금 확인 at its end, the sentence under it (also

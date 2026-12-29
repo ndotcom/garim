@@ -58,6 +58,14 @@ const CURRENT: &str = "garim.log";
 /// The older files, newest first.
 const OLDER: [&str; 2] = ["garim.1.log", "garim.2.log"];
 
+/// The folder of the log file on every system: `logs` under the
+/// configuration directory. Only Windows writes there; the slot and the
+/// Version screen's folder row both take it from here. `None` when the
+/// system names no configuration directory.
+pub fn directory() -> Option<PathBuf> {
+    crate::settings::config_dir().map(|dir| dir.join("logs"))
+}
+
 /// Where Garim's own log records also go while this process holds the
 /// one-instance lock. Cheap to clone; every clone is the same slot. As a
 /// [`MakeWriter`] it accepts every record and writes it to the file while
@@ -499,6 +507,14 @@ mod tests {
         assert!(!dir.join(OLDER[0]).exists());
         assert_eq!(read(&dir, CURRENT), b"known\n");
         assert_eq!(sink.size, size(&dir, CURRENT));
+    }
+
+    #[test]
+    fn the_directory_is_logs_under_the_configuration_directory() {
+        assert_eq!(
+            directory(),
+            crate::settings::config_dir().map(|dir| dir.join("logs"))
+        );
     }
 
     #[test]
