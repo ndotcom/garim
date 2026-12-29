@@ -29,20 +29,21 @@ mod types;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use garim_core::{FrameSize, StageError};
 
 use self::available::Ready;
 use self::callback::{Lost, Shared, timeout_hook};
 pub use self::clock::capture_now;
-use self::owner::{Command, DROP_BOUND, Job, OPEN_BOUND, Owner, Seams, Trace, other};
+use self::owner::{Closed, Command, DROP_BOUND, Job, OPEN_BOUND, Owner, Seams, Trace, other};
 use self::reopen::{Counts, Reopen};
 use self::types::{Packing, SampleLayout};
 use crate::capture::{
-    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, Reopener,
+    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, END_FINAL_BOUND,
+    EndState, Ending, Ends, Reopener,
 };
 use crate::convert::ColourRange;
 use crate::handoff::{FrameReceiver, hand_off};
@@ -221,7 +222,7 @@ fn start_owner(
     let owner = Owner {
         commands,
         close_asked,
-        closed,
+        closed: Some(closed),
     };
     let Ok(answer) = answered.recv_timeout(bound) else {
         tracing::warn!("the camera did not open within the bound");
@@ -305,6 +306,63 @@ impl std::fmt::Debug for MediaFoundationCamera {
 fn stop_publishing(owner: &Owner, shared: &Shared) {
     owner.close_asked.store(true, SeqCst);
     drop(shared.take_publisher());
+}
+
+/// The close is the owner thread's, and its signal says how it ended:
+/// `end` stops publishing at once, asks the owner to close without
+/// waiting, and watches that signal. `Ended` once the owner released its
+/// objects and the guard (not that the device is off: the Frame Server can
+/// keep it for its clients); `NotEnded` for good when the close leaked
+/// (the guard is then held until the process ends, and the next open is
+/// `Busy`) or the thread ended without a signal; `NotEnded` from
+/// [`crate::END_FINAL_BOUND`] while the close is still under way, and
+/// `Ended` if it later releases. The camera's drop after an `end` does not
+/// wait. An `open` that timed out returns no camera while its owner thread
+/// goes on and may still open the device, then close it, leak it or hang;
+/// nothing ends that device, and nothing reports it.
+impl Ends for MediaFoundationCamera {
+    fn end(mut self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+        stop_publishing(&self.owner, &self.shared);
+        self.owner.ask_to_close();
+        // Only an end takes the receiver, and it consumes the camera; one
+        // that was somehow gone reads as disconnected: `NotEnded`.
+        let closed = (self.owner.closed.take()).unwrap_or_else(|| sync_channel(0).1);
+        Box::new(WindowsEnding {
+            started: now,
+            closed,
+            known: None,
+        })
+    }
+}
+
+/// The [`Ending`] of a Media Foundation camera: reads the owner's signal.
+struct WindowsEnding {
+    started: Instant,
+    closed: Receiver<Closed>,
+    /// The outcome once the signal said it; it never changes after.
+    known: Option<EndState>,
+}
+
+impl Ending for WindowsEnding {
+    fn state(&mut self, now: Instant) -> EndState {
+        if let Some(known) = self.known {
+            return known;
+        }
+        let known = match self.closed.try_recv() {
+            Ok(Closed::Released) => EndState::Ended,
+            Ok(Closed::Leaked) | Err(TryRecvError::Disconnected) => EndState::NotEnded,
+            Err(TryRecvError::Empty) => {
+                let late = now.saturating_duration_since(self.started) >= END_FINAL_BOUND;
+                return if late {
+                    EndState::NotEnded
+                } else {
+                    EndState::Ending
+                };
+            }
+        };
+        self.known = Some(known);
+        known
+    }
 }
 
 impl Drop for MediaFoundationCamera {

@@ -314,6 +314,8 @@ impl Owned {
         self.camera()
             .owner
             .closed
+            .as_ref()
+            .expect("the receiver stays until an end takes it")
             .recv_timeout(BOUND)
             .expect("the owner did not end");
     }

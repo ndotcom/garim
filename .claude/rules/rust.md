@@ -52,7 +52,13 @@ paths:
   `// SAFETY:` comment, for the allocation-counting harness
   `engineering.md` names; and `garim-app`'s module `harden` may make the
   system calls that switch off core dumps and error-report memory at
-  start-up (ADR-0018); and `garim-app`'s module `platform` may read the
+  start-up (ADR-0018), and on macOS the handler it installs for the
+  signals that would make a crash report, whose whole body is a fixed
+  line written to standard error and `_exit`; macOS-only tests read the
+  installed actions back and raise those signals in a child of the test
+  binary (ADR-0018's amendment of 2026-12-29; the maintainer's word of
+  that day, "셋다 권장으로", to this clause as it was shown to them);
+  and `garim-app`'s module `platform` may read the
   one registry value that says whether the Windows taskbar is light or
   dark (`SystemUsesLightTheme`, one `RegGetValueW` call through
   `windows-sys`), for the tray glyph's colour; and the same module may

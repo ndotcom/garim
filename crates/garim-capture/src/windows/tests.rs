@@ -17,7 +17,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ::windows::Win32::Foundation::{E_FAIL, HWND, S_OK};
 use ::windows::Win32::Media::MediaFoundation::{
@@ -58,17 +58,19 @@ use super::callback::{
 };
 use super::clock::{capture_now, nanos};
 use super::owner::{
-    Built, Checked, Command, Configured, FLUSH_BOUND, Job, Listed, NO_MEDIA_FOUNDATION, OPEN_BOUND,
-    Owner, Parts, ScaledMode, Seams, Seen, Step, Trace, checked_plan, choose, close, decoded_copy,
-    decoding_holds, device_of, devices_with, formats_with, is_the_decoding_asked, is_the_type_set,
-    keep_the_cameras_frames, listed, native_type_of, reader_attributes, scaled_copy, scaling_holds,
-    serve, serve_until_closed, start, whole_frame_apertures,
+    Built, Checked, Closed, Command, Configured, FLUSH_BOUND, Job, Listed, NO_MEDIA_FOUNDATION,
+    OPEN_BOUND, Owner, Parts, ScaledMode, Seams, Seen, Step, Trace, checked_plan, choose, close,
+    decoded_copy, decoding_holds, device_of, devices_with, formats_with, is_the_decoding_asked,
+    is_the_type_set, keep_the_cameras_frames, listed, native_type_of, reader_attributes,
+    scaled_copy, scaling_holds, serve, serve_until_closed, start, whole_frame_apertures,
 };
 use super::reopen::{Counts, Reopen};
 use super::sample::{test_seams as sample_seams, with_picture};
 use super::types::{Packing, SampleLayout, matrix_of, native_matrix, range_of, sample_layout};
-use super::{MediaFoundationCamera, camera_diagnostics, open_with};
-use crate::capture::{ActiveFormat, CaptureRequest, Device, DeviceId};
+use super::{MediaFoundationCamera, OwnerStart, camera_diagnostics, open_with, start_owner};
+use crate::capture::{
+    ActiveFormat, CaptureRequest, Device, DeviceId, END_FINAL_BOUND, EndState, Ending, Ends,
+};
 use crate::choose::media_foundation::{NativeType, Plan, Subtype};
 use crate::convert::{ColourRange, Matrix, SourcePicture, SourcePlanes};
 use crate::handoff::{FrameReceiver, PooledFrame, TimeoutHook, hand_off, output_for};
@@ -1655,7 +1657,8 @@ fn the_close_sequence_runs_in_order_and_leaves_no_interface() {
             ..Script::default()
         }),
     );
-    close(rig_parts(&rig), started, Some(guard), FLUSH_BOUND, &trace);
+    let closed = close(rig_parts(&rig), started, Some(guard), FLUSH_BOUND, &trace);
+    assert_eq!(closed, Closed::Released);
     assert_eq!(
         steps(&seen),
         [
@@ -1708,16 +1711,17 @@ fn a_close_whose_flush_never_comes_leaks_instead_of_shutting_down() {
         // On a thread of its own: it ends with COM and Media Foundation
         // started, as a leaking owner thread does.
         let closing = trace.clone();
-        std::thread::spawn(move || {
+        let closed = std::thread::spawn(move || {
             let parts = Parts {
                 session: Some(session),
                 ..Parts::new(shared)
             };
             let started = start(ready, &closing).unwrap();
-            close(parts, started, None, Duration::from_millis(20), &closing);
+            close(parts, started, None, Duration::from_millis(20), &closing)
         })
         .join()
         .unwrap();
+        assert_eq!(closed, Closed::Leaked, "flush fails: {flush_fails}");
         assert_eq!(
             steps(&seen),
             [
@@ -1797,7 +1801,7 @@ fn camera_with_a_stuck_owner(
 ) -> (
     MediaFoundationCamera,
     mpsc::Receiver<Command>,
-    mpsc::SyncSender<()>,
+    mpsc::SyncSender<Closed>,
 ) {
     let (camera, inbox, closed_signal, _) = stuck_camera_and_receiver(ready);
     (camera, inbox, closed_signal)
@@ -1809,7 +1813,7 @@ fn stuck_camera_and_receiver(
 ) -> (
     MediaFoundationCamera,
     mpsc::Receiver<Command>,
-    mpsc::SyncSender<()>,
+    mpsc::SyncSender<Closed>,
     FrameReceiver,
 ) {
     let (commands, inbox) = mpsc::sync_channel(1);
@@ -1821,7 +1825,7 @@ fn stuck_camera_and_receiver(
         owner: Owner {
             commands,
             close_asked: rig.closed,
-            closed,
+            closed: Some(closed),
         },
         shared: rig.shared,
         reopen,
@@ -1855,7 +1859,7 @@ fn diagnostics_read_only_what_open_and_the_callback_stored() {
     assert_eq!(diagnostics.out_of_bounds, 3);
     assert_eq!(diagnostics.pool_drops, 0);
     // The owner closes at once, so the drop does not wait.
-    closed_signal.send(()).unwrap();
+    closed_signal.send(Closed::Released).unwrap();
 }
 
 #[test]
@@ -1889,7 +1893,7 @@ fn yuy2_sample() -> IMFSample {
 fn diagnostics_have_no_buffer_code_before_a_sample_arrives() {
     let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(ready());
     assert_eq!(last_buffer(&camera), (None, None));
-    closed_signal.send(()).unwrap();
+    closed_signal.send(Closed::Released).unwrap();
     let mf = MediaFoundationForTest::start();
     let empty = rig(mf.ready, Packing::Nv12, None);
     let tick = has(MF_SOURCE_READERF_STREAMTICK);
@@ -1912,7 +1916,7 @@ fn diagnostics_report_the_layouts_code_and_matrix_after_a_sample() {
     assert_eq!(last_buffer(&camera), (Some(*b"NV12"), Some(Matrix::Bt709)));
     // The fixture is read, not refused.
     assert_eq!(camera_diagnostics(&camera).unwrap().out_of_bounds, 0);
-    closed_signal.send(()).unwrap();
+    closed_signal.send(Closed::Released).unwrap();
     drop(camera);
     // The layout differs from what open requested: the layout is reported.
     let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(mf.ready);
@@ -1925,7 +1929,7 @@ fn diagnostics_report_the_layouts_code_and_matrix_after_a_sample() {
     );
     assert_eq!(last_buffer(&camera), (Some(*b"YUY2"), None));
     assert_eq!(camera_diagnostics(&camera).unwrap().out_of_bounds, 0);
-    closed_signal.send(()).unwrap();
+    closed_signal.send(Closed::Released).unwrap();
 }
 
 /// A type change is followed on any callback, but only a sample is an
@@ -1977,7 +1981,7 @@ fn diagnostics_follow_a_type_change() {
     let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
     deliver_to(&callback, S_OK, changed, Some(&nv12_sample()));
     assert_eq!(last_buffer(&camera), (Some(*b"NV12"), Some(Matrix::Bt709)));
-    closed_signal.send(()).unwrap();
+    closed_signal.send(Closed::Released).unwrap();
 }
 
 /// "The last buffer that arrived": a sample the frame path refuses still
@@ -1993,7 +1997,7 @@ fn a_refused_sample_still_counts_as_arrived() {
     let diagnostics = camera_diagnostics(&camera).unwrap();
     assert_eq!(diagnostics.out_of_bounds, 1);
     assert_eq!(diagnostics.last_buffer_code, Some(*b"NV12"));
-    closed_signal.send(()).unwrap();
+    closed_signal.send(Closed::Released).unwrap();
 }
 
 /// The mandatory "errors" case: a stream lost after a sample keeps
@@ -2008,7 +2012,7 @@ fn a_lost_stream_keeps_its_last_values() {
     deliver_to(&callback, E_FAIL, 0, None);
     assert!(session.stopped());
     assert_eq!(last_buffer(&camera), (Some(*b"NV12"), Some(Matrix::Bt709)));
-    closed_signal.send(()).unwrap();
+    closed_signal.send(Closed::Released).unwrap();
 }
 
 // --- the timeout hook ---------------------------------------------------------
@@ -2923,7 +2927,8 @@ fn a_failed_flush_with_no_request_pending_releases_the_guard() {
     assert!(!rig.session.pending());
     let guard = OpenGuard::acquire().unwrap();
     let started = start(ready, &trace).unwrap();
-    close(rig_parts(&rig), started, Some(guard), FLUSH_BOUND, &trace);
+    let closed = close(rig_parts(&rig), started, Some(guard), FLUSH_BOUND, &trace);
+    assert_eq!(closed, Closed::Released);
     let steps = steps(&seen);
     assert!(!steps.contains(&Step::Leak), "{steps:?}");
     assert_eq!(steps.last(), Some(&Step::ReleaseGuard));
@@ -3121,16 +3126,17 @@ fn a_failed_flush_while_a_callback_runs_leaks() {
     let (shared, session) = (Arc::clone(&rig.shared), Arc::clone(&rig.session));
     // On a thread of its own: it ends with COM and Media Foundation
     // started, as a leaking owner thread does.
-    std::thread::spawn(move || {
+    let closed = std::thread::spawn(move || {
         let parts = Parts {
             session: Some(session),
             ..Parts::new(shared)
         };
         let started = start(ready, &trace).unwrap();
-        close(parts, started, None, Duration::from_millis(50), &trace);
+        close(parts, started, None, Duration::from_millis(50), &trace)
     })
     .join()
     .unwrap();
+    assert_eq!(closed, Closed::Leaked);
     let steps = steps(&seen);
     assert_eq!(steps.last(), Some(&Step::Leak), "{steps:?}");
     go.send(()).unwrap();
@@ -3159,13 +3165,13 @@ fn a_failed_flush_waits_for_a_finishing_callback_and_releases() {
             ..Parts::new(shared)
         };
         let started = start(ready, &trace).unwrap();
-        close(parts, started, None, FLUSH_BOUND, &trace);
+        close(parts, started, None, FLUSH_BOUND, &trace)
     });
     waits
         .recv_timeout(Duration::from_secs(10))
         .expect("close did not wait for the running callback");
     go.send(()).unwrap();
-    closing.join().unwrap();
+    assert_eq!(closing.join().unwrap(), Closed::Released);
     callback.join().unwrap();
     let steps = steps(&seen);
     assert_eq!(steps.last(), Some(&Step::ReleaseGuard), "{steps:?}");
@@ -3231,10 +3237,178 @@ fn a_panic_while_serving_still_runs_the_close_sequence() {
     assert!(OpenGuard::acquire().is_ok());
 }
 
+// --- the end (ADR-0032) ---------------------------------------------------------
+
+/// The timeout hook's "ask the owner" of the end's tests: nothing.
+fn ask_nothing_of_the_owner(_: mpsc::SyncSender<Command>) -> Box<dyn Fn() + Send + Sync> {
+    Box::new(|| {})
+}
+
+/// A camera on the real owner thread with one scripted session whose
+/// flush does `flush`, no guard (a leaked one would make every later test
+/// of the process `Busy`), and the owner's steps sent to the receiver.
+fn owned_camera(
+    flush: Flush,
+    flush_bound: Duration,
+) -> (MediaFoundationCamera, mpsc::Receiver<Step>) {
+    let (sent, steps) = mpsc::channel();
+    let sent = Mutex::new(sent);
+    let (trace, _seen) = traced_with(move |step| {
+        let _ = sent.lock().unwrap().send(step);
+    });
+    let mut script = scripted();
+    script.flush = flush;
+    let (seams, _scripts) = scripted_seams(vec![script], &["A"], flush_bound);
+    let owned = OwnerStart {
+        trace,
+        seams,
+        guard: None,
+        ask: ask_nothing_of_the_owner,
+    };
+    let request = CaptureRequest {
+        output_size: size(WIDTH, HEIGHT),
+        ..request()
+    };
+    let device = DeviceId(String::from("A"));
+    let bound = Duration::from_secs(10);
+    let (camera, _receivers) =
+        start_owner(ready(), &device, request, bound, owned).expect("the scripted open failed");
+    (camera, steps)
+}
+
+/// The owner's steps up to and including the first `step`, each waited
+/// for at most ten seconds.
+fn steps_until(steps: &mpsc::Receiver<Step>, step: Step) -> Vec<Step> {
+    let mut seen = Vec::new();
+    while seen.last() != Some(&step) {
+        let next = steps.recv_timeout(Duration::from_secs(10));
+        seen.push(next.expect("the step did not come"));
+    }
+    seen
+}
+
+/// Polls `ending` at `now` while it says `while_it_says`. Not bounded
+/// here: a wrong implementation hangs, and nextest's timeout fails it.
+fn settled(ending: &mut dyn Ending, now: Instant, while_it_says: EndState) -> EndState {
+    loop {
+        match ending.state(now) {
+            state if state == while_it_says => std::thread::yield_now(),
+            state => return state,
+        }
+    }
+}
+
+#[test]
+fn an_end_reports_a_release_as_ended() {
+    let (camera, inbox, closed_signal) = camera_with_a_stuck_owner(ready());
+    // An arbitrary origin; every time passed is it plus a chosen duration.
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(start);
+    assert!(matches!(inbox.try_recv(), Ok(Command::Close)));
+    assert_eq!(ending.state(start), EndState::Ending);
+    closed_signal.send(Closed::Released).unwrap();
+    assert_eq!(ending.state(start), EndState::Ended);
+    assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::Ended);
+}
+
+/// The ask does not receive, so a signal sent before `end` is still read.
+#[test]
+fn an_end_after_the_owner_already_closed_is_still_ended() {
+    let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(ready());
+    closed_signal.send(Closed::Released).unwrap();
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(start);
+    assert_eq!(ending.state(start), EndState::Ended);
+}
+
+#[test]
+fn a_leaked_close_is_not_ended_for_good() {
+    let (camera, _steps) = owned_camera(Flush::Never, Duration::from_millis(20));
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(start);
+    // Read at `start`, where time alone never says `NotEnded`: the leak does.
+    let state = settled(&mut *ending, start, EndState::Ending);
+    assert_eq!(state, EndState::NotEnded);
+    for _ in 0..3 {
+        assert_eq!(ending.state(start), EndState::NotEnded);
+        assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::NotEnded);
+    }
+}
+
+#[test]
+fn a_close_under_way_is_ending_then_not_ended_then_ended() {
+    let (go, gate) = mpsc::channel();
+    let flush = Flush::Gated(Arc::new(Mutex::new(gate)));
+    let (camera, steps) = owned_camera(flush, FLUSH_BOUND);
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(start);
+    let mut seen = steps_until(&steps, Step::Flush);
+    assert_eq!(ending.state(start), EndState::Ending);
+    let just_before = start + END_FINAL_BOUND - Duration::from_nanos(1);
+    assert_eq!(ending.state(just_before), EndState::Ending);
+    let late = start + END_FINAL_BOUND;
+    assert_eq!(ending.state(late), EndState::NotEnded);
+    assert_eq!(ending.state(late), EndState::NotEnded);
+    go.send(()).unwrap();
+    let state = settled(&mut *ending, late, EndState::NotEnded);
+    assert_eq!(state, EndState::Ended);
+    // The owner notes the guard's release before it sends `Released`.
+    seen.extend(steps.try_iter());
+    assert_eq!(seen.last(), Some(&Step::ReleaseGuard), "{seen:?}");
+    assert!(!seen.contains(&Step::Leak), "{seen:?}");
+}
+
+/// Pins the camera's behaviour after `end`, not which call stops the
+/// publishing (the drop inside `end` would do it too).
+#[test]
+fn no_frame_is_published_after_end() {
+    let mf = MediaFoundationForTest::start();
+    let (camera, _inbox, _never, mut receiver) = stuck_camera_and_receiver(mf.ready);
+    let shared = Arc::clone(&camera.shared);
+    let close_asked = Arc::clone(&camera.owner.close_asked);
+    let _ending = Box::new(camera).end(Instant::now());
+    assert!(close_asked.load(SeqCst));
+    assert!(!shared.has_publisher());
+    let (callback, _session) = session_callback(&shared);
+    deliver_to(&callback, S_OK, 0, Some(&nv12_sample()));
+    assert_eq!(receiver.next_frame(Duration::ZERO).err(), Some(other()));
+}
+
+/// With an owner that never answers, `end` and the drop of its ending
+/// return, and the ask reached the owner: nothing waited without bound.
+/// (A wait bounded by `DROP_BOUND` would pass here too; the test below
+/// pins that the drop after an end does not wait at all.)
+#[test]
+fn a_dropped_ending_does_not_wait() {
+    let (camera, inbox, _never) = camera_with_a_stuck_owner(ready());
+    let ending = Box::new(camera).end(Instant::now());
+    drop(ending);
+    assert!(matches!(inbox.try_recv(), Ok(Command::Close)));
+}
+
+/// An owner whose signal an end has taken does not wait for it: right
+/// code returns at once; code that waits for a signal waits for ever
+/// here, and nextest's timeout ends it.
+#[test]
+fn an_owner_without_its_signal_closes_at_once() {
+    let (mut camera, _inbox, _never) = camera_with_a_stuck_owner(ready());
+    camera.owner.closed = None;
+    assert!(camera.owner.close_within(Duration::MAX));
+}
+
+#[test]
+fn a_camera_dropped_without_end_closes_as_before() {
+    let (camera, steps) = owned_camera(Flush::Comes, FLUSH_BOUND);
+    drop(camera);
+    let seen = steps_until(&steps, Step::ReleaseGuard);
+    assert!(seen.contains(&Step::Flush), "{seen:?}");
+    assert!(!seen.contains(&Step::Leak), "{seen:?}");
+}
+
 // --- scripted sessions: the owner thread's seams in tests ------------------------
 
 /// What a scripted session's `Flush` does.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Flush {
     /// Accepted, and `OnFlush` follows at once.
     Comes,
@@ -3242,6 +3416,9 @@ enum Flush {
     Never,
     /// Refused.
     Refused,
+    /// Waits inside `Flush` until the test sends on (or drops) the gate's
+    /// sender, then accepted, with `OnFlush` at once: a close under way.
+    Gated(Arc<Mutex<mpsc::Receiver<()>>>),
 }
 
 /// One session the scripted builder makes, in order: the first for the
@@ -3322,7 +3499,7 @@ type ListingPause = (mpsc::Sender<()>, mpsc::Receiver<()>);
 /// A requester for the scripted session `script` of `session`.
 fn scripted_reader(script: &Scripted, session: Arc<Session>) -> Requester {
     let (requests, refuse) = (Arc::clone(&script.requests), script.refuse_request);
-    let flush = script.flush;
+    let flush = script.flush.clone();
     Requester::Scripted(Script {
         on_request: Box::new(move || {
             requests.fetch_add(1, SeqCst);
@@ -3332,8 +3509,13 @@ fn scripted_reader(script: &Scripted, session: Arc<Session>) -> Requester {
                 Ok(())
             }
         }),
-        on_flush: Box::new(move || match flush {
+        on_flush: Box::new(move || match &flush {
             Flush::Comes => {
+                session.note_flushed();
+                Ok(())
+            }
+            Flush::Gated(gate) => {
+                let _ = gate.lock().unwrap().recv();
                 session.note_flushed();
                 Ok(())
             }

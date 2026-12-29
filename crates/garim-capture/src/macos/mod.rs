@@ -78,6 +78,7 @@ mod tests;
 use std::num::NonZeroU32;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::time::Instant;
 
 use block2::RcBlock;
 
@@ -106,8 +107,9 @@ use self::reopen::{Found, Inner, State};
 use self::session::{SessionParts, find_device, new_hand_off, observe, set_delegate};
 use crate::capture::{
     Access, ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics,
-    OnArrival, RateRange, ReopenCause, Reopener,
+    Ending, Ends, OnArrival, RateRange, ReopenCause, Reopener,
 };
+use crate::ends::end_by_dropping_on_a_thread;
 use crate::handoff::FrameReceiver;
 use crate::open_guard::OpenGuard;
 use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
@@ -817,6 +819,16 @@ impl AvFoundationCamera {
 impl Drop for AvFoundationCamera {
     fn drop(&mut self) {
         self.inner.close();
+    }
+}
+
+/// By dropping it on a thread of its own (`ends.rs`): the drop returns
+/// only once the session has stopped and the one-camera guard is
+/// released, and assumes no particular thread (only never the reopen
+/// queue, which the helper's thread is not).
+impl Ends for AvFoundationCamera {
+    fn end(self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+        end_by_dropping_on_a_thread(*self, now)
     }
 }
 
