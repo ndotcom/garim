@@ -140,23 +140,36 @@
 //! a release by the stall rule is the lease's lapse: the same end of the
 //! window's demand and the same stop.
 //!
-//! Who closes the camera: the loop's owner holds the camera handle by value
-//! ([`Started::camera`]) and ending it is its drop. That is
-//! `garim-capture`'s contract for `Capture::Camera` (`Send`; "when the drop
-//! returns, capture has stopped", ADR-0008). What the keeper knows is only
-//! that the drop returned: on Windows the drop may return at its own
-//! one-second bound rather than at the device's release, so the keeper
-//! says that the camera's end returned, never that the camera closed. From
-//! the stop's first moment until that return the view says the end is
-//! awaited, and overdue from [`END_BOUND`] on ([`CameraEnd`]). LinuxBroadcast
+//! Who ends the camera: the loop's owner holds the camera handle by value
+//! ([`Started::camera`]) and ENDS it through the capture trait
+//! ([`garim_capture::Ends::end`], ADR-0032), which returns at once with an
+//! ending the keeper polls ([`garim_capture::Ending::state`]): `Ending`
+//! while the close is under way, `NotEnded` once the backend's own bound
+//! ([`garim_capture::END_FINAL_BOUND`]) has passed or it knows the end will
+//! not come, `Ended` once the close has returned on the system that owns
+//! the device. The keeper has no bound of its own: [`CameraEnd`] is what
+//! the ending last said. LinuxBroadcast
 //! (<https://github.com/Pedrojok01/linux-broadcast>,
 //! `crates/pipeline/src/lazy.rs`) does the same: its feeder thread owns its
 //! source, starts it itself when it engages (`start_source`) and takes it
 //! down itself (`stop_source`, `self.source.take()`). The keeper first asks
-//! the loop to stop ([`Pipeline::request_stop`]), then drops the camera,
-//! and joins the loop ([`Pipeline::stop`]) only after that, so the camera
-//! goes off at once (ADR-0012 rule 3) while the loop's threads may take
-//! longer. The flag comes before the close so that what the loop reads
+//! the loop to stop ([`Pipeline::request_stop`]), then asks the camera to
+//! end and polls the ending once, and joins the loop ([`Pipeline::stop`])
+//! only after that, so the camera goes off at once (ADR-0012 rule 3) while
+//! the loop's threads may take longer; after the join it polls once more.
+//! An ending that has said `Ended` by then finishes the stop (`Idle`). One
+//! that has not becomes a pending end that the keeper's thread keeps: the
+//! phase stays [`Phase::Stopping`], every turn polls it (the reader count,
+//! the settings and the listing go on), and NO LOOP STARTS while it lasts,
+//! whatever asks for one, also on another camera; when it says `Ended` the
+//! stop is finished and what was to follow happens (a loop that died by
+//! itself is recorded only then, with the counts of the turn it died in).
+//! A quit waits for a pending end with no bound of its own; the interface
+//! thread's wait ([`Keeper::quit_and_wait`]) has one. So it reads as
+//! Microsoft's service states ("Service State Transitions": a service that
+//! reports `STOP_PENDING` is sent no further control request, and its next
+//! state is `STOPPED`). The flag
+//! comes before the close so that what the loop reads
 //! from the closed feed is taken for the stop, not for a fault: it is
 //! dropped at the loop's check before the hand-over and reaches neither
 //! the output, the status nor the log. Between the flag and the join at
@@ -181,6 +194,34 @@
 //! to the next loop; the frames still inside the stopping loop (at most the
 //! one in inference and the one in the mailbox) are composed under the
 //! settings they were planned with.
+//!
+//! Stated limits of the camera's end (ADR-0032):
+//! - while an end is pending every start is refused, also of another
+//!   device, and for good where the end never comes (a panic in `end` is
+//!   such an end); the cure is quitting Garim. An open that failed with a
+//!   timeout is not retried by itself;
+//! - closes the keeper does not see: a source's own drops on an open's
+//!   error paths, and on Windows an `open` that timed out whose owner
+//!   thread still holds the device (a later `Busy` is then still worded as
+//!   another application's);
+//! - `Overdue` is published at a turn's poll: within one [`TICK`] of the
+//!   backend's bound, later behind a listing under way (on Windows a
+//!   listing can take about 20 seconds); on Windows the clock counts
+//!   sleep, so an end pending across a sleep can read overdue at the first
+//!   poll after the wake;
+//! - a loop that died by itself and whose camera then does not end shows
+//!   the camera closing, then not released; its own failure is named only
+//!   when the end comes, and never if it never comes;
+//! - after an end that never comes the update install stays blocked by the
+//!   loop, the camera extension's restart holds and then gives up (its
+//!   screen says the loop did not stop in time; nothing is launched), and a
+//!   quit takes the interface thread's bound and reports
+//!   [`QuitOutcome::StillStopping`];
+//! - during a pending end the view keeps what it keeps between a join and
+//!   `Idle`: the last published policy, so a bare-face warning can stand
+//!   above "not released" until a quit (a reader may still hold that
+//!   frame); if the keeper's thread is dead, the published end is stale,
+//!   as everything it publishes is.
 //!
 //! Retries: [`Keeper::retry`] and the source's [`RetryHandle`] count a
 //! [`RetryCause`] and wake the keeper; they open nothing and make no
@@ -250,6 +291,7 @@
 //!   move small values, never across [`LoopSource::start`],
 //!   [`LoopSource::set_camera`], [`LoopSource::cameras`],
 //!   [`LoopSource::attach`], [`LoopSource::access`], [`Pipeline::stop`],
+//!   the camera's `end` and its ending's `state`,
 //!   a status read, a [`LoopSignals`] call, the call of [`Started::reopen`],
 //!   the call of [`Started::reopening`], [`PreviewStop::stop`], or the drop
 //!   of a reader or of the signals; a store into the running loop's
@@ -279,7 +321,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use garim_capture::{Access, Device, DeviceId};
+use garim_capture::{Access, Device, DeviceId, EndState, Ending, Ends};
 use garim_core::{CaptureErrorKind, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::{ReaderCount, SessionState};
 
@@ -360,14 +402,6 @@ const NOT_FED: StageError = StageError {
 ///
 /// Accepted for now on 2026-12-03; the maintainer confirms.
 pub(crate) const OUTDATED_REPLACE_AFTER: Duration = Duration::from_secs(5);
-
-/// How long after a stop began the camera's end may take before the
-/// surfaces say that the camera was not released. Nothing is ended at it.
-/// [`Keeper::view`] reads it against the keeper's clock and no wake comes
-/// when it passes: the interface thread's logic pass, which runs every
-/// `TRAY_POLL` (500 ms) whether the window is shown or not, is what bounds
-/// how late the surfaces see it.
-pub(crate) const END_BOUND: Duration = Duration::from_secs(5);
 
 /// The keeper's durations, its clock and its gate of settings. [`Keeper::spawn`]
 /// uses the default; the app sets [`Timing::stall_bound`],
@@ -717,17 +751,19 @@ impl std::fmt::Debug for LockHandle {
 
 /// A loop a [`LoopSource`] started.
 pub struct Started {
-    /// Whatever keeps the physical camera open; dropping it closes the
-    /// camera (the capture trait's contract for `Capture::Camera`). The
-    /// source moves its `Capture::Camera` here and keeps no other handle on
-    /// it; the keeper cannot check that, so a source's own tests assert the
-    /// close. Declared first because fields drop in declaration order and
+    /// Whatever keeps the physical camera open. The keeper's stop ENDS it
+    /// ([`Ends::end`], ADR-0032) and watches the ending until it says the
+    /// close has returned; it does not drop it. The source moves its
+    /// `Capture::Camera` here and keeps no other handle on it; the keeper
+    /// cannot check that, so a source's own tests assert the close.
+    /// Declared first because fields drop in declaration order and
     /// `Pipeline`'s drop joins its threads: a plain drop of a `Started`
-    /// closes the camera at once. Such a drop has no stop flag before the
-    /// close, so the loop may read the closed feed as a capture error; the
-    /// keeper's own stop asks the loop to stop first, and the keeper drops
-    /// a loop plainly only on an unwind.
-    pub camera: Box<dyn Send>,
+    /// (still safe, the capture trait's contract) closes the camera at once.
+    /// Such a drop has no stop flag before the close, so the loop may read
+    /// the closed feed as a capture error; the keeper's own stop asks the
+    /// loop to stop first, and the keeper drops a loop plainly only on an
+    /// unwind.
+    pub camera: Box<dyn Ends>,
     /// The running loop, started with the preview on.
     pub pipeline: Pipeline,
     /// What the loop's transport reports.
@@ -796,17 +832,22 @@ pub enum Phase {
     Stopping,
 }
 
-/// Whether a stop still waits for its camera to be ended.
+/// Whether a stop still waits for its camera to be ended, as the keeper's
+/// thread last read the camera's ending ([`garim_capture::Ending::state`]):
+/// published at the stop and at each poll of the ending, never computed
+/// from a clock by the keeper itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CameraEnd {
     /// No end is awaited: no loop, a loop that runs or starts, or a stop
-    /// whose camera has been ended (it may still be joining its threads).
+    /// whose camera has ended (it may still be joining its threads).
     NotAwaited,
-    /// A stop began less than [`END_BOUND`] ago and the function that ends
-    /// its camera has not returned.
+    /// A stop is under way and the backend says its close is still going
+    /// on (`EndState::Ending`).
     Awaited,
-    /// As `Awaited`, for [`END_BOUND`] or longer. It ends when the function
-    /// returns after all.
+    /// A stop is under way and the backend says its close has not returned
+    /// ([`garim_capture::END_FINAL_BOUND`] has passed, or it knows the end
+    /// will not come: `EndState::NotEnded`). It can still become
+    /// `NotAwaited` when the close returns after all.
     Overdue,
 }
 
@@ -900,7 +941,8 @@ pub struct LoopView {
     /// Which of the user's settings the loop holds in replaced form.
     pub replaced: Replaced,
     /// Whether the stop under way still waits for its camera to be ended,
-    /// read against the keeper's clock now.
+    /// as the keeper's thread last published it; while an end is pending
+    /// the phase stays [`Phase::Stopping`].
     pub camera_end: CameraEnd,
 }
 
@@ -947,12 +989,14 @@ pub struct Keeper {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QuitOutcome {
     /// The keeper thread ended: a running loop was stopped (its camera
-    /// closed, its pipeline joined or left after its own bound) and the
-    /// source was dropped.
+    /// ENDED, as its backend's ending said, and its pipeline joined or left
+    /// after its own bound), an end still pending from an earlier stop
+    /// ended too, and the source was dropped.
     Stopped,
-    /// The bound ran out with the thread still inside a start or a stop;
-    /// it goes on alone, and the process may end with it (the driver's
-    /// "not running" picture covers that, ADR-0012 rule 1).
+    /// The bound ran out with the thread still inside a start or a stop, or
+    /// waiting for a camera's end that has not come; it goes on alone, and
+    /// the process may end with it (the driver's "not running" picture
+    /// covers that, ADR-0012 rule 1).
     StillStopping,
 }
 
@@ -1096,11 +1140,12 @@ struct State {
     cameras: Option<Arc<CameraList>>,
     /// Lists made.
     cameras_listed: u64,
-    /// The keeper's clock when the stop under way asked for its camera's
-    /// end: set in `stop`'s first critical section with `Phase::Stopping`,
-    /// cleared right after the function that ends the camera returned;
-    /// `None` otherwise. [`Keeper::view`] reads [`CameraEnd`] from it.
-    end_asked_at: Option<Instant>,
+    /// What the keeper's thread last published of the stop's camera end:
+    /// `Awaited` in `stop`'s first critical section with `Phase::Stopping`,
+    /// then what each poll of the ending says (`camera_end_of`), written
+    /// only when it differs (`publish_end`), except where the stop or the
+    /// settle writes it with the phase. [`Keeper::view`] copies it.
+    camera_end: CameraEnd,
     quit: bool,
     /// The keeper thread has returned from `run` and dropped its source
     /// ([`ThreadEnd`]).
@@ -1706,7 +1751,9 @@ impl Keeper {
     /// Asks the keeper thread to stop the loop and end: sets the quit flag
     /// and wakes it, and returns at once. Idempotent; nothing undoes it, so
     /// no loop starts afterwards. A quit is seen between turns: a start or
-    /// a stop under way finishes first, and a loop it started is stopped.
+    /// a stop under way finishes first, and a loop it started is stopped;
+    /// the thread then waits, with no bound of its own, until the camera
+    /// of the last stop has ended (its ending says so).
     pub fn begin_quit(&self) {
         let mut state = self.shared.lock();
         state.quit = true;
@@ -2039,7 +2086,7 @@ impl Keeper {
             .is_some_and(|started_on| *started_on != state.camera);
         let cameras_listed = state.cameras_listed;
         let replaced = replaced_in(&state, &self.shared, now);
-        let camera_end = camera_end_at(state.end_asked_at, now);
+        let camera_end = state.camera_end;
         drop(state);
         let reopening = reopening.is_some_and(|reopening| self.shared.ask_reopening(&reopening));
         let status = handle.as_ref().map(StatusHandle::status);
@@ -2191,7 +2238,7 @@ impl State {
             listed_at_device: 0,
             cameras: None,
             cameras_listed: 0,
-            end_asked_at: None,
+            camera_end: CameraEnd::NotAwaited,
             quit: false,
             thread_ended: false,
             poked: false,
@@ -2315,7 +2362,7 @@ impl Shared {
 struct Current {
     // Fields drop in declaration order and `Pipeline`'s drop joins: if this
     // thread ever unwinds, the camera must close before the join.
-    camera: Box<dyn Send>,
+    camera: Box<dyn Ends>,
     reopen: Option<Box<dyn FnMut(RetryCause) + Send>>,
     pipeline: Pipeline,
     handle: StatusHandle,
@@ -2387,19 +2434,25 @@ fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>, timing: &Timing) {
         tracing::error!("attaching the loop's source panicked");
     }
     let mut current: Option<Current> = None;
+    let mut pending: Option<Pending> = None;
     let mut was_shown = false;
     let mut readers = ReaderState::default();
     loop {
         let running_on = current.as_ref().map(|running| &running.started_on);
         let mut look = look(shared, &mut was_shown, (timing.now)(), running_on);
         if look.quit {
-            if let Some(running) = current.take() {
-                stop(shared, running);
-            }
+            // A pending end from an earlier turn, or this stop's.
+            let pending = pending.take().or_else(|| {
+                current
+                    .take()
+                    .and_then(|running| stop(shared, running, After::Idle))
+            });
+            end_at_quit(shared, pending, timing.now.as_ref());
             return;
         }
         let mut turn_state = Turn {
             current: &mut current,
+            pending: &mut pending,
             readers: &mut readers,
             timing,
         };
@@ -2452,11 +2505,18 @@ fn look(
 /// What the keeper's thread owns across turns.
 struct Turn<'a> {
     current: &'a mut Option<Current>,
+    /// A stop whose camera has not ended; never beside a `current` loop.
+    pending: &'a mut Option<Pending>,
     readers: &'a mut ReaderState,
     timing: &'a Timing,
 }
 
 fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look: &mut Look) {
+    debug_assert!(turn.current.is_none() || turn.pending.is_none());
+    // First, so that a died loop's record settled here is this turn's.
+    let settled = poll_pending(shared, turn.pending, (turn.timing.now)());
+    look.failed = settled.or(look.failed);
+    let died_pending = turn.pending.as_ref().is_some_and(Pending::died);
     let count = shared.ask_readers(source, turn.readers.answered);
     if let Some(count) = count {
         if !turn.readers.answered {
@@ -2464,23 +2524,11 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
             // A `not_shown` landing before this write counts as before the first answer.
             shared.lock().source_answers = true;
         }
-        reader_demand(shared, turn.readers, count, look);
+        reader_demand(shared, turn.readers, count, look, died_pending);
     }
     let (kept, failed) = look_at_running(shared, turn, look, count);
-    let leave = may_start(failed.as_ref(), look.demand_epoch, look.retries);
-    let spacing = turn.timing.reader_start_spacing;
-    let allowed = match leave {
-        StartLeave::No => false,
-        // An event re-armed it: never held by the spacing.
-        StartLeave::Retry(_) => true,
-        // A loop that died by itself is re-armed by the user only: a demand
-        // the window's hiding re-armed starts nothing for a reader.
-        StartLeave::Demand if !look.shown => {
-            let died = failed.is_some_and(|failed| failed.ended == Ended::ByItself);
-            !died && reader_start_due(turn.readers.last_reader_start, look.now, spacing)
-        }
-        StartLeave::Demand => true,
-    };
+    let pending = turn.pending.is_some();
+    let allowed = start_allowed(look, failed.as_ref(), turn.readers, turn.timing, pending);
     // With no loop a reader keeps nothing: a known count asks for one, if
     // the app allows reader starts (`Keeper::allow_reader_starts`) and the
     // screen is not locked.
@@ -2499,7 +2547,7 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
         }
         Step::Stop => {
             if let Some(running) = turn.current.take() {
-                stop(shared, running);
+                *turn.pending = stop(shared, running, After::Idle);
             }
         }
         Step::EndPreviewDemand => {
@@ -2513,7 +2561,37 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
     // A turn that started a loop already took as long as a start may.
     if next != Step::Start {
         list_if_due(shared, source, look.retries.device);
+        // So that a slow listing does not hide an end for its whole length;
+        // a record settled here stands for the next turn's look.
+        let _ = poll_pending(shared, turn.pending, (turn.timing.now)());
     }
+}
+
+/// Whether this turn may start a loop: the start's leave (`may_start`),
+/// held for a reader by the spacing and by the rule that a loop that died
+/// by itself is re-armed by the user only; and never while a stop's camera
+/// has not ended (`pending`, ADR-0032), whatever asks for the loop.
+fn start_allowed(
+    look: &Look,
+    failed: Option<&Failed>,
+    readers: &ReaderState,
+    timing: &Timing,
+    pending: bool,
+) -> bool {
+    let allowed = match may_start(failed, look.demand_epoch, look.retries) {
+        StartLeave::No => false,
+        // An event re-armed it: never held by the spacing.
+        StartLeave::Retry(_) => true,
+        // A loop that died by itself is re-armed by the user only: a demand
+        // the window's hiding re-armed starts nothing for a reader.
+        StartLeave::Demand if !look.shown => {
+            let died = failed.is_some_and(|failed| failed.ended == Ended::ByItself);
+            let spacing = timing.reader_start_spacing;
+            !died && reader_start_due(readers.last_reader_start, look.now, spacing)
+        }
+        StartLeave::Demand => true,
+    };
+    allowed && !pending
 }
 
 /// Makes a list of the cameras when one was asked for, or, once one ever
@@ -2558,11 +2636,23 @@ fn list_if_due(shared: &Shared, source: &dyn LoopSource, device: u64) {
 /// (`look` grows the epoch when the window stops counting as shown, for
 /// every failure). This turn uses the grown epoch. Then the last known
 /// count follows `count`. On a source that answers `None` neither grows
-/// it, as before reader demand existed.
-fn reader_demand(shared: &Shared, readers: &mut ReaderState, count: ReaderCount, look: &mut Look) {
-    let died = look
-        .failed
-        .is_some_and(|failed| failed.ended == Ended::ByItself);
+/// it, as before reader demand existed. `died_pending`: a loop that ended
+/// by itself is stopped and its camera's end is pending, so its record is
+/// not written yet (`settle` writes it); it counts as died all the same,
+/// or the edge would re-arm it at the end. A pending end of a released
+/// loop, or of a stop made on purpose, does not count, as their records
+/// do not.
+fn reader_demand(
+    shared: &Shared,
+    readers: &mut ReaderState,
+    count: ReaderCount,
+    look: &mut Look,
+    died_pending: bool,
+) {
+    let died = died_pending
+        || look
+            .failed
+            .is_some_and(|failed| failed.ended == Ended::ByItself);
     if (look.appeared || new_reader_demand(readers.last_known, count)) && !died {
         let mut state = shared.lock();
         state.demand_epoch = state.demand_epoch.wrapping_add(1);
@@ -2595,15 +2685,17 @@ fn look_at_running(
     };
     let status = running.handle.status();
     remember_published(shared, &status);
-    let running = match end_if_over(shared, running, &status, look, count) {
+    let running = match end_if_over(shared, running, &status, look, count, turn.pending) {
         Ok(running) => running,
-        Err(ended) => return (false, Some(ended)),
+        Err(ended) => return (false, ended.or(look.failed)),
     };
-    let (mut running, kept) = match kept_by_a_reader(shared, running, look, count, turn.timing) {
+    let kept = kept_by_a_reader(shared, running, look, count, turn.timing, turn.pending);
+    let (mut running, kept) = match kept {
         Ok(kept) => kept,
         Err(released) => {
-            let ended = released_or_gone(shared, released, status.detector_gone, look);
-            return (false, Some(ended));
+            let gone = status.detector_gone;
+            let ended = released_or_gone(shared, released, gone, look, turn.pending);
+            return (false, ended.or(look.failed));
         }
     };
     let waits = !kept && waits_now(shared, running.signals.as_ref(), look, count);
@@ -2620,8 +2712,9 @@ fn look_at_running(
     if waited
         || (loop_wanted(look.shown, kept) && !meet_retries(shared, &mut running, &status, look))
     {
-        // Not a failure: this turn's step starts the stored choice.
-        stop(shared, running);
+        // Not a failure: this turn's step starts the stored choice, unless
+        // the camera's end is pending (`start_allowed`).
+        *turn.pending = stop(shared, running, After::Idle);
         copy_readers(shared, count, None, None, look.now);
         return (false, look.failed);
     }
@@ -2631,20 +2724,22 @@ fn look_at_running(
 
 /// Whether a reader keeps the running loop on this turn: on a source that
 /// answers `count`, by `reader_keeps`; else by the loop's signals. `Err`
-/// with the record when `reader_keeps` has it released (stopped and
-/// recorded as fed nothing).
+/// when `reader_keeps` has it released (stopped and recorded as fed
+/// nothing), with the record, or `None` while its camera's end is pending
+/// in `pending` (`release`).
 fn kept_by_a_reader(
     shared: &Shared,
     mut running: Current,
     look: &Look,
     count: Option<ReaderCount>,
     timing: &Timing,
-) -> Result<(Current, bool), Failed> {
+    pending: &mut Option<Pending>,
+) -> Result<(Current, bool), Option<Failed>> {
     let kept = match count {
         None => signals_keep(shared, running.signals.as_ref(), look.now),
         Some(count) => match reader_keeps(shared, &mut running, count, look, timing) {
             Some(kept) => kept,
-            None => return Err(release(shared, running, look, count)),
+            None => return Err(release(shared, running, look, count, pending)),
         },
     };
     Ok((running, kept))
@@ -2693,15 +2788,17 @@ fn waits_now(
 /// recorded as ended by itself: its output thread ended (why: the
 /// detector's error when the detector was given up, else
 /// [`died_because`]), or its detector was given up and the stop is due
-/// ([`gone_stop_due`], timed from the first turn that saw it). Else the
-/// loop, which runs on.
+/// ([`gone_stop_due`], timed from the first turn that saw it); the record
+/// is `None` while its camera's end is pending in `pending`
+/// (`ended_by_itself`). Else the loop, which runs on.
 fn end_if_over(
     shared: &Shared,
     mut running: Current,
     status: &Status,
     look: &Look,
     count: Option<ReaderCount>,
-) -> Result<Current, Failed> {
+    pending: &mut Option<Pending>,
+) -> Result<Current, Option<Failed>> {
     let error = if !status.running {
         tracing::warn!("the frame loop ended by itself");
         match status.detector_gone {
@@ -2718,7 +2815,9 @@ fn end_if_over(
     } else {
         return Ok(running);
     };
-    Err(ended_by_itself(shared, running, error, look, count))
+    Err(ended_by_itself(
+        shared, running, error, look, count, pending,
+    ))
 }
 
 /// Whether a loop whose detector was given up, first seen so at `since`,
@@ -2735,51 +2834,80 @@ pub(crate) fn gone_stop_due(published: Option<PolicyOutput>, since: Instant, now
 /// is, unless its detector was given up, which is then recorded in its
 /// place as a loop that ended by itself with the detector's error, so no
 /// reader re-arms a loop whose detector is dead and the window names it.
+/// `released` is `None` when the release left its camera's end pending in
+/// `pending`: the detector's record then replaces what that end will
+/// record, so one record is kept, as one is when the end came at once.
 fn released_or_gone(
     shared: &Shared,
-    released: Failed,
+    released: Option<Failed>,
     gone: Option<StageError>,
     look: &Look,
-) -> Failed {
+    pending: &mut Option<Pending>,
+) -> Option<Failed> {
     let Some(error) = gone else {
         return released;
     };
     tracing::warn!("the detector failed for good; the frame loop is stopped");
-    failed(
-        shared,
-        error,
-        look.demand_epoch,
-        Ended::ByItself,
-        look.retries,
-        None,
-        None,
-    )
+    let after = After::failed(error, look, Ended::ByItself);
+    match (released, pending.as_mut()) {
+        (None, Some(stopped)) => {
+            stopped.after = after;
+            None
+        }
+        _ => record(shared, after),
+    }
 }
 
 /// Stops a loop that ended by itself (or whose detector was given up) and
-/// records it as failed with `error` and the counts of this turn's look;
-/// writes the view's copy of a count the source answered. Returns the
-/// failure.
+/// records it as failed with `error` and the counts of this turn's look
+/// (`stop_and_record`); writes the view's copy of a count the source
+/// answered. Returns the failure, or `None` while its camera's end is
+/// pending.
 fn ended_by_itself(
     shared: &Shared,
     running: Current,
     error: StageError,
     look: &Look,
     count: Option<ReaderCount>,
-) -> Failed {
-    stop(shared, running);
-    // No start returned, so the access the last one read stands.
-    let failed = failed(
-        shared,
-        error,
-        look.demand_epoch,
-        Ended::ByItself,
-        look.retries,
-        None,
-        None,
-    );
+    pending: &mut Option<Pending>,
+) -> Option<Failed> {
+    let after = After::failed(error, look, Ended::ByItself);
+    let failed = stop_and_record(shared, running, after, pending);
     copy_readers(shared, count, None, None, look.now);
     failed
+}
+
+/// Stops `running` for a failure `after` names: recorded at once when its
+/// camera ended within the stop; else the end is kept in `pending` with
+/// the record, which `settle` writes when it has ended. No start returned,
+/// so the access the last one read stands.
+fn stop_and_record(
+    shared: &Shared,
+    running: Current,
+    after: After,
+    pending: &mut Option<Pending>,
+) -> Option<Failed> {
+    match stop(shared, running, after) {
+        Some(stopped) => {
+            *pending = Some(stopped);
+            None
+        }
+        None => record(shared, after),
+    }
+}
+
+/// Writes the failure `after` names (`failed`), and returns it; nothing for
+/// a stop made on purpose.
+fn record(shared: &Shared, after: After) -> Option<Failed> {
+    match after {
+        After::Idle => None,
+        After::Failed {
+            error,
+            epoch,
+            ended,
+            retries,
+        } => Some(failed(shared, error, epoch, ended, retries, None, None)),
+    }
 }
 
 /// Moves the wait of a healthy loop on an outdated choice that only the
@@ -2917,19 +3045,18 @@ fn reader_keeps(
 /// Stops a loop a reader kept that fed nothing, and records it as a failed
 /// start of this turn's epoch, so the standing count does not open the
 /// camera again; it is re-armed as a failed start is. No access is read: a
-/// release passes none, and the stored one stands.
-fn release(shared: &Shared, running: Current, look: &Look, count: ReaderCount) -> Failed {
+/// release passes none, and the stored one stands. `None` while its
+/// camera's end is pending (`stop_and_record`).
+fn release(
+    shared: &Shared,
+    running: Current,
+    look: &Look,
+    count: ReaderCount,
+    pending: &mut Option<Pending>,
+) -> Option<Failed> {
     tracing::warn!("the frame loop fed Garim Camera nothing and was released");
-    stop(shared, running);
-    let failed = failed(
-        shared,
-        NOT_FED,
-        look.demand_epoch,
-        Ended::Released,
-        look.retries,
-        None,
-        None,
-    );
+    let after = After::failed(NOT_FED, look, Ended::Released);
+    let failed = stop_and_record(shared, running, after, pending);
     copy_readers(shared, Some(count), None, None, look.now);
     failed
 }
@@ -3227,12 +3354,19 @@ fn publish(
 
 /// Stops `running` on this thread. The window sees `Stopping` with the
 /// camera's end awaited first; then the preview's copies end, the loop is
-/// asked to stop, the camera is ended (and the window sees that the end
-/// returned), and only then is the loop joined, so the camera goes off
-/// without waiting for the loop's threads, and the loop takes the closed
-/// feed for the stop rather than a capture error. The status stays readable
-/// while the join runs; then `Idle`.
-fn stop(shared: &Shared, running: Current) {
+/// asked to stop, the camera is asked to END ([`Ends::end`], which returns
+/// at once) and its ending is polled once, and only then is the loop
+/// joined, so the camera goes off without waiting for the loop's threads,
+/// and the loop takes the closed feed for the stop rather than a capture
+/// error. The status stays readable while the join runs. After the join
+/// the ending is polled once more (a close handed to another thread, as on
+/// macOS, has often returned by then): ended at either poll, the stop ends
+/// `Idle` and returns `None`; not ended, the phase stays `Stopping` and the
+/// ending is returned as a [`Pending`] end with `after`, which the keeper's
+/// thread polls on every turn and which refuses every start while it lasts.
+#[must_use]
+fn stop(shared: &Shared, running: Current, after: After) -> Option<Pending> {
+    let asked_at = (shared.now)();
     let Current {
         camera,
         reopen,
@@ -3251,28 +3385,72 @@ fn stop(shared: &Shared, running: Current) {
         stopper.stop();
     }
     pipeline.request_stop();
-    // The two durations of a stop, so a slow quit names its cause.
-    let close_ms = timed_ms(shared, || end_camera(camera));
-    end_returned(shared);
-    tracing::info!(close_ms, "loop stop: the camera's end returned");
+    let mut ending = end_of(camera, asked_at);
+    tracing::info!("loop stop: the camera's end was asked");
+    let first = state_of(&mut ending, (shared.now)());
+    if first == EndState::Ended {
+        ended_now(shared, asked_at);
+    } else {
+        publish_end(shared, camera_end_of(first));
+    }
     drop((reader, kept_stopper, kept_signals, stopper, signals));
     drop((reopening, reopen));
     let join_ms = timed_ms(shared, || pipeline.stop());
     tracing::info!(join_ms, "loop stop: pipeline joined");
-    let last = handle.status();
-    // The settings' handle too, and only here, after the join: a window
-    // that goes during a slow stop still reaches the loop's last pairs.
-    let (kept_handle, kept_settings) = {
-        let mut state = shared.lock();
-        if last.published.is_some() {
-            state.last_published = last.published;
-        }
-        state.phase = Phase::Idle;
-        let taken = (state.status.take(), state.loop_settings.take());
-        shared.announce_phase(state);
-        taken
-    };
+    let second = poll_after_join(shared, &mut ending, first, asked_at);
+    let (kept_handle, kept_settings) = finish_stop(shared, &handle.status(), second);
     drop((kept_handle, kept_settings, handle));
+    (second != EndState::Ended).then_some(Pending {
+        ending,
+        after,
+        asked_at,
+    })
+}
+
+/// `stop`'s second poll, after the join, with a fresh reading of the clock;
+/// none when the first already said `Ended`.
+fn poll_after_join(
+    shared: &Shared,
+    ending: &mut Box<dyn Ending>,
+    first: EndState,
+    asked_at: Instant,
+) -> EndState {
+    match first {
+        EndState::Ended => EndState::Ended,
+        EndState::Ending | EndState::NotEnded => {
+            let now = (shared.now)();
+            let second = state_of(ending, now);
+            if second == EndState::Ended {
+                tracing::info!(end_ms = since_ms(asked_at, now), "the camera ended");
+            }
+            second
+        }
+    }
+}
+
+/// `stop`'s last critical section, after the join, whatever the ending
+/// says: keeps what a reader last took, and takes the status and the
+/// settings' handle (only here, after the join: a window that goes during
+/// a slow stop still reaches the loop's last pairs). With the camera ended
+/// (`second`) the phase goes `Idle`, its end published with it; else the
+/// phase stays `Stopping` with the ending's word, announced all the same so
+/// that the window re-reads a status that is gone.
+fn finish_stop(
+    shared: &Shared,
+    last: &Status,
+    second: EndState,
+) -> (Option<StatusHandle>, Option<pipeline::SettingsHandle>) {
+    let mut state = shared.lock();
+    if last.published.is_some() {
+        state.last_published = last.published;
+    }
+    let taken = (state.status.take(), state.loop_settings.take());
+    state.camera_end = camera_end_of(second);
+    if second == EndState::Ended {
+        state.phase = Phase::Idle;
+    }
+    shared.announce_phase(state);
+    taken
 }
 
 /// What a stop takes out of the state for the window's side: the preview's
@@ -3290,7 +3468,7 @@ type TakenAtStop = (
 fn begin_stopping(shared: &Shared) -> TakenAtStop {
     let mut state = shared.lock();
     state.phase = Phase::Stopping;
-    state.end_asked_at = Some((shared.now)());
+    state.camera_end = CameraEnd::Awaited;
     state.can_reopen = false;
     state.started_on = None;
     state.reader_last_known = None;
@@ -3304,21 +3482,144 @@ fn begin_stopping(shared: &Shared) -> TakenAtStop {
     taken
 }
 
-/// The camera's end returned: the window stops seeing it awaited, with the
-/// phase still `Stopping` while the loop is joined.
-fn end_returned(shared: &Shared) {
+/// The camera ended at `stop`'s first poll: the window stops seeing its end
+/// awaited, with the phase still `Stopping` while the loop is joined.
+fn ended_now(shared: &Shared, asked_at: Instant) {
     let mut state = shared.lock();
-    state.end_asked_at = None;
+    state.camera_end = CameraEnd::NotAwaited;
     shared.announce_phase(state);
+    tracing::info!(
+        end_ms = since_ms(asked_at, (shared.now)()),
+        "the camera ended"
+    );
 }
 
-/// What the view says of a camera's end asked for at `asked_at`, at `now`.
-fn camera_end_at(asked_at: Option<Instant>, now: Instant) -> CameraEnd {
-    match asked_at {
-        None => CameraEnd::NotAwaited,
-        Some(at) if now.saturating_duration_since(at) >= END_BOUND => CameraEnd::Overdue,
-        Some(_) => CameraEnd::Awaited,
+/// What the surfaces say of an ending's state. Exhaustive, with no
+/// wildcard arm: a state added to the capture trait must be placed here.
+fn camera_end_of(state: EndState) -> CameraEnd {
+    match state {
+        EndState::Ending => CameraEnd::Awaited,
+        EndState::NotEnded => CameraEnd::Overdue,
+        EndState::Ended => CameraEnd::NotAwaited,
     }
+}
+
+/// Publishes `value` as the stop's camera end when it differs from the one
+/// stored: written and announced as a write of the phase (the window
+/// re-reads its facts and the tray is told); otherwise nothing.
+fn publish_end(shared: &Shared, value: CameraEnd) {
+    let mut state = shared.lock();
+    if state.camera_end != value {
+        state.camera_end = value;
+        shared.announce_phase(state);
+    }
+}
+
+/// A stop whose camera has not ended: kept by the keeper's thread across
+/// turns, polled on each, and no loop starts while it lasts (ADR-0032).
+struct Pending {
+    ending: Box<dyn Ending>,
+    /// What is recorded when it has ended.
+    after: After,
+    /// The keeper's clock at the call of `end`, for the log's `end_ms`.
+    asked_at: Instant,
+}
+
+impl Pending {
+    /// The stopped loop ended by itself: its record waits for the end.
+    fn died(&self) -> bool {
+        matches!(
+            self.after,
+            After::Failed {
+                ended: Ended::ByItself,
+                ..
+            }
+        )
+    }
+}
+
+/// What follows a camera's end.
+#[derive(Clone, Copy)]
+enum After {
+    /// Nothing: the loop was stopped on purpose (a stop, a replaced loop, a
+    /// quit).
+    Idle,
+    /// The loop's failure, recorded with the counts of the turn it ended
+    /// in.
+    Failed {
+        error: StageError,
+        epoch: u64,
+        ended: Ended,
+        retries: Retries,
+    },
+}
+
+impl After {
+    /// A failure with `error` and the counts of this turn's `look`.
+    fn failed(error: StageError, look: &Look, ended: Ended) -> After {
+        After::Failed {
+            error,
+            epoch: look.demand_epoch,
+            ended,
+            retries: look.retries,
+        }
+    }
+}
+
+/// Polls the pending end at `now`, if any: not ended, its word is published
+/// (`publish_end`) and it stays; ended, it is taken and settled (`settle`),
+/// and the record it wrote, if any, is returned.
+fn poll_pending(shared: &Shared, pending: &mut Option<Pending>, now: Instant) -> Option<Failed> {
+    let mut stopped = pending.take()?;
+    let state = state_of(&mut stopped.ending, now);
+    if state != EndState::Ended {
+        publish_end(shared, camera_end_of(state));
+        *pending = Some(stopped);
+        return None;
+    }
+    settle(shared, stopped, now)
+}
+
+/// Finishes a stop whose camera has ended at `now`. A stop made on purpose:
+/// `Idle` with the end published, in one critical section. A loop's
+/// failure: the end is written with no announcement of its own, and the
+/// record's (`failed`) announces both, so it is one publication.
+fn settle(shared: &Shared, stopped: Pending, now: Instant) -> Option<Failed> {
+    tracing::info!(end_ms = since_ms(stopped.asked_at, now), "the camera ended");
+    let mut state = shared.lock();
+    state.camera_end = CameraEnd::NotAwaited;
+    if let After::Idle = stopped.after {
+        state.phase = Phase::Idle;
+        shared.announce_phase(state);
+        return None;
+    }
+    drop(state);
+    record(shared, stopped.after)
+}
+
+/// The quit's end of a pending stop: polls it until the ending says
+/// `Ended`, then settles it as a stop made on purpose (a failure record
+/// still pending at a quit is dropped), waiting [`TICK`] between polls. No
+/// bound of its own: the interface thread's [`Keeper::quit_and_wait`]
+/// gives up at its own and the process may exit.
+fn end_at_quit(shared: &Shared, mut pending: Option<Pending>, now: &dyn Fn() -> Instant) {
+    if let Some(stopped) = pending.as_mut() {
+        stopped.after = After::Idle;
+    }
+    while pending.is_some() {
+        let _ = poll_pending(shared, &mut pending, now());
+        if pending.is_some() {
+            quit_wait(shared);
+        }
+    }
+}
+
+/// A plain timed wait, with no predicate: the main loop's wait returns at
+/// once while the quit flag is set, and would spin here. A wake only
+/// shortens it.
+fn quit_wait(shared: &Shared) {
+    let waited = shared.changed.wait_timeout(shared.lock(), TICK);
+    drop(waited.unwrap_or_else(PoisonError::into_inner));
 }
 
 /// Runs `step` and returns how long it took, in whole milliseconds on the
@@ -3326,21 +3627,48 @@ fn camera_end_at(asked_at: Option<Instant>, now: Instant) -> CameraEnd {
 fn timed_ms(shared: &Shared, step: impl FnOnce()) -> u64 {
     let began = (shared.now)();
     step();
-    let elapsed = (shared.now)().saturating_duration_since(began);
-    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+    since_ms(began, (shared.now)())
 }
 
-/// Ends the camera by dropping its handle; a panic in that drop is logged
-/// (no payload) and the stop goes on. When it returns, the handle's drop
-/// has returned, and that is all the keeper knows: on Windows the drop may
-/// return at its own one-second bound rather than at the device's release
-/// (`garim-capture`'s Windows backend). ADR-0032's explicit end of the
-/// capture trait brings an outcome (ended by itself, ended by termination,
-/// not ended yet, ended after all), which the keeper publishes through the
-/// same [`LoopView::camera_end`] once it calls that end.
-fn end_camera(camera: Box<dyn Send>) {
-    if catch_unwind(AssertUnwindSafe(move || drop(camera))).is_err() {
-        tracing::error!("closing the camera panicked");
+/// Whole milliseconds from `began` to `now`.
+fn since_ms(began: Instant, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(began).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Asks `camera` to end at `now` ([`Ends::end`], which returns at once). A
+/// panic in that call is logged (no payload) and gives an ending of which
+/// nothing is known ([`Unknown`]): the stop goes on, and the device is
+/// taken as not released.
+fn end_of(camera: Box<dyn Ends>, now: Instant) -> Box<dyn Ending> {
+    catch_unwind(AssertUnwindSafe(move || camera.end(now))).unwrap_or_else(|_| {
+        tracing::error!("ending the camera panicked");
+        Box::new(Unknown)
+    })
+}
+
+/// Asks `ending` for its state at `now`. The capture trait promises only
+/// that `state` never blocks, not that it never panics, and the keeper's
+/// thread must outlive a backend's fault: a panic is logged (no payload),
+/// the ending is replaced by [`Unknown`] so that it is not asked again, and
+/// the answer is `NotEnded`, now and for good, since a device whose close
+/// is unknown is never taken as released and nothing may be opened on it.
+fn state_of(ending: &mut Box<dyn Ending>, now: Instant) -> EndState {
+    catch_unwind(AssertUnwindSafe(|| ending.state(now))).unwrap_or_else(|_| {
+        tracing::error!("asking the camera's ending for its state panicked");
+        *ending = Box::new(Unknown);
+        EndState::NotEnded
+    })
+}
+
+/// An ending of which nothing is known: `end` itself, or an earlier
+/// `state`, panicked, so the backend's word on its close is lost. It says
+/// `NotEnded` from its first poll and for good, as the capture trait says
+/// of a close that panicked: the device is never taken as released.
+struct Unknown;
+
+impl Ending for Unknown {
+    fn state(&mut self, _now: Instant) -> EndState {
+        EndState::NotEnded
     }
 }
 
@@ -4956,12 +5284,27 @@ mod tests {
         }
     }
 
+    /// An idle loop's camera and its [`GatedClose`]. Its `end` holds the
+    /// keeper's thread inside the call until the test lets it go, which no
+    /// backend does (`end` returns at once): these tests read what a loop
+    /// holds before it is joined, and the keeper joins only after `end`.
+    struct GatedCamera(garim_capture::fake::FakeCamera, GatedClose);
+
+    impl Ends for GatedCamera {
+        fn end(self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+            let GatedCamera(camera, gate) = *self;
+            let ending = Box::new(camera).end(now);
+            drop(gate);
+            ending
+        }
+    }
+
     impl LoopSource for GatedLoops {
         fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
             let _ = self.starts.recv();
             let (pipeline, camera) = crate::pipeline::tests::idle_loop(settings);
             Ok(Started {
-                camera: Box::new((camera, GatedClose(Arc::clone(&self.closes)))),
+                camera: Box::new(GatedCamera(camera, GatedClose(Arc::clone(&self.closes)))),
                 pipeline,
                 signals: Arc::new(Keeps(false)),
                 reopen: None,
