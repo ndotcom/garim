@@ -47,7 +47,9 @@ use garim_app::keeper::{
     START_ALLOWANCE, StartError, Started, TICK, Timing,
 };
 use garim_app::pipeline::{InferenceState, Limits, SILENT_RUN, Settings};
-use garim_capture::{Access, Device, DeviceId, END_FINAL_BOUND, EndState, Ending, Ends};
+use garim_capture::{
+    Access, Device, DeviceId, END_FINAL_BOUND, EndState, Ending, Ends, Haste, How,
+};
 use garim_core::{
     CaptureErrorKind, FaceLostSetting, FrameSize, PolicyOutput, Recovery, Stage, StageError,
 };
@@ -232,7 +234,7 @@ impl Drop for CameraGuard {
 }
 
 impl Ends for CameraGuard {
-    fn end(mut self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+    fn end(mut self: Box<Self>, _haste: Haste, now: Instant) -> Box<dyn Ending> {
         self.nows.ends.lock().unwrap().push(now);
         if let Some(gate) = &self.hold {
             gate.wait();
@@ -319,7 +321,7 @@ impl Ending for RigEnding {
             EndScript::Told(state) => return *state.lock().unwrap(),
         };
         if ended {
-            EndState::Ended
+            EndState::Ended(How::ByItself)
         } else if now.saturating_duration_since(self.asked_at) >= END_FINAL_BOUND {
             EndState::NotEnded
         } else {
@@ -1447,7 +1449,7 @@ fn the_keeper_has_no_bound_of_its_own() {
     *told.lock().unwrap() = EndState::NotEnded;
     rig.wait_turn();
     assert_eq!(rig.view().camera_end, CameraEnd::Overdue);
-    *told.lock().unwrap() = EndState::Ended;
+    *told.lock().unwrap() = EndState::Ended(How::ByItself);
     rig.stopped();
 }
 

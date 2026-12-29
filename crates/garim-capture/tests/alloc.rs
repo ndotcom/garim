@@ -15,8 +15,8 @@ use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use garim_capture::fake::{FakeCapture, FakePicture, Layout, open_fake};
-use garim_core::{CaptureTime, FrameSize};
+use garim_capture::fake::{FakeCapture, FakePicture, Layout, ProcessRing, ProcessTurns, open_fake};
+use garim_core::{CaptureGeneration, CaptureTime, FrameBuffer, FrameSize, PixelFormat};
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -113,4 +113,44 @@ fn steady_state_publishes_and_takes_without_allocating() {
         let counted = allocations_in(|| (0..100).for_each(|_| frame()));
         assert_eq!(counted, 0, "{source:?}");
     }
+}
+
+/// The capture process's ring (ADR-0032): the child's publish, and the
+/// host's per-frame take (peek, copy into a pool slot, hand-off), with the
+/// consumer's take and drop, allocate nothing.
+#[test]
+fn the_rings_publish_and_take_allocate_nothing() {
+    let output = size(640, 360);
+    let (mut ring, mut receiver) = ProcessRing::new(output).unwrap();
+    let picture = FrameBuffer::new(PixelFormat::Bgra8, output).unwrap();
+    let mut time = 0;
+    let mut frame = || {
+        time += 33;
+        let at = CaptureTime::from_duration(Duration::from_millis(time));
+        let frame = picture.frame(CaptureGeneration::next(), 0, at);
+        assert!(ring.publish(&frame));
+        assert!(ring.take(at));
+        drop(receiver.next_frame(Duration::ZERO).unwrap());
+    };
+    frame();
+    let counted = allocations_in(|| (0..100).for_each(|_| frame()));
+    assert_eq!(counted, 0);
+}
+
+/// One whole turn of the capture process's reader thread per frame (its
+/// look at its state, the wait, the record decoder on `FramePublished`,
+/// the record's handling and the take into the pool), with the
+/// consumer's take, allocates nothing. The child's side (the writer and
+/// its record) runs outside the count.
+#[test]
+fn one_turn_of_the_capture_processs_reader_allocates_nothing() {
+    let mut turns = ProcessTurns::new(size(640, 360)).unwrap();
+    turns.child_publishes();
+    assert!(turns.turn_and_take());
+    let mut counted = 0;
+    for _ in 0..100 {
+        turns.child_publishes();
+        counted += allocations_in(|| assert!(turns.turn_and_take()));
+    }
+    assert_eq!(counted, 0);
 }

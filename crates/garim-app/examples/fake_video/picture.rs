@@ -239,9 +239,13 @@ impl Drop for Feed {
 
 /// Closed at the call, so ended at once.
 impl garim_capture::Ends for Feed {
-    fn end(self: Box<Self>, now: std::time::Instant) -> Box<dyn garim_capture::Ending> {
+    fn end(
+        self: Box<Self>,
+        haste: garim_capture::Haste,
+        now: std::time::Instant,
+    ) -> Box<dyn garim_capture::Ending> {
         drop(self);
-        garim_capture::Ends::end(Box::new(()), now)
+        garim_capture::Ends::end(Box::new(()), haste, now)
     }
 }
 
