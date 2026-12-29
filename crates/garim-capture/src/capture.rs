@@ -28,8 +28,13 @@ use crate::handoff::FrameReceiver;
 /// without a backend returns `Fatal` (`NoBackend`). No backend returns
 /// `NoCamera`: the caller decides it from the device list.
 ///
-/// Every method runs on the host's control thread; for `default_device`
-/// and `open` that thread is the host's keeper thread. The handle
+/// The host calls every method from its control thread; for
+/// `default_device` and `open` that thread is the host's keeper thread.
+/// A system used as a capture process's listing is also called by that
+/// camera's reader thread (`garim-capture-ring`): `devices` and
+/// `default_device`, with no lock of Garim's held, while the keeper may
+/// call any method at the same time; such a system must be `Send + Sync`.
+/// The handle
 /// [`Capture::reopener`] returns may be called from any thread, and the
 /// callback given to [`Capture::on_arrival`] is called from any thread.
 pub trait Capture {

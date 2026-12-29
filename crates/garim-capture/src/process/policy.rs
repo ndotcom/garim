@@ -131,7 +131,14 @@ pub trait ReopenPolicy: Send + 'static {
     /// A child a REOPEN started is open, on `device`; never called for the
     /// first open.
     fn reopened(&mut self, device: &DeviceId, now: CaptureTime);
-    /// How a reopen ended.
+    /// How a reopen ended. After [`Answer::ChildEnded`],
+    /// [`Answer::StartFailed`] (a ready-bound timeout included) and
+    /// [`Answer::OldChildNotEnded`] the host publishes nothing more to the
+    /// receivers than the `Timeout` of the reopen's act: what a silent
+    /// receiver is told from then on is the timeout hook's to decide from
+    /// this answer (a lasting kind, where the system wants one). After
+    /// `Failed`, `ListingFailed` and `NoDevice` the host has published that
+    /// error (or `NotFound`) itself.
     fn answered(&mut self, answer: Answer, now: CaptureTime);
     /// The old child a reopen answered [`Answer::OldChildNotEnded`] for
     /// has exited.

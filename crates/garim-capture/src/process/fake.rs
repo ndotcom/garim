@@ -58,7 +58,13 @@ pub(crate) struct FakeClock(Arc<ClockInner>);
 struct ClockInner {
     now: Mutex<Duration>,
     waiters: Mutex<Vec<Weak<dyn Tick>>>,
+    /// Run after each read through the host's seam, which then also moves
+    /// the clock 1 ms: a test's way into the moment the host reads it.
+    on_read: Mutex<Option<ReadHook>>,
 }
+
+/// A hook a [`FakeClock`] runs on each read through its host's seam.
+pub(crate) type ReadHook = Arc<dyn Fn() + Send + Sync>;
 
 impl FakeClock {
     /// A clock that reads `start`.
@@ -66,6 +72,7 @@ impl FakeClock {
         FakeClock(Arc::new(ClockInner {
             now: Mutex::new(start),
             waiters: Mutex::default(),
+            on_read: Mutex::default(),
         }))
     }
 
@@ -99,7 +106,33 @@ impl FakeClock {
     /// The host's clock seam reading this clock.
     pub(crate) fn as_clock(&self) -> Clock {
         let clock = self.clone();
-        Arc::new(move || clock.now())
+        Arc::new(move || clock.read())
+    }
+
+    /// From now on each read through the host's seam moves the clock 1 ms
+    /// after it is read and then runs `hook`, with no lock held.
+    pub(crate) fn tick_on_read(&self, hook: ReadHook) {
+        *self
+            .0
+            .on_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// A read through the host's seam.
+    fn read(&self) -> CaptureTime {
+        let now = self.now();
+        let hook = self
+            .0
+            .on_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            self.advance(Duration::from_millis(1));
+            hook();
+        }
+        now
     }
 
     /// The moment `timeout` from now.
@@ -1197,7 +1230,13 @@ impl FakeBackend {
             probe,
             camera: Mutex::new(Some(camera)),
         });
-        lock(&state.children).push(child);
+        // Under the gate's lock, which `child` holds while it looks at the
+        // list and until it sleeps: else this notify could fall between
+        // its look and its sleep, and be lost.
+        {
+            let _gate = lock(&state.gate.state);
+            lock(&state.children).push(child);
+        }
         state.gate.changed.notify_all();
         Started {
             region: Arc::clone(region),
@@ -1294,6 +1333,9 @@ pub(crate) struct PolicyBook {
     default_look_up: AtomicBool,
     /// The publisher's counts, as attached.
     counts: OnceLock<Counts>,
+    /// What the hook answers above everything else, as `kind_code`; 0:
+    /// nothing set.
+    silence: AtomicU8,
 }
 
 impl PolicyBook {
@@ -1326,6 +1368,11 @@ impl PolicyBook {
     /// From now on a state record acts.
     pub(crate) fn act_on_states(&self) {
         self.act_on_state.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on the timeout hook answers `kind`, whatever else holds.
+    pub(crate) fn answer_silences_with(&self, kind: CaptureErrorKind) {
+        self.silence.store(kind_code(kind), Ordering::SeqCst);
     }
 
     /// Whether the hook asked for a listing check not yet made.
@@ -1467,6 +1514,9 @@ impl ReopenPolicy for FakePolicy {
         Arc::new(move || {
             if let Some(counts) = counts.get() {
                 counts.mark_not_delivering();
+            }
+            if let Some(kind) = kind_of_code(book.silence.load(Ordering::SeqCst)) {
+                return Some(StageError::capture(kind));
             }
             if book.gone.load(Ordering::SeqCst) {
                 return Some(StageError::capture(CaptureErrorKind::NotFound));

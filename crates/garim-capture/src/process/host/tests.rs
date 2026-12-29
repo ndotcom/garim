@@ -994,18 +994,65 @@ fn closing_is_never_cleared() {
     rig.backend.join_children();
 }
 
-/// An end while a reopen waits for its new child: the reader thread gives
-/// the child up by terminating it, so the end says `Terminated`.
+/// An end while a reopen waits for its new child's answer: the reader
+/// thread gives the child up by terminating it, so the end says
+/// `Terminated` without waiting for the ask bound. Just before that wait
+/// (the child started, its `Open` not yet sent) the guard terminates it:
+/// `Terminated` too; just after (the child opened) the end's ask is what
+/// ends it: `ByItself` (the two tests below).
 #[test]
 fn an_end_during_a_reopens_wait_is_ended_by_terminating() {
     let rig = Rig::new();
     rig.backend.script([Script::Opens, Script::NeverOpens]);
     let (camera, _receivers) = rig.open();
     rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
-    rig.backend.child(1).system.wait_opens(1);
+    // The reader thread inside its wait on the new child's wake (the
+    // wait's deadline is set before the wait counts as entered).
+    rig.backend.child(1).host.wait_waits(1);
     let start = Instant::now();
     let mut ending = Box::new(camera).end(Haste::Ordinary, start);
     assert_eq!(ended(&mut *ending, start), How::Terminated);
+    rig.backend.join_children();
+}
+
+/// An end just before a reopen's wait: the new child is started and its
+/// `Open` is being sent (the sends held) as the end comes; the second look
+/// at `closing` lets its guard terminate it.
+#[test]
+fn an_end_just_before_a_reopens_wait_is_ended_by_terminating() {
+    let rig = Rig::new();
+    let (camera, _receivers) = rig.open();
+    rig.backend.hold_sends();
+    rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
+    let child = rig.backend.child(1);
+    child.to_child.wait_puts(1);
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
+    child.to_child.release_puts();
+    assert_eq!(ended(&mut *ending, start), How::Terminated);
+    rig.backend.join_children();
+}
+
+/// An end just after a reopen's child opened: the end's ask (its sender's
+/// drop) ends the child, and nothing had to be terminated.
+#[test]
+fn an_end_just_after_a_reopens_child_opened_is_ended_by_itself() {
+    let rig = Rig::new();
+    let (camera, _receivers) = rig.open();
+    rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
+    rig.backend
+        .book()
+        .wait_count(&Call::Answered(Answer::Opened), 1);
+    // The old child was terminated by the reopen, before the end: waited
+    // out of the camera's state (the reader's next turn forgets it), so
+    // that only the end's own doing is judged.
+    while camera.shared.lock().watches.len() > 1 {
+        thread::yield_now();
+    }
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
+    assert_eq!(ended(&mut *ending, start), How::ByItself);
+    assert_eq!(rig.backend.child(1).process.terminated(), 0);
     rig.backend.join_children();
 }
 
@@ -1142,7 +1189,7 @@ fn the_device_gone_opens_the_systems_default_not_the_first_listed() {
 /// a default that cannot be read is a failed listing.
 #[test]
 fn a_default_not_listed_is_no_device_and_a_failed_one_is_a_failed_listing() {
-    let failed = StageError::capture(CaptureErrorKind::Other);
+    let failed = StageError::capture(CaptureErrorKind::Busy);
     for (default, answer) in [
         (
             Ok(Some(DeviceId(String::from("elsewhere")))),
@@ -1152,7 +1199,7 @@ fn a_default_not_listed_is_no_device_and_a_failed_one_is_a_failed_listing() {
         (Err(failed), Answer::ListingFailed),
     ] {
         let rig = Rig::new();
-        let (camera, _receivers) = rig.open_with(WhenGone::OpenDefault).unwrap();
+        let (camera, mut receivers) = rig.open_with(WhenGone::OpenDefault).unwrap();
         let book = rig.backend.book();
         book.use_the_default();
         rig.listing.set(Ok(vec![crate::capture::Device {
@@ -1163,6 +1210,16 @@ fn a_default_not_listed_is_no_device_and_a_failed_one_is_a_failed_listing() {
         rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
         book.wait_count(&Call::Answered(answer), 1);
         assert_eq!(rig.backend.starts(), 1, "{answer:?}");
+        // The look-up's error replaced the act's `Timeout` in the mailbox.
+        let expected = match answer {
+            Answer::ListingFailed => CaptureErrorKind::Busy,
+            _ => CaptureErrorKind::NotFound,
+        };
+        assert_eq!(
+            kind(next(&mut receivers).unwrap_err()),
+            expected,
+            "{answer:?}"
+        );
         rig.finish(camera);
     }
 }
@@ -1558,6 +1615,63 @@ fn reopening_never_waits_on_a_running_reopen() {
     rig.finish(camera);
 }
 
+/// After a reopen whose new child ended before it answered, the host
+/// publishes nothing beyond the act's `Timeout`: what a silent receiver is
+/// told is the policy's hook's (here a kind the fake policy is set to).
+#[test]
+fn after_a_child_that_ended_before_answering_the_receivers_hear_the_policys_hook() {
+    let rig = Rig::new();
+    rig.backend.script([Script::Opens, Script::DiesAtOnce]);
+    let (camera, mut receivers) = rig.open();
+    let book = rig.backend.book();
+    book.answer_silences_with(CaptureErrorKind::Permission);
+    rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
+    book.wait_count(&Call::Answered(Answer::ChildEnded), 1);
+    assert_eq!(
+        kind(next(&mut receivers).unwrap_err()),
+        CaptureErrorKind::Timeout
+    );
+    assert_eq!(silence(&mut receivers), CaptureErrorKind::Permission);
+    rig.finish(camera);
+}
+
+/// The order of a turn's look at the ring: the host's clock is read only
+/// once the frame is seen. The clock moves 1 ms on every read, and each
+/// read on the reader thread makes the child stamp a frame "now" and
+/// publish it: a take that read the clock before its look would find the
+/// newest frame later than its reading, fail the stream and lose the
+/// child.
+#[test]
+fn a_frame_stamped_after_the_turns_clock_read_is_taken_not_judged_from_the_future() {
+    let rig = Rig::new();
+    let (camera, mut receivers) = rig.open();
+    let child = rig.backend.child(0);
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stamping = Arc::clone(&child);
+    let (clock, armed_here) = (rig.clock.clone(), Arc::clone(&armed));
+    rig.clock.tick_on_read(Arc::new(move || {
+        let on_the_reader = thread::current().name() == Some("garim-capture-ring");
+        if !on_the_reader || !armed_here.load(Ordering::SeqCst) {
+            return;
+        }
+        let words = stamping.region.words();
+        let Some(mut writer) = start_value(words).and_then(|v| Writer::new(words, size(), v))
+        else {
+            return;
+        };
+        let picture = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+        let frame = picture.frame(garim_core::CaptureGeneration::next(), 0, clock.now());
+        let mut signal = stamping.notify.clone();
+        assert!(writer.publish(&frame, 1, || signal.frame()));
+    }));
+    // A record wakes the thread; its turn reads the clock.
+    child.logger().unwrap().log(FAKE_LOG_CODE, [0; 3]);
+    assert!(next(&mut receivers).is_ok());
+    armed.store(false, Ordering::SeqCst);
+    assert_eq!(child.process.terminated(), 0);
+    rig.finish(camera);
+}
+
 // ---- The receivers' silence (5.7) ------------------------------------------
 
 #[test]
@@ -1567,7 +1681,10 @@ fn a_silent_receiver_moves_the_mark_through_the_policys_hook() {
     rig.deliver(0);
     assert!(next(&mut receivers).is_ok());
     let book = rig.backend.book();
-    assert!(book.delivering());
+    // The publisher counts a frame just after it hands it on.
+    while !book.delivering() {
+        thread::yield_now();
+    }
     assert_eq!(silence(&mut receivers), CaptureErrorKind::Timeout);
     assert!(!book.delivering());
     rig.finish(camera);
