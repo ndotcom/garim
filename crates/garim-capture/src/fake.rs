@@ -10,14 +10,15 @@
 //! freely; they are never on the frame path of a shipped build.
 
 use std::num::NonZeroU8;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Instant;
 
 use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, StageError};
 
 use crate::capture::{
-    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, OnArrival, RateRange,
-    ReopenCause, Reopener, WhenGone,
+    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, END_FINAL_BOUND, EndState,
+    Ending, Ends, OnArrival, RateRange, ReopenCause, Reopener, WhenGone,
 };
 pub use crate::convert::Layout;
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
@@ -33,10 +34,151 @@ const DEVICE: &str = "fake-camera";
 #[derive(Clone, Debug, Default)]
 pub struct FakeCapture {
     open_error: Option<StageError>,
+    end_script: EndScript,
+    end_calls: Arc<AtomicU64>,
     in_use: Arc<AtomicBool>,
     access: FakeAccess,
     no_reopener: bool,
     arrival: ArrivalSlot,
+}
+
+/// How a [`FakeCamera`]'s [`Ends::end`] goes, set by
+/// [`FakeCapture::ending`]. Whatever the script, `end` stops publishing at
+/// once (every receiver is closed) and the device stays held, so a new
+/// open is `Busy`, until the close the script plays returns. The ending
+/// says `Ending` before that, and `NotEnded` from [`END_FINAL_BOUND`]
+/// after the `now` given to `end`, by the `now` each poll passes. As with
+/// a real close, dropping the ending stops only the watching: the close
+/// still returns as scripted.
+#[derive(Clone, Debug, Default)]
+pub enum EndScript {
+    /// The close returns inside `end` itself, so an ending that is never
+    /// polled frees the device too.
+    #[default]
+    AtOnce,
+    /// The close returns at the poll after this many polls; an ending
+    /// dropped after that many polls frees the device as it drops, one
+    /// dropped sooner never does (no poll is left to count).
+    AfterPolls(u32),
+    /// The close never returns: the device stays held for the life of the
+    /// [`FakeCapture`], whether the ending is polled, kept or dropped.
+    Never,
+    /// The close returns at [`EndGate::release`], which frees the device
+    /// whether or not the ending is still there or polled; the ending
+    /// says `Ended` from its next poll on.
+    HeldUntilReleased(EndGate),
+}
+
+/// The test's hold on endings scripted [`EndScript::HeldUntilReleased`].
+/// A clone is the same gate.
+#[derive(Clone, Debug, Default)]
+pub struct EndGate(Arc<Mutex<GateState>>);
+
+#[derive(Debug, Default)]
+struct GateState {
+    released: bool,
+    /// The devices of the endings begun before the release.
+    holds: Vec<Hold>,
+}
+
+impl EndGate {
+    /// The scripted close returns: frees the device of every ending begun
+    /// before this call, and makes every ending say `Ended` from its next
+    /// poll on. A later release frees nothing more.
+    pub fn release(&self) {
+        let holds = {
+            let mut state = self.lock();
+            state.released = true;
+            std::mem::take(&mut state.holds)
+        };
+        for hold in holds {
+            hold.free();
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn released(&self) -> bool {
+        self.lock().released
+    }
+
+    /// Frees `hold` at the release, or now if it has come.
+    fn watch(&self, hold: &Hold) {
+        let mut state = self.lock();
+        if state.released {
+            drop(state);
+            hold.free();
+        } else {
+            state.holds.push(hold.clone());
+        }
+    }
+}
+
+/// An ended camera's hold on the fake device, freed at most once by
+/// whichever comes first: the ending, its drop or its gate. A clone is
+/// the same hold.
+#[derive(Clone, Debug, Default)]
+struct Hold(Arc<Mutex<Option<Arc<AtomicBool>>>>);
+
+impl Hold {
+    fn free(&self) {
+        let in_use = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(in_use) = in_use {
+            in_use.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The [`Ending`] of a fake camera.
+struct FakeEnding {
+    script: EndScript,
+    started: Instant,
+    polls: u32,
+    hold: Hold,
+    ended: bool,
+}
+
+impl FakeEnding {
+    /// Whether the scripted close has returned by the poll numbered `poll`.
+    fn ends_by(&self, poll: u32) -> bool {
+        match &self.script {
+            EndScript::AtOnce => true,
+            EndScript::AfterPolls(polls) => poll > *polls,
+            EndScript::Never => false,
+            EndScript::HeldUntilReleased(gate) => gate.released(),
+        }
+    }
+}
+
+impl Ending for FakeEnding {
+    fn state(&mut self, now: Instant) -> EndState {
+        if self.ended {
+            return EndState::Ended;
+        }
+        self.polls = self.polls.saturating_add(1);
+        if self.ends_by(self.polls) {
+            self.hold.free();
+            self.ended = true;
+            return EndState::Ended;
+        }
+        if now.saturating_duration_since(self.started) >= END_FINAL_BOUND {
+            EndState::NotEnded
+        } else {
+            EndState::Ending
+        }
+    }
+}
+
+/// Stops the watching only: a close that would have returned by the next
+/// poll frees the device now (a gate frees its own at the release).
+impl Drop for FakeEnding {
+    fn drop(&mut self) {
+        if !self.ended && self.ends_by(self.polls.saturating_add(1)) {
+            self.hold.free();
+        }
+    }
 }
 
 /// The callback [`Capture::on_arrival`] left, shared by every clone.
@@ -164,6 +306,21 @@ impl FakeCapture {
         self.access.clone()
     }
 
+    /// The same system, whose cameras end as `script` says from the next
+    /// open on ([`EndScript::AtOnce`] unless set).
+    pub fn ending(self, script: EndScript) -> FakeCapture {
+        FakeCapture {
+            end_script: script,
+            ..self
+        }
+    }
+
+    /// Calls of [`Ends::end`] on this system's cameras so far; a camera
+    /// dropped without `end` is not counted.
+    pub fn ends(&self) -> u64 {
+        self.end_calls.load(Ordering::SeqCst)
+    }
+
     /// A system whose device opens.
     pub fn new() -> FakeCapture {
         FakeCapture::default()
@@ -261,7 +418,9 @@ impl Capture for FakeCapture {
                 let in_use = Arc::clone(&self.in_use);
                 let camera = FakeCamera {
                     publisher,
-                    in_use,
+                    in_use: Some(in_use),
+                    end_script: self.end_script.clone(),
+                    end_calls: Arc::clone(&self.end_calls),
                     reopens: Arc::default(),
                     reopening: Arc::default(),
                 };
@@ -332,7 +491,11 @@ impl Capture for FakeCapture {
 /// An open fake camera. Dropping it closes it as the trait describes.
 pub struct FakeCamera {
     publisher: Publisher,
-    in_use: Arc<AtomicBool>,
+    /// The device's flag; taken by [`Ends::end`], which clears it as its
+    /// script says.
+    in_use: Option<Arc<AtomicBool>>,
+    end_script: EndScript,
+    end_calls: Arc<AtomicU64>,
     /// What the handles of [`FakeCapture::reopener`] asked, in order.
     reopens: Arc<Mutex<Vec<ReopenCause>>>,
     /// What the reopener's `reopening` says.
@@ -371,7 +534,34 @@ impl FakeCamera {
 
 impl Drop for FakeCamera {
     fn drop(&mut self) {
-        self.in_use.store(false, Ordering::SeqCst);
+        if let Some(in_use) = &self.in_use {
+            in_use.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Counted ([`FakeCapture::ends`]); goes as the system's [`EndScript`]
+/// says. The publisher is dropped here, before the script decides
+/// anything, as every backend stops publishing when an end is asked.
+impl Ends for FakeCamera {
+    fn end(mut self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+        self.end_calls.fetch_add(1, Ordering::SeqCst);
+        let hold = Hold(Arc::new(Mutex::new(self.in_use.take())));
+        if let EndScript::HeldUntilReleased(gate) = &self.end_script {
+            gate.watch(&hold);
+        }
+        let mut ending = FakeEnding {
+            script: self.end_script.clone(),
+            started: now,
+            polls: 0,
+            hold,
+            ended: false,
+        };
+        drop(self);
+        if matches!(ending.script, EndScript::AtOnce) {
+            let _ = ending.state(now);
+        }
+        Box::new(ending)
     }
 }
 
@@ -624,6 +814,115 @@ mod tests {
         capture.clone().arrive();
         capture.arrive();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Each script, polled at the time it is given; `start` is an
+    /// arbitrary origin on which no assertion rests.
+    #[test]
+    fn the_fake_ends_as_scripted() {
+        let start = Instant::now();
+        let later = start + END_FINAL_BOUND;
+
+        let capture = FakeCapture::new();
+        let mut ending = Box::new(opened(&capture)).end(start);
+        assert_eq!(ending.state(start), EndState::Ended);
+
+        let capture = FakeCapture::new().ending(EndScript::AfterPolls(2));
+        let mut ending = Box::new(opened(&capture)).end(start);
+        assert_eq!(ending.state(start), EndState::Ending);
+        assert_eq!(ending.state(later), EndState::NotEnded);
+        assert_eq!(ending.state(later), EndState::Ended);
+        assert_eq!(ending.state(start), EndState::Ended);
+
+        let capture = FakeCapture::new().ending(EndScript::Never);
+        let mut ending = Box::new(opened(&capture)).end(start);
+        assert_eq!(ending.state(start), EndState::Ending);
+        for _ in 0..3 {
+            assert_eq!(ending.state(later), EndState::NotEnded);
+        }
+
+        let gate = EndGate::default();
+        let capture = FakeCapture::new().ending(EndScript::HeldUntilReleased(gate.clone()));
+        let mut ending = Box::new(opened(&capture)).end(start);
+        assert_eq!(ending.state(start), EndState::Ending);
+        assert_eq!(ending.state(later), EndState::NotEnded);
+        gate.release();
+        assert_eq!(ending.state(later), EndState::Ended);
+    }
+
+    #[test]
+    fn an_end_is_counted_apart_from_a_drop() {
+        let capture = FakeCapture::new();
+        drop(opened(&capture));
+        assert_eq!(capture.ends(), 0);
+        let size = FrameSize::new(64, 64).unwrap();
+        let (camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
+        let _ending = Box::new(camera).end(Instant::now());
+        // A clone is the same system.
+        assert_eq!(capture.clone().ends(), 1);
+        // The publisher went with the end: the receiver is closed.
+        let closed = receivers[0].next_frame(std::time::Duration::ZERO);
+        assert_eq!(
+            closed.err(),
+            Some(StageError::capture(CaptureErrorKind::Other))
+        );
+    }
+
+    #[test]
+    fn a_new_open_is_busy_until_the_scripted_end() {
+        let busy = Some(StageError::capture(CaptureErrorKind::Busy));
+        let size = FrameSize::new(64, 64).unwrap();
+        let start = Instant::now();
+        let gate = EndGate::default();
+        let capture = FakeCapture::new().ending(EndScript::HeldUntilReleased(gate.clone()));
+        let mut ending = Box::new(opened(&capture)).end(start);
+        assert_eq!(open_fake(&capture, size, NonZeroU8::MIN).err(), busy);
+        assert_eq!(ending.state(start), EndState::Ending);
+        assert_eq!(open_fake(&capture, size, NonZeroU8::MIN).err(), busy);
+        gate.release();
+        // The release frees the device, before any poll sees it: the close
+        // returned. The poll that follows must not free a later camera's.
+        let camera = opened(&capture);
+        assert_eq!(ending.state(start), EndState::Ended);
+        assert_eq!(open_fake(&capture, size, NonZeroU8::MIN).err(), busy);
+        // `AtOnce` (a fresh system's script) frees the device inside `end`,
+        // with no poll at all.
+        drop(camera);
+        let capture = FakeCapture::new();
+        let _never_polled = Box::new(opened(&capture)).end(start);
+        assert!(open_fake(&capture, size, NonZeroU8::MIN).is_ok());
+    }
+
+    /// A real close goes on after its ending is dropped, and the device is
+    /// free when it returns: here, when the gate is released.
+    #[test]
+    fn a_dropped_fake_ending_frees_the_device_when_its_gate_is_released() {
+        let busy = Some(StageError::capture(CaptureErrorKind::Busy));
+        let size = FrameSize::new(64, 64).unwrap();
+        let gate = EndGate::default();
+        let capture = FakeCapture::new().ending(EndScript::HeldUntilReleased(gate.clone()));
+        let mut ending = Box::new(opened(&capture)).end(Instant::now());
+        assert_eq!(ending.state(Instant::now()), EndState::Ending);
+        drop(ending);
+        assert_eq!(open_fake(&capture, size, NonZeroU8::MIN).err(), busy);
+        gate.release();
+        let camera = opened(&capture);
+        // A second release frees nothing: the camera opened since keeps it.
+        gate.release();
+        assert_eq!(open_fake(&capture, size, NonZeroU8::MIN).err(), busy);
+        drop(camera);
+    }
+
+    #[test]
+    fn a_never_ending_fake_stays_busy() {
+        let busy = Some(StageError::capture(CaptureErrorKind::Busy));
+        let size = FrameSize::new(64, 64).unwrap();
+        let capture = FakeCapture::new().ending(EndScript::Never);
+        let start = Instant::now();
+        let mut ending = Box::new(opened(&capture)).end(start);
+        assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::NotEnded);
+        drop(ending);
+        assert_eq!(open_fake(&capture, size, NonZeroU8::MIN).err(), busy);
     }
 
     #[test]

@@ -24,6 +24,14 @@ mod capture;
 )]
 mod choose;
 mod convert;
+#[cfg_attr(
+    not(any(test, target_os = "macos")),
+    expect(
+        dead_code,
+        reason = "only the macOS camera ends by dropping on a thread"
+    )
+)]
+mod ends;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod handoff;
@@ -59,7 +67,7 @@ pub use windows::media_foundation_libraries_loaded;
 
 pub use capture::{
     Access, ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics,
-    OnArrival, RateRange, ReopenCause, Reopener, WhenGone,
+    END_FINAL_BOUND, EndState, Ending, Ends, OnArrival, RateRange, ReopenCause, Reopener, WhenGone,
 };
 pub use convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 pub use handoff::{FrameReceiver, PooledFrame, output_for};

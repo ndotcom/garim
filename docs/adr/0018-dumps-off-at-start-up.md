@@ -90,6 +90,26 @@ is confirmed:
 
 - Windows: Rust's `abort` uses `__fastfail`; whether the two calls keep
   a `LocalDumps` dump or a WER report of a fast-fail from holding heap.
+  [Measured on 2026-12-29 in the Windows 11 guest (26300, ARM64; x64
+  helpers under emulation; 24 runs): with the two settings in force
+  (`GetErrorMode` 3, `WerGetFlags` 1) an access violation, a fail-fast
+  and an unhandled exception left NO report and NO dump, also with a
+  machine-wide `LocalDumps` set to full dumps; without them a report
+  and a mini dump held neither a marked mapped view nor a marked
+  private buffer, and a FULL dump held both. A process that ends
+  itself with `TerminateProcess` left nothing in any configuration.
+  What was measured: a bare process; the machine-wide key; a crash, a
+  fail-fast and an unhandled exception. NOT measured and not claimed: a
+  report for a hung application; a crash handler inside the process (a
+  camera vendor's Media Foundation component loaded into a capture
+  process could write a dump of its own before Windows' reporting
+  acts); a per-application `LocalDumps` key or a custom dump type; a
+  dump a user or an administrator asks for; the pagefile and the
+  hibernation file; the copies Windows' own camera service holds.
+  Not split: which of the two settings does it. One guest; a kernel
+  dump holds all memory whatever a process sets. So "not covered"
+  above is too weak for `LocalDumps` on this build: recorded as
+  measured, not as a guarantee.]
 - macOS: a crash report (`.ips`) holds thread backtraces and registers
   and lists no heap contents (Apple, "Examining the fields in a crash
   report"); whether stack memory with pixel bytes can appear in one, and
