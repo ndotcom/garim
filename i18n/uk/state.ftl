@@ -108,7 +108,7 @@ state-strip-own-covers-little = Ваша картинка прикриває о�
 # draft (M6): not yet confirmed by the maintainer
 state-strip-as-is-not-sent = Обличчя не знайдено. Якби якась програма використовувала Garim Camera, за поточного параметра зображення надсилалося б як є
 # draft (M6): not yet confirmed by the maintainer
-state-strip-as-is-last-sent = Garim зупинився. Програма для відеоконференцій може й далі показувати ваше останнє зображення, де обличчя нічим не прикрите
+state-strip-as-is-last-sent = Garim зупинився. Програма для відеоконференцій може ще показувати останнє зображення, де обличчя не прикрите
 # draft (covering off): not yet confirmed by the maintainer
 state-strip-not-covering-sent = Ефект для обличчя — «Вимкнено», тому обличчя надсилаються нічим не прикритими
 # draft (covering off): not yet confirmed by the maintainer
@@ -128,7 +128,7 @@ state-strip-cannot-open-camera = Не вдається відкрити каме
 # draft (camera silent): not yet confirmed by the maintainer
 state-strip-camera-silent = Камера не дає зображення, яке Garim може використати
 # draft (K2c): not yet confirmed by the maintainer
-state-strip-no-camera = Жодної камери не підʼєднано. Підʼєднайте камеру й натисніть «Спробувати ще раз»
+state-strip-no-camera = Жодної камери не підʼєднано. Підʼєднайте камеру й натисніть «Повторити»
 # draft (A4-7): not yet confirmed by the maintainer
 state-strip-camera-format = Garim не може використати формат зображення цієї камери
 # draft (A4-7): not yet confirmed by the maintainer
@@ -176,6 +176,6 @@ state-action-open-camera-settings = Відкрити параметри каме
 # draft (M6): not yet confirmed by the maintainer
 state-action-how-to-switch = Як перемкнутися
 # draft (A4-7): not yet confirmed by the maintainer
-state-action-try-again = Спробувати ще раз
+state-action-try-again = Повторити
 # draft (camera picker): not yet confirmed by the maintainer
 state-action-choose-camera = Вибрати камеру

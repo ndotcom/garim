@@ -86,7 +86,7 @@ setup-failed-title = Не вдалося встановити Garim Camera
 # draft (FR-3): not yet confirmed by the maintainer
 setup-failed-body = Якщо повторна спроба не допоможе, встановіть Garim ще раз.
 # draft (FR-3): not yet confirmed by the maintainer
-setup-try-again = Спробувати ще раз
+setup-try-again = Повторити
 # draft (FR-3): not yet confirmed by the maintainer
 setup-finding-title = Пошук Garim Camera
 # draft (FR-3): not yet confirmed by the maintainer
