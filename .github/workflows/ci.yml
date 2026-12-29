@@ -971,14 +971,16 @@ jobs:
           docker run --rm --network none -v "$PWD:/mnt:ro" -w /mnt \
             koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb \
             "${files[@]}"
-      # The usage description's reader on the two real files, on every
-      # run: the macOS job reads them only when it assembles a bundle.
+      # The usage description's reader on the real file of every bundled
+      # language (the list `languages.sh` gives the bundle), on every run:
+      # the macOS job reads them only when it assembles a bundle.
       - name: the usage descriptions are readable
         run: |
-          for language in en ko; do
+          tags=$(platform/macos/scripts/languages.sh i18n)
+          while IFS= read -r language; do
             platform/macos/scripts/usage-string.sh "i18n/$language/macos.ftl" > /dev/null
             echo "i18n/$language/macos.ftl: accepted"
-          done
+          done <<<"$tags"
           platform/macos/scripts/usage-string.sh --message extension-usage-description i18n/en/macos-extension.ftl > /dev/null
 
   model-licenses:

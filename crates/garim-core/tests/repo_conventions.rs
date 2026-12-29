@@ -2149,6 +2149,143 @@ fn the_image_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The script of the `shellcheck` job's step `the usage descriptions are
+/// readable`: the usage description's reader on `macos.ftl` of every
+/// language `languages.sh` gives the bundle, then on the extension's
+/// English file. The step and its job set no `shell:`, so on Linux it runs
+/// as `bash -e {0}`, without `pipefail` (GitHub's table of shells); the
+/// reasoning below holds only under that shell. The assignment stands
+/// alone on its line so that a lister that fails ends the step (bash: an
+/// assignment's status is its command substitution's); a `for` over the
+/// substitution would run zero times and pass. The `while read` over a
+/// here-string is how `bundle-host.sh` reads the same list: no word
+/// splitting and no pipe.
+const USAGE_CHECK_SCRIPT: [&str; 6] = [
+    "tags=$(platform/macos/scripts/languages.sh i18n)",
+    "while IFS= read -r language; do",
+    r#"platform/macos/scripts/usage-string.sh "i18n/$language/macos.ftl" > /dev/null"#,
+    r#"echo "i18n/$language/macos.ftl: accepted""#,
+    r#"done <<<"$tags""#,
+    "platform/macos/scripts/usage-string.sh --message extension-usage-description i18n/en/macos-extension.ftl > /dev/null",
+];
+
+/// What is wrong with the usage description check in `workflow`: not
+/// exactly one such step in the job `shellcheck`, its script not
+/// [`USAGE_CHECK_SCRIPT`], or a `shell:` on the step or a `defaults:` on
+/// the job or the workflow (each would change the shell the script runs
+/// under).
+fn usage_check_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, "shellcheck") else {
+        return vec!["no job has the key `shellcheck`".to_owned()];
+    };
+    let mut problems = Vec::new();
+    if top_block(&lines, "defaults:").is_some() {
+        problems.push("the workflow has `defaults:`".to_owned());
+    }
+    if keys_at(job, at + 2)
+        .iter()
+        .any(|k| k.starts_with("defaults:"))
+    {
+        problems.push("the job `shellcheck` has `defaults:`".to_owned());
+    }
+    let steps = job_steps(job, at);
+    let found: Vec<&&[&str]> = steps
+        .iter()
+        .filter(|s| step_code(s)[0] == "- name: the usage descriptions are readable")
+        .collect();
+    let [step] = found[..] else {
+        problems.push(format!(
+            "{} steps are named `the usage descriptions are readable`, not one",
+            found.len()
+        ));
+        return problems;
+    };
+    if step_keys(step).iter().any(|k| k.starts_with("shell:")) {
+        problems.push("the usage description step has `shell:`".to_owned());
+    }
+    let script = run_script(step);
+    if script != USAGE_CHECK_SCRIPT {
+        problems.push(format!(
+            "the usage description step's script is {script:?}, not {USAGE_CHECK_SCRIPT:?}"
+        ));
+    }
+    problems
+}
+
+/// CI reads the camera prompt's text of every language directory the
+/// bundle ships, from the list `languages.sh` derives, not from a hand
+/// list.
+#[test]
+fn the_usage_description_check_reads_every_bundled_language()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?.join("\n");
+    let problems = usage_check_problems(&ci);
+    assert!(problems.is_empty(), "{problems:#?}");
+    Ok(())
+}
+
+/// `lines` with `new` inserted at the one line equal to `anchor` (before
+/// it, or after it with `after`); an error unless exactly one line is.
+fn with_inserted(
+    lines: &[String],
+    anchor: &str,
+    after: bool,
+    new: &[&str],
+) -> Result<String, String> {
+    let found: Vec<usize> = (0..lines.len()).filter(|&i| lines[i] == anchor).collect();
+    let [at] = found[..] else {
+        return Err(format!("{} lines are `{anchor}`, not one", found.len()));
+    };
+    let at = at + usize::from(after);
+    let mut out = lines[..at].to_vec();
+    out.extend(new.iter().map(|l| (*l).to_owned()));
+    out.extend_from_slice(&lines[at..]);
+    Ok(out.join("\n"))
+}
+
+/// A `shell:` set for the usage description step by the workflow, by its
+/// job or by the step itself is each reported, as one problem that names
+/// where it is: under another shell the step's reasoning does not hold.
+#[test]
+fn the_usage_description_check_refuses_another_shell() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?;
+    let cases = [
+        (
+            with_inserted(
+                &ci,
+                "jobs:",
+                false,
+                &["defaults:", "  run:", "    shell: bash {0}"],
+            )?,
+            "the workflow has `defaults:`",
+        ),
+        (
+            with_inserted(
+                &ci,
+                "  shellcheck:",
+                true,
+                &["    defaults:", "      run:", "        shell: bash {0}"],
+            )?,
+            "the job `shellcheck` has `defaults:`",
+        ),
+        (
+            with_inserted(
+                &ci,
+                "      - name: the usage descriptions are readable",
+                true,
+                &["        shell: bash {0}"],
+            )?,
+            "the usage description step has `shell:`",
+        ),
+    ];
+    for (text, wanted) in cases {
+        assert_eq!(usage_check_problems(&text), [wanted]);
+    }
+    Ok(())
+}
+
 /// The image step's script: form B of `release.sh` (the unsigned image and
 /// the bundle's archive for the signing job), after unsetting the one
 /// variable this workflow sets that form B's `check_rust_environment`
