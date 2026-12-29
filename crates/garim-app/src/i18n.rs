@@ -3085,7 +3085,6 @@ mod tests {
             Locale::Ko => Forbidden {
                 words: &[],
                 starts: &[],
-                innocent: &[],
                 parts: &[
                     "익명",
                     "보호",
@@ -3096,6 +3095,7 @@ mod tests {
                     "숨기",
                     "감시",
                 ],
+                innocent: &[],
             },
             Locale::De => DE_FORBIDDEN,
             Locale::Fr => FR_FORBIDDEN,
@@ -3230,10 +3230,12 @@ mod tests {
     /// promise are parts. `gözetim` is left out: Turkish Help names "sınav
     /// gözetimi", the proctoring software the story is about, not anything
     /// Garim does, and its forms cannot be told apart, so none is caught.
+    /// The look-ahead that would spare the pane name is not expressed: the
+    /// plain part `gizli` also catches "Gizlilik ve Güvenlik", which Help
+    /// does not name.
     const TR_FORBIDDEN: Forbidden = Forbidden {
         words: &["maskele", "sır"],
         starts: &["sırr", "sırlar", "sırlı"],
-        innocent: &[],
         parts: &[
             "anonim",
             "kimlik",
@@ -3274,6 +3276,7 @@ mod tests {
             "tanıy",
             "tanıd",
         ],
+        innocent: &[],
     };
 
     /// Indonesian's forbidden parts, the nasalised forms its prefixes make
@@ -3282,7 +3285,8 @@ mod tests {
     /// proctor of the story, not anything Garim does. The bare adjective
     /// "aman" and "Keamanan" pass; the verb forms `amankan` and `pengamanan`
     /// do not. Also caught: "KN95" (`n95`, on purpose), and `privasi` the
-    /// pane name "Privasi & Keamanan", which Help does not name.
+    /// pane name "Privasi & Keamanan", which Help does not name. `mata-mata`
+    /// does not catch "mata mata" written with a space.
     const ID_FORBIDDEN: Forbidden = Forbidden {
         words: &[],
         starts: &[],
@@ -3339,7 +3343,10 @@ mod tests {
     /// "vidéosurveillance" passes with it. "Secrétaire", "abri" and
     /// "reconnecter" pass. The verb's "il masque" equals the allowed noun
     /// and is not caught, and "masquons", "masquerait" and "démasquer"
-    /// pass: the verb is forbidden as listed whole words.
+    /// pass: the verb is forbidden as listed whole words. The look-ahead
+    /// that would spare the pane name is not expressed: the plain part
+    /// `confidentialit` also catches "Confidentialité et sécurité", which
+    /// Help does not name.
     const FR_FORBIDDEN: Forbidden = Forbidden {
         words: &[
             "cache",
@@ -3422,7 +3429,7 @@ mod tests {
     /// so that "especial" and "espera" pass; "espiaba" and "espiamos" pass
     /// too. "Monitor" passes beside `monitore`, `monitoriz`. "Asegurar"
     /// and "seguro" (make sure, sure) are not forbidden. Also caught:
-    /// "secretaria", "secretario" (`secret`).
+    /// "secretaria", "secretario" (`secret`), "vigilia" (`vigil`).
     const ES_FORBIDDEN: Forbidden = Forbidden {
         words: &[
             "espiar", "espia", "espiá", "espió", "espian", "espiando", "espiado",
@@ -4520,6 +4527,40 @@ mod tests {
             }
         }
         assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    /// Every entry of the seven translated lists can be found at all: a
+    /// `words`, `starts` or `parts` entry used as a text gives a finding
+    /// that names that entry (an entry in upper case, or a word or start
+    /// with a space, never matches anything), and a `words`, `starts` or
+    /// `innocent` entry is made of word characters only, since those
+    /// kinds are compared with single words.
+    #[test]
+    fn every_entry_finds_itself() {
+        let mut wrong = Vec::new();
+        for locale in [
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Pl,
+            Locale::Tr,
+            Locale::Id,
+        ] {
+            let own = forbidden(locale);
+            for entry in own.words.iter().chain(own.starts).chain(own.parts) {
+                let problems = problems_with(locale, &own, &[], &[(*entry).to_owned()]);
+                if !problems.contains(&format!("{entry}: {entry}")) {
+                    wrong.push(format!("{locale:?} {entry:?} does not find itself"));
+                }
+            }
+            for entry in own.words.iter().chain(own.starts).chain(own.innocent) {
+                if !entry.chars().all(char::is_alphanumeric) {
+                    wrong.push(format!("{locale:?} {entry:?} is not one word"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The names of the files among `files` (name, text) that hold a
