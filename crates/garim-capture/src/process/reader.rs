@@ -632,7 +632,9 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
     /// takes the error and waits again must find the stored kind in the
     /// timeout hook, never a plain timeout. `acted` and `answered` go the
     /// other way (after their error is out) because a policy may read the
-    /// publisher's counts there as the baseline that error belongs to.
+    /// publisher's counts there as the baseline that error belongs to, as
+    /// the Windows backend's `advance` (`windows/callback.rs`) reads
+    /// `counts.now()` right after its act's `fail(Timeout)`.
     fn publish_loss(&mut self, kind: CaptureErrorKind) {
         let now = self.now();
         self.shared.lock().policy.lost(kind, now);
@@ -677,7 +679,8 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
             return false;
         }
         // Published before `acted`, unlike a loss: a policy may take the
-        // counts at `acted`, with this error in them, as its baseline.
+        // counts at `acted`, with this error in them, as its baseline (the
+        // Windows backend's `advance` in `windows/callback.rs` does).
         self.publisher
             .fail(capture_error(CaptureErrorKind::Timeout));
         let now = self.now();

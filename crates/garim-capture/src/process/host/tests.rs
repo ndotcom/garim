@@ -1742,8 +1742,13 @@ fn the_policy_is_told_of_a_loss_before_the_receivers() {
     rig.deliver(0);
     assert!(next(&mut receivers).is_ok());
     let book = rig.backend.book();
-    // The publisher counts a frame just after it hands it on.
+    // The publisher counts a frame just after it hands it on; with no
+    // counts attached it never shows.
+    assert!(book.calls().contains(&Call::Attach), "no counts attached");
+    let mut looks = 0_u32;
     while !book.delivering() {
+        looks += 1;
+        assert!(looks < 10_000_000, "the handed frame was never counted");
         thread::yield_now();
     }
     rig.backend
@@ -1757,6 +1762,30 @@ fn the_policy_is_told_of_a_loss_before_the_receivers() {
         CaptureErrorKind::Busy
     );
     assert_eq!(silence(&mut receivers), CaptureErrorKind::Busy);
+    rig.finish(camera);
+}
+
+/// The look-up's `NotFound` reaches the policy before the receivers: when
+/// `lost` is called the publisher has put out the act's `Timeout` and not
+/// yet the `NotFound` (the act's own error is out before `acted`).
+#[test]
+fn the_look_ups_not_found_reaches_the_policy_before_the_receivers() {
+    let rig = Rig::new();
+    let (camera, mut receivers) = rig.open();
+    rig.listing.set(Ok(Vec::new()));
+    rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
+    let book = rig.backend.book();
+    book.wait_count(&Call::Answered(Answer::NoDevice), 1);
+    let acted = book.failed_at(&Call::Acted).unwrap();
+    assert_eq!(
+        book.failed_at(&Call::Lost(CaptureErrorKind::NotFound)),
+        Some(acted)
+    );
+    let mut heard = kind(next(&mut receivers).unwrap_err());
+    if heard == CaptureErrorKind::Timeout {
+        heard = kind(next(&mut receivers).unwrap_err());
+    }
+    assert_eq!(heard, CaptureErrorKind::NotFound);
     rig.finish(camera);
 }
 

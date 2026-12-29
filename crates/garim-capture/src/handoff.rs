@@ -533,8 +533,11 @@ impl Drop for Publisher {
 pub struct Counts {
     published: Arc<AtomicU64>,
     #[cfg_attr(
-        not(windows),
-        expect(dead_code, reason = "only the Windows reopen rules read it")
+        not(any(windows, test, feature = "fake", feature = "helper")),
+        expect(
+            dead_code,
+            reason = "the Windows reopen rules and the fake policy read it"
+        )
     )]
     failed: Arc<AtomicU64>,
     mark: Arc<AtomicU64>,
@@ -552,8 +555,11 @@ impl Counts {
 
     /// `(published, failed)`.
     #[cfg_attr(
-        not(windows),
-        expect(dead_code, reason = "only the Windows reopen rules read it")
+        not(any(windows, test, feature = "fake", feature = "helper")),
+        expect(
+            dead_code,
+            reason = "the Windows reopen rules and the fake policy read it"
+        )
     )]
     pub(crate) fn now(&self) -> (u64, u64) {
         (
