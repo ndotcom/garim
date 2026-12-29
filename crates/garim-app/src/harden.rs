@@ -13,9 +13,9 @@
 //! What ADR-0018 lists as not covered stays so: memory paged to swap or
 //! written to a hibernation file, `LocalDumps`, dumps an administrator
 //! asks for, and kernel crash dumps. A macOS `.ips` report, where one is
-//! still written, was measured to hold registers, the faulting address and
-//! 56 bytes of code; no heap and no stack; the registers can hold a few
-//! pixel bytes, never a picture. Unverified there: a Windows fast-fail
+//! still written, was measured to hold general registers, the faulting
+//! address and 56 bytes of code; no heap and no stack; the general
+//! registers can hold a few pixel bytes, never a picture. Unverified there: a Windows fast-fail
 //! (what Rust's abort uses) and Debian's patched collectors.
 //!
 //! `main` calls [`harden`] once, right after the ONNX Runtime switches and
@@ -31,7 +31,8 @@
 //!   SIGBUS, SIGSEGV and SIGSYS with a handler that writes one fixed line to
 //!   standard error and calls `_exit(70)`, run on the alternate stack the
 //!   runtime gives each of its threads so that a stack overflow reaches it
-//!   (LLVM's `Process::PreventCoreFiles` does the same with `_exit`).
+//!   (LLVM's `Process::PreventCoreFiles` ends the process by `_exit` from a
+//!   handler for five of these signals).
 //! - Windows: first `SetDllDirectoryW("")`, which takes the current
 //!   directory out of the process's library search; then `SetErrorMode`
 //!   adds `SEM_FAILCRITICALERRORS` and `SEM_NOGPFAULTERRORBOX` to the mode
@@ -53,8 +54,14 @@
 //! kill by SIGKILL, a code-signing kill, a guard exception and
 //! `abort_with_payload`'s path, resource reports; whether
 //! `abort_with_reason`'s reason still asks for a report after `_exit` was
-//! not measured); a stack overflow on a thread with no alternate stack (one
-//! a system library made); a fault before the step. The runtime gives its
+//! not measured); reports made without a crash (a hang or spin report of an
+//! unresponsive main thread, like the resource reports: not measured what
+//! they hold); a stack overflow on a thread that Rust's standard library
+//! did not start, which has no alternate stack: the capture queue on which
+//! AVFoundation delivers frames and pixels are converted, ONNX Runtime's
+//! threads, and other threads a library made (a fault that is not a stack
+//! overflow is still caught on such a thread: the handler runs on the
+//! thread's own stack, measured); a fault before the step. The runtime gives its
 //! threads an alternate stack only if SIGSEGV and SIGBUS had their default
 //! action when the process started, so a Garim started with one of them
 //! ignored has none, and a stack overflow then dies by SIGILL with a
@@ -599,12 +606,29 @@ mod tests {
             }
         }
 
+        /// Under nextest each test has its own process, so no other test
+        /// has installed the handler here.
+        #[test]
+        fn without_release_no_handler_is_installed() {
+            harden_with(false);
+            let handler = end_on_fatal_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            for signal in FATAL_SIGNALS {
+                let mut old = libc::sigaction::default();
+                // SAFETY: `old` is a local the call writes; no new action is given.
+                let status = unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) };
+                assert_eq!(status, 0, "signal {signal}");
+                assert_ne!(old.sa_sigaction, handler, "signal {signal}");
+            }
+        }
+
         const CASE: &str = "GARIM_FATAL_SIGNAL_CASE";
 
         /// A child's run of one case: `raise-<number>`, `abort`, `overflow`
         /// or `control-overflow`. Returns at once in a test run that did not
         /// ask for a case, and panics on a case it does not know, so that a
-        /// misspelt case fails loudly.
+        /// misspelt case fails loudly. The cases run `harden_with(true)` so
+        /// that they exercise the step in a debug build too; `harden()`
+        /// itself installs only in a release build.
         ///
         /// `control-overflow` has no parent test: CI runs it to show that
         /// without the step the same overflow dies by a signal and the
