@@ -43,7 +43,7 @@ use self::reopen::{Counts, Reopen};
 use self::types::{Packing, SampleLayout};
 use crate::capture::{
     Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, END_FINAL_BOUND,
-    EndState, Ending, Ends, Reopener,
+    EndState, Ending, Ends, Haste, How, Reopener,
 };
 use crate::convert::ColourRange;
 use crate::handoff::{FrameReceiver, hand_off};
@@ -321,7 +321,7 @@ fn stop_publishing(owner: &Owner, shared: &Shared) {
 /// goes on and may still open the device, then close it, leak it or hang;
 /// nothing ends that device, and nothing reports it.
 impl Ends for MediaFoundationCamera {
-    fn end(mut self: Box<Self>, now: Instant) -> Box<dyn Ending> {
+    fn end(mut self: Box<Self>, _haste: Haste, now: Instant) -> Box<dyn Ending> {
         stop_publishing(&self.owner, &self.shared);
         self.owner.ask_to_close();
         // Only an end takes the receiver, and it consumes the camera; one
@@ -349,7 +349,7 @@ impl Ending for WindowsEnding {
             return known;
         }
         let known = match self.closed.try_recv() {
-            Ok(Closed::Released) => EndState::Ended,
+            Ok(Closed::Released) => EndState::Ended(How::ByItself),
             Ok(Closed::Leaked) | Err(TryRecvError::Disconnected) => EndState::NotEnded,
             Err(TryRecvError::Empty) => {
                 let late = now.saturating_duration_since(self.started) >= END_FINAL_BOUND;
