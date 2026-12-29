@@ -2993,6 +2993,8 @@ mod tests {
             | Locale::PtBr
             | Locale::Pl
             | Locale::Tr
+            | Locale::Ru
+            | Locale::Uk
             | Locale::Pseudo => &[],
             // `"id"` is also the key of the stored camera's identifier in
             // the settings file's `[camera]` table (read and written) and a

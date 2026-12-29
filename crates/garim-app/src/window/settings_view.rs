@@ -110,6 +110,8 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     LANGUAGES[7].label_id,
     LANGUAGES[8].label_id,
     LANGUAGES[9].label_id,
+    LANGUAGES[10].label_id,
+    LANGUAGES[11].label_id,
     LANGUAGE_NOTE_ID,
     AUTO_UPDATE_ID,
     AUTO_UPDATES[0].label_id,
@@ -271,6 +273,18 @@ const LANGUAGES: &[Choice<LanguageChoice>] = &[
     Choice {
         value: LanguageChoice::Tr,
         label_id: Locale::Tr.endonym_id(),
+        asks_first: false,
+        detail_id: None,
+    },
+    Choice {
+        value: LanguageChoice::Ru,
+        label_id: Locale::Ru.endonym_id(),
+        asks_first: false,
+        detail_id: None,
+    },
+    Choice {
+        value: LanguageChoice::Uk,
+        label_id: Locale::Uk.endonym_id(),
         asks_first: false,
         detail_id: None,
     },
