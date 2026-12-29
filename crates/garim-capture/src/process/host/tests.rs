@@ -1290,27 +1290,67 @@ fn an_ask_while_no_child_is_alive_starts_one() {
 /// The ask half of a [`Reopener`].
 type Ask = Box<dyn Fn(ReopenCause) + Send>;
 
-/// The ask is made inside the reader thread's wait, at its entry, before
-/// it blocks: a lost ask hangs here (nobody moves the clock).
+/// Where the test leaves an ask for the reader thread's wait entry: the
+/// entry blocks in `take` until the slot is filled or given up.
+#[derive(Default)]
+struct AskSlot {
+    held: Mutex<(Option<Ask>, bool)>,
+    filled: std::sync::Condvar,
+}
+
+impl AskSlot {
+    fn take(&self) -> Option<Ask> {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        self.filled
+            .wait_while(held, |(_, done)| !*done)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .take()
+    }
+
+    fn fill(&self, ask: Option<Ask>) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if ask.is_some() {
+            held.0 = ask;
+        }
+        held.1 = true;
+        drop(held);
+        self.filled.notify_all();
+    }
+}
+
+/// Gives the slot up when dropped: a test that panics before filling it
+/// does not leave the reader thread blocked in its wait's entry.
+struct GiveUp(Arc<AskSlot>);
+
+impl Drop for GiveUp {
+    fn drop(&mut self) {
+        self.0.fill(None);
+    }
+}
+
+/// The ask is made at the entry of the reader thread's first wait, after
+/// its turn has cleared `asked` and before the wait blocks: a lost ask
+/// hangs here (nobody moves the clock). The hook acts only on the reader
+/// thread (the open's own waits are on the test's thread) and holds that
+/// entry until the test has filled the slot, so the ask lands in that
+/// window however the threads are scheduled; the reader's first turn only
+/// drains, so the child is still alive when the slot is filled.
 #[test]
 fn a_poke_between_the_check_and_the_wait_is_not_lost() {
     let rig = Rig::new();
-    let slot: Arc<Mutex<Option<Ask>>> = Arc::default();
-    let asking = Arc::clone(&slot);
+    let slot = Arc::new(AskSlot::default());
+    let _give_up = GiveUp(Arc::clone(&slot));
+    let waiting = Arc::clone(&slot);
     rig.backend.on_next_wake_entry(Box::new(move || {
-        if let Some(ask) = asking.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        if thread::current().name() == Some("garim-capture-ring")
+            && let Some(ask) = waiting.take()
+        {
             ask(ReopenCause::User);
         }
     }));
     let (camera, _receivers) = rig.open();
-    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(rig.reopener(&camera).ask);
-    // A record wakes the thread without a reopen; its next wait is
-    // entered with the slot full, and the ask is made there.
-    rig.backend
-        .child(0)
-        .logger()
-        .unwrap()
-        .log(FAKE_LOG_CODE, [0; 3]);
+    slot.fill(Some(rig.reopener(&camera).ask));
     rig.backend
         .book()
         .wait_count(&Call::Answered(Answer::Opened), 1);
@@ -1687,6 +1727,36 @@ fn a_silent_receiver_moves_the_mark_through_the_policys_hook() {
     }
     assert_eq!(silence(&mut receivers), CaptureErrorKind::Timeout);
     assert!(!book.delivering());
+    rig.finish(camera);
+}
+
+/// The policy hears of a loss before the receivers do, so a receiver that
+/// takes the error and then waits hears the stored kind from the hook, not
+/// a plain timeout. A frame first: an error marks the stream not
+/// delivering, so the policy's book sees whether the error was already out
+/// when `lost` was called.
+#[test]
+fn the_policy_is_told_of_a_loss_before_the_receivers() {
+    let rig = Rig::new();
+    let (camera, mut receivers) = rig.open();
+    rig.deliver(0);
+    assert!(next(&mut receivers).is_ok());
+    let book = rig.backend.book();
+    // The publisher counts a frame just after it hands it on.
+    while !book.delivering() {
+        thread::yield_now();
+    }
+    rig.backend
+        .child(0)
+        .system
+        .fail(StageError::capture(CaptureErrorKind::Busy));
+    book.wait_count(&Call::Lost(CaptureErrorKind::Busy), 1);
+    assert_eq!(book.delivering_at_losses(), [true]);
+    assert_eq!(
+        kind(next(&mut receivers).unwrap_err()),
+        CaptureErrorKind::Busy
+    );
+    assert_eq!(silence(&mut receivers), CaptureErrorKind::Busy);
     rig.finish(camera);
 }
 

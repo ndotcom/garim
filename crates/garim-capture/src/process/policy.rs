@@ -147,7 +147,9 @@ pub trait ReopenPolicy: Send + 'static {
     /// loss is cleared.
     fn acted(&mut self, now: CaptureTime);
     /// A child was given up with `kind`, or a look-up found no device
-    /// (`NotFound`).
+    /// (`NotFound`). Called before that error reaches the receivers, so the
+    /// timeout hook never answers a receiver that took it with a plain
+    /// timeout.
     fn lost(&mut self, kind: CaptureErrorKind, now: CaptureTime);
     /// The receivers' hook for a silent wait, reading time from `clock`;
     /// asked once, before [`ReopenPolicy::attach`]. Never blocks and takes

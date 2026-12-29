@@ -624,10 +624,19 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
     /// The stream fails with `kind`, the policy is told, and the child is
     /// given up. Nothing restarts by itself.
     fn lose(&mut self, kind: CaptureErrorKind) {
-        self.publisher.fail(capture_error(kind));
+        self.publish_loss(kind);
+        self.give_up();
+    }
+
+    /// Tells the policy of the loss, then publishes it: a receiver that
+    /// takes the error and waits again must find the stored kind in the
+    /// timeout hook, never a plain timeout. `acted` and `answered` go the
+    /// other way (after their error is out) because a policy may read the
+    /// publisher's counts there as the baseline that error belongs to.
+    fn publish_loss(&mut self, kind: CaptureErrorKind) {
         let now = self.now();
         self.shared.lock().policy.lost(kind, now);
-        self.give_up();
+        self.publisher.fail(capture_error(kind));
     }
 
     /// Terminates the live child and forgets it; its watch stays in
@@ -667,6 +676,8 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
         if self.closing() {
             return false;
         }
+        // Published before `acted`, unlike a loss: a policy may take the
+        // counts at `acted`, with this error in them, as its baseline.
         self.publisher
             .fail(capture_error(CaptureErrorKind::Timeout));
         let now = self.now();
@@ -718,9 +729,7 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
             }
             state.policy.device_rule()
         };
-        let listed = self.listing.devices();
-        let now = self.now();
-        let listed = match listed {
+        let listed = match self.listing.devices() {
             Ok(listed) => listed,
             Err(error) => {
                 self.publisher.fail(error);
@@ -743,12 +752,7 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
         match rule.choose(&listed, default.as_ref()) {
             Ok(device) if device_chunks(&device).is_some() => Some(device),
             Ok(_) | Err(NoDevice) => {
-                self.publisher
-                    .fail(capture_error(CaptureErrorKind::NotFound));
-                self.shared
-                    .lock()
-                    .policy
-                    .lost(CaptureErrorKind::NotFound, now);
+                self.publish_loss(CaptureErrorKind::NotFound);
                 self.answer(Answer::NoDevice);
                 None
             }

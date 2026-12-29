@@ -1336,6 +1336,8 @@ pub(crate) struct PolicyBook {
     /// What the hook answers above everything else, as `kind_code`; 0:
     /// nothing set.
     silence: AtomicU8,
+    /// Whether frames arrived, by the attached counts, at each `lost`.
+    delivering_at_losses: Mutex<Vec<bool>>,
 }
 
 impl PolicyBook {
@@ -1383,6 +1385,12 @@ impl PolicyBook {
     /// Whether frames arrive, by the attached counts.
     pub(crate) fn delivering(&self) -> bool {
         self.counts.get().is_some_and(Counts::delivering)
+    }
+
+    /// Whether frames arrived at each `lost`, in order: false once an error
+    /// was published after the last frame.
+    pub(crate) fn delivering_at_losses(&self) -> Vec<bool> {
+        lock(&self.delivering_at_losses).clone()
     }
 
     /// Says the device is known gone (or not).
@@ -1506,6 +1514,8 @@ impl ReopenPolicy for FakePolicy {
 
     fn lost(&mut self, kind: CaptureErrorKind, _now: CaptureTime) {
         self.book.stored.store(kind_code(kind), Ordering::SeqCst);
+        let delivering = self.book.delivering();
+        lock(&self.book.delivering_at_losses).push(delivering);
         self.book.record(Call::Lost(kind));
     }
 
