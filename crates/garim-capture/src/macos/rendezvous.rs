@@ -47,8 +47,9 @@ pub(crate) const REQUEST_ID: i32 = 0x4752_0011;
 pub(crate) const ANSWER_ID: i32 = 0x4752_0012;
 /// Every endpoint's name begins with this, then `.` and 32 hex digits.
 pub(crate) const NAME_PREFIX: &str = "me.netwalk.garim.capture";
-/// The largest entry a child accepts: far above a ring of several 4K
-/// BGRA frames.
+/// The largest memory entry a child accepts from a host: it bounds how
+/// much memory a host can make its child map. The capture mode's frame
+/// ring must fit under it (several 4K BGRA frames do, by far).
 pub(crate) const ENTRY_CEILING: usize = 256 << 20;
 
 /// A meeting failed: what the caller needs to say why, numbers only.

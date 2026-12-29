@@ -45,7 +45,7 @@ fn a_token_of_no_process_is_no_such_peer() {
 }
 
 #[test]
-fn every_security_status_is_a_refusal() {
+fn only_status_zero_passes() {
     assert_eq!(checked(0, PeerError::Refused), Ok(()));
     let statuses = [-67050, -67030, -67065, -67062, -1, 1, i32::MIN, i32::MAX];
     for status in statuses {
@@ -91,7 +91,7 @@ fn macos_files() -> Vec<PathBuf> {
 
 /// Calls that name a process by its id. Spelled in pieces, so that this
 /// file does not contain them.
-const PID_CALLS: [&str; 7] = [
+const PID_CALLS: [&str; 9] = [
     concat!("task_name", "_for_pid"),
     concat!("task", "_for_pid"),
     concat!("kSecGuestAttribute", "Pid"),
@@ -99,6 +99,8 @@ const PID_CALLS: [&str; 7] = [
     concat!("get", "ppid"),
     concat!("proc_pid", "info"),
     concat!("responsibility_get_pid", "_responsible_for_pid"),
+    concat!("audit_token", "_to_pid"),
+    concat!("proc_pid", "path"),
 ];
 
 fn names_a_pid_call(text: &str) -> bool {

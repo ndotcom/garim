@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::macos::mach::{
     self, KERN_INVALID_NAME, MAKE_SEND, MAKE_SEND_ONCE, MOVE_RECEIVE, MemoryEntry,
-    NOTIFY_DEAD_NAME, NOTIFY_NO_SENDERS, RawMessage,
+    NOTIFY_DEAD_NAME, NOTIFY_NO_SENDERS, Outcome, RawMessage,
 };
 use crate::macos::peer::OwnIdentity;
 use crate::macos::rendezvous::{
@@ -223,19 +223,22 @@ fn the_rights_after_a_timed_out_send_are_released() {
     assert_eq!(mach::send_refs(to.name()), send_refs);
 }
 
+/// The body's copy-in fails after the header's succeeded, so the kernel
+/// itself destroys the moved reply right (its notice comes); this process
+/// must release nothing more, since the freed name could already denote
+/// another right. "Released by this process" is counted on this thread by
+/// every release this module makes (deallocations and message destroys).
 #[test]
-fn an_answer_that_fails_releases_its_reply_right_once() {
+fn an_answer_whose_entry_is_not_a_send_right_leaves_the_kernel_to_end_the_reply_right() {
     let reply_on = port();
     let reply = mach::make_send_once(&reply_on).unwrap();
     let name = reply.name();
-    // An entry whose name holds only a receive right: copying a send
-    // right from it fails, so the whole send fails after the reply right
-    // was moved into the message.
     let receive_only = port();
     let bad = MemoryEntry::from_received(mach::SendRight::from_name(receive_only.name()), SMALL);
+    let releases = mach::releases_on_this_thread();
     assert!(mach::answer(reply, 2, &[], &bad).is_err());
+    assert_eq!(mach::releases_on_this_thread(), releases);
     assert_eq!(mach::port_type(name), Err(KERN_INVALID_NAME));
-    // Released exactly once: one send-once notice, then nothing.
     assert_eq!(
         mach::receive(&reply_on, LONG).unwrap().id,
         mach::NOTIFY_SEND_ONCE
@@ -521,4 +524,86 @@ fn the_name_fits_the_bootstrap_limit_and_carries_fresh_randomness() {
 fn a_name_already_checked_in_is_an_error() {
     let endpoint = Endpoint::open().unwrap();
     assert!(mach::check_in(endpoint.name()).is_err());
+}
+
+// How a `mach_msg` return code is read: its high bits (`MACH_MSG_MASK`)
+// carry extra information and never change what the code means.
+
+const SPACE_BIT: i32 = 0x2000;
+const VM_SPACE_BIT: i32 = 0x1000;
+
+#[test]
+fn timed_out_with_a_space_bit_is_still_timed_out() {
+    for code in [0x1000_4003, 0x1000_0004] {
+        assert_eq!(mach::classify(code), Outcome::TimedOut);
+        assert_eq!(mach::classify(code | SPACE_BIT), Outcome::TimedOut);
+        assert_eq!(mach::classify(code | VM_SPACE_BIT), Outcome::TimedOut);
+    }
+}
+
+#[test]
+fn a_body_error_is_a_dropped_message() {
+    for code in [0x1000_400b, 0x1000_400c] {
+        assert_eq!(mach::classify(code), Outcome::Dropped);
+        assert_eq!(mach::classify(code | SPACE_BIT), Outcome::Dropped);
+    }
+}
+
+#[test]
+fn only_three_send_errors_hand_the_message_back() {
+    assert_eq!(mach::classify(0), Outcome::Success);
+    // An invalid destination and an interrupted send leave the message to
+    // the sender, as a timed-out send does.
+    for code in [0x1000_0003, 0x1000_0007] {
+        assert_eq!(mach::classify(code | SPACE_BIT), Outcome::HandedBack);
+    }
+    assert_eq!(mach::classify(0x1000_4004 | SPACE_BIT), Outcome::TooLarge);
+    // An invalid right in the body: the kernel may have destroyed rights.
+    assert_eq!(mach::classify(0x1000_000a), Outcome::Failed(0x1000_000a));
+    assert_eq!(
+        mach::classify(0x1000_000a | SPACE_BIT),
+        Outcome::Failed(0x1000_000a | SPACE_BIT)
+    );
+}
+
+#[test]
+fn strangers_spend_the_patience() {
+    let endpoint = Endpoint::open().unwrap();
+    let to = send_right_to(&endpoint);
+    let value = fresh_value();
+    for _ in 0..2 {
+        assert_eq!(
+            mach::send_raw(&RawMessage::simple(to.name(), REQUEST_ID)),
+            0
+        );
+    }
+    let name = endpoint.name().to_owned();
+    let memory = MemoryEntry::new(SMALL).unwrap();
+    let host = endpoint.admit(&own(), &value, &memory, patience(2));
+    assert_eq!(host.err(), Some(RendezvousError::NobodyCame));
+    // The endpoint is gone with the spent patience: a child that comes
+    // after it is not admitted.
+    let late = join(&name, &value, &own(), patience(1));
+    assert!(matches!(late, Err(RendezvousError::Mach(_))));
+}
+
+/// A descriptor of another type (out-of-line memory, type 1) where a port
+/// descriptor belongs: refused as id zero, and `mach_msg_destroy` releases
+/// it with the message. That its pages are unmapped is not observed here:
+/// the received address is not kept, and finding the region again would
+/// need a scan of this process's memory for a test of the destroy call
+/// itself.
+#[test]
+fn a_message_with_out_of_line_memory_is_destroyed() {
+    let on = port();
+    let to = mach::make_send(&on).unwrap();
+    let page = vec![7u8; mach::page_size()];
+    let sent = mach::send_raw(&RawMessage {
+        ool: &page,
+        ..RawMessage::simple(to.name(), REQUEST_ID)
+    });
+    assert_eq!(sent, 0);
+    let got = mach::receive(&on, LONG).unwrap();
+    assert_eq!(got.id, 0);
+    assert!(got.entry.is_none() && got.reply.is_none());
 }

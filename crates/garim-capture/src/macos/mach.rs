@@ -55,6 +55,13 @@ const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
 const MACH_SEND_TIMED_OUT: kern_return_t = 0x1000_0004;
 const MACH_RCV_TIMED_OUT: kern_return_t = 0x1000_4003;
 const MACH_RCV_TOO_LARGE: kern_return_t = 0x1000_4004;
+const MACH_SEND_INVALID_DEST: kern_return_t = 0x1000_0003;
+const MACH_SEND_INTERRUPTED: kern_return_t = 0x1000_0007;
+const MACH_RCV_HEADER_ERROR: kern_return_t = 0x1000_400b;
+const MACH_RCV_BODY_ERROR: kern_return_t = 0x1000_400c;
+/// The high bits of a return code that carry extra information about some
+/// errors (which space ran short) without changing the error.
+const MACH_MSG_MASK: kern_return_t = 0x0000_3e00;
 
 /// Dispositions as a sender names them; a receiver sees the first three as
 /// the kinds `MACH_MSG_TYPE_PORT_RECEIVE`, `_PORT_SEND`, `_PORT_SEND_ONCE`.
@@ -77,6 +84,8 @@ pub(crate) const NOTIFY_SEND_ONCE: i32 = 0o107;
 
 // `mach/memory_object_types.h`, `mach/vm_prot.h`, `mach/vm_statistics.h`,
 // `mach/vm_inherit.h`.
+/// "Named" is the kernel's word for an entry that has a port; it is in no
+/// namespace and is reachable only by a right to that port.
 const MAP_MEM_NAMED_CREATE: c_int = 0x02_0000;
 const VM_PROT_READ: c_int = 1;
 const VM_PROT_WRITE: c_int = 2;
@@ -157,6 +166,37 @@ unsafe extern "C" {
         inheritance: u32,
     ) -> kern_return_t;
     fn mach_vm_deallocate(target_task: mach_port_t, address: u64, size: u64) -> kern_return_t;
+}
+
+/// What a `mach_msg` return code means for the message and its rights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Success,
+    /// A send or a receive ran out of its timeout.
+    TimedOut,
+    /// A send failed and the message is the sender's again, its rights
+    /// intact (an invalid destination, an interrupted send; a timed-out
+    /// send is the third such case).
+    HandedBack,
+    /// A message too large for the buffer: the kernel destroyed it.
+    TooLarge,
+    /// A message was received but its header or body could not be copied
+    /// out whole: what came is in the buffer, to be destroyed.
+    Dropped,
+    /// Anything else, with the code as returned.
+    Failed(i32),
+}
+
+/// Reads `code` with its modifier bits masked off.
+pub(crate) fn classify(code: kern_return_t) -> Outcome {
+    match code & !MACH_MSG_MASK {
+        KERN_SUCCESS => Outcome::Success,
+        MACH_SEND_TIMED_OUT | MACH_RCV_TIMED_OUT => Outcome::TimedOut,
+        MACH_SEND_INVALID_DEST | MACH_SEND_INTERRUPTED => Outcome::HandedBack,
+        MACH_RCV_TOO_LARGE => Outcome::TooLarge,
+        MACH_RCV_HEADER_ERROR | MACH_RCV_BODY_ERROR => Outcome::Dropped,
+        _ => Outcome::Failed(code),
+    }
 }
 
 /// A failed Mach call: numbers only.
@@ -241,12 +281,41 @@ fn names_a_right(name: mach_port_t) -> bool {
     name != MACH_PORT_NULL && name != MACH_PORT_DEAD
 }
 
+/// Releases one user reference of the right `name` denotes. The caller
+/// must own that reference: a name released twice can by then denote
+/// another right of this process.
+fn deallocate(name: mach_port_t) {
+    counted_release();
+    // SAFETY: the call reads no memory of this process; which right it
+    // releases is the caller's contract above.
+    unsafe { mach_port_deallocate(task(), name) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, for the tests, every release this module makes on this thread.
+fn counted_release() {
+    #[cfg(test)]
+    RELEASES.with(|count| count.set(count.get() + 1));
+}
+
+/// How many releases (deallocations, receive-right drops, message
+/// destroys) this module has made on this thread.
+#[cfg(test)]
+pub(crate) fn releases_on_this_thread() -> usize {
+    RELEASES.with(std::cell::Cell::get)
+}
+
 const fn msgh_bits(remote: u32, local: u32) -> u32 {
     remote | (local << 8)
 }
 
 impl Drop for ReceiveRight {
     fn drop(&mut self) {
+        counted_release();
         // SAFETY: this owner holds one receive right under this name;
         // releasing it destroys the port and queued messages with it.
         unsafe { mach_port_mod_refs(task(), self.0, MACH_PORT_RIGHT_RECEIVE, -1) };
@@ -255,17 +324,17 @@ impl Drop for ReceiveRight {
 
 impl Drop for SendRight {
     fn drop(&mut self) {
-        // SAFETY: this owner holds one user reference to a send right (or
-        // to the dead name it became) under this name.
-        unsafe { mach_port_deallocate(task(), self.0) };
+        // This owner holds one user reference to a send right (or to the
+        // dead name it became) under this name.
+        deallocate(self.0);
     }
 }
 
 impl Drop for ReplyRight {
     fn drop(&mut self) {
-        // SAFETY: this owner holds the one send-once right (or its dead
-        // name) under this name.
-        unsafe { mach_port_deallocate(task(), self.0) };
+        // This owner holds the one send-once right (or its dead name)
+        // under this name.
+        deallocate(self.0);
     }
 }
 
@@ -338,26 +407,15 @@ pub(crate) fn send(
             MACH_PORT_NULL,
         )
     };
-    match code {
-        KERN_SUCCESS => Ok(()),
-        // Only a timed-out send returns the message: its destination right
-        // copied back and the send-once right the kernel made from `reply`
-        // are now in the buffer and ours. After other errors nothing was
-        // made (`MAKE_SEND_ONCE` creates the right only on copy-in), and
-        // destroying would make and then destroy one.
-        MACH_SEND_TIMED_OUT => {
-            message.destroy_returned();
-            Err(MachError::TimedOut)
-        }
-        other => Err(MachError::Kernel(other)),
-    }
+    message.after_send(code)
 }
 
 /// Answers on `to` with `id`, `body` and a copy of `entry`'s send right.
 /// `to` is moved into the message before the call, whatever happens; a
 /// send-once destination is not held back by a queue limit, so the send
-/// has no timeout. On an error the rights left in the message are
-/// released; `entry`'s own right is never touched.
+/// has no timeout. After an error the rights are released only where the
+/// message was handed back whole (see `Buffer::after_send`); `entry`'s
+/// own right is copied, never moved, and never touched.
 pub(crate) fn answer(
     to: ReplyRight,
     id: i32,
@@ -388,11 +446,7 @@ pub(crate) fn answer(
             MACH_PORT_NULL,
         )
     };
-    if code == KERN_SUCCESS {
-        return Ok(());
-    }
-    message.destroy();
-    Err(MachError::Kernel(code))
+    message.after_send(code)
 }
 
 /// One message on `on`, with its audit trailer; waits at most `wait`.
@@ -411,11 +465,15 @@ pub(crate) fn receive(on: &ReceiveRight, wait: Duration) -> Result<Received, Mac
             MACH_PORT_NULL,
         )
     };
-    match code {
-        KERN_SUCCESS => Ok(message.take()),
-        MACH_RCV_TIMED_OUT => Err(MachError::TimedOut),
-        MACH_RCV_TOO_LARGE => Err(MachError::TooLarge),
-        other => Err(MachError::Kernel(other)),
+    match classify(code) {
+        Outcome::Success => Ok(message.take()),
+        // A message whose header or body could not be copied out whole is
+        // in the buffer as far as it came: dropped like any refused shape,
+        // so a waiting host counts it and waits on.
+        Outcome::Dropped => Ok(message.dropped()),
+        Outcome::TimedOut => Err(MachError::TimedOut),
+        Outcome::TooLarge => Err(MachError::TooLarge),
+        Outcome::HandedBack | Outcome::Failed(_) => Err(MachError::Kernel(code)),
     }
 }
 
@@ -597,26 +655,42 @@ impl Buffer {
         size
     }
 
-    /// Releases the rights of a message the kernel handed back after a
-    /// timed-out send. It comes back unswapped: the destination in the
-    /// remote field, the reply right in the local one, which
-    /// `mach_msg_destroy` leaves alone ("The msgh_local_port field doesn't
-    /// hold a port right", as it is for a received message; Firefox notes
-    /// the same, `mach_ipc_mac.cc`), so that one is released here.
-    fn destroy_returned(&mut self) {
+    /// The result of a send of this buffer, releasing what this process
+    /// still owns after a failure, by Apple's own rule (libsyscall
+    /// `mach_msg.c`, `mach_msg_server_is_recoverable_send_error` and
+    /// `mach_msg_server_consume_unsent_message`). Only after an invalid
+    /// destination, a timeout or an interruption is the message the
+    /// sender's again with every right in it: then the local (reply) right
+    /// is released by hand when it is a moved send or send-once right,
+    /// because `mach_msg_destroy` does not look at the local field, and
+    /// the rest by `mach_msg_destroy`. After any other error nothing is
+    /// released: when the body's copy-in fails after the header's, the
+    /// kernel has itself destroyed the header's rights (a moved reply
+    /// right included), and releasing that name again could release
+    /// another right that has since been given the same name. The accepted
+    /// cost: after a header copy-in error other than an invalid
+    /// destination (which the well-formed messages of this module do not
+    /// cause), a moved reply right stays in this process until it ends.
+    fn after_send(&mut self, code: kern_return_t) -> Result<(), MachError> {
+        let error = match classify(code) {
+            Outcome::Success => return Ok(()),
+            Outcome::TimedOut => MachError::TimedOut,
+            Outcome::HandedBack => MachError::Kernel(code),
+            _ => return Err(MachError::Kernel(code)),
+        };
         let local = self.word(12);
         let local_kind = (self.word(0) >> 8) & 0x1f;
-        self.destroy();
-        if local_kind == PORT_SEND_ONCE && names_a_right(local) {
-            // SAFETY: the kernel handed this send-once right back to this
-            // process in the returned message; nothing else owns it.
-            unsafe { mach_port_deallocate(task(), local) };
+        if (local_kind == PORT_SEND || local_kind == PORT_SEND_ONCE) && names_a_right(local) {
+            deallocate(local);
         }
+        self.destroy();
+        Err(error)
     }
 
     /// Releases every right the message in the buffer holds in its remote
     /// field and its descriptors.
     fn destroy(&mut self) {
+        counted_release();
         // SAFETY: the buffer holds a message whose header and descriptors
         // the kernel wrote (received, or handed back after a failed send),
         // or that this module composed with rights this process holds.
@@ -638,9 +712,14 @@ impl Buffer {
     /// The received message as owned parts, or, for any other shape, the
     /// message destroyed and an id of zero.
     fn take(&mut self) -> Received {
-        if let Some(received) = self.accepted() {
-            return received;
+        match self.accepted() {
+            Some(received) => received,
+            None => self.dropped(),
         }
+    }
+
+    /// The message destroyed with every right in it, as id zero.
+    fn dropped(&mut self) -> Received {
         let sender = self.sender().unwrap_or(AuditToken([0; 8]));
         self.destroy();
         Received {
@@ -765,6 +844,9 @@ pub(crate) struct RawMessage<'a> {
     pub(crate) id: i32,
     pub(crate) body: &'a [u8],
     pub(crate) ports: &'a [(mach_port_t, u32)],
+    /// When not empty, one out-of-line memory descriptor after the ports,
+    /// copied virtually from these bytes.
+    pub(crate) ool: &'a [u8],
 }
 
 #[cfg(test)]
@@ -778,6 +860,7 @@ impl RawMessage<'_> {
             id,
             body: &[],
             ports: &[],
+            ool: &[],
         }
     }
 }
@@ -788,14 +871,27 @@ impl RawMessage<'_> {
 pub(crate) fn send_raw(message: &RawMessage<'_>) -> kern_return_t {
     let mut words: Vec<u32> = vec![0; 6];
     let mut bits = msgh_bits(message.to_kind, message.reply_kind);
-    if !message.ports.is_empty() {
+    let descriptors = message.ports.len() + usize::from(!message.ool.is_empty());
+    if descriptors > 0 {
         bits |= MACH_MSGH_BITS_COMPLEX;
-        words.push(message.ports.len() as u32);
+        words.push(descriptors as u32);
         for &(name, kind) in message.ports {
             words.extend([
                 name,
                 0,
                 (kind << 16) | (u32::from(MACH_MSG_PORT_DESCRIPTOR) << 24),
+            ]);
+        }
+        if !message.ool.is_empty() {
+            // `mach_msg_ool_descriptor_t` on a 64-bit process: the address,
+            // the deallocate, copy (1: virtual copy), pad and type (1:
+            // out-of-line) bytes, then the size.
+            let address = message.ool.as_ptr() as u64;
+            words.extend([
+                address as u32,
+                (address >> 32) as u32,
+                (1 << 8) | (1 << 24),
+                message.ool.len() as u32,
             ]);
         }
     }
@@ -823,14 +919,15 @@ pub(crate) fn send_raw(message: &RawMessage<'_>) -> kern_return_t {
             MACH_PORT_NULL,
         )
     };
-    if code == MACH_SEND_TIMED_OUT {
+    // As in `Buffer::after_send`.
+    if matches!(classify(code), Outcome::TimedOut | Outcome::HandedBack) {
+        let local_kind = (words[0] >> 8) & 0x1f;
+        if (local_kind == PORT_SEND || local_kind == PORT_SEND_ONCE) && names_a_right(words[3]) {
+            deallocate(words[3]);
+        }
+        counted_release();
         // SAFETY: the kernel handed the message back; its rights are ours.
         unsafe { mach_msg_destroy(words.as_mut_ptr().cast()) };
-        let local_kind = (words[0] >> 8) & 0x1f;
-        if local_kind == PORT_SEND_ONCE && names_a_right(words[3]) {
-            // SAFETY: as in `Buffer::destroy_returned`.
-            unsafe { mach_port_deallocate(task(), words[3]) };
-        }
     }
     code
 }

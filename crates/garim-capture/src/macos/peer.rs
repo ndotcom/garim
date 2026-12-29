@@ -72,10 +72,14 @@ unsafe extern "C" {
 /// A refused or failed identity check: Security's status numbers only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum PeerError {
-    /// This process's own identity could not be made: the status, or zero
-    /// when a call succeeded but gave no value. Nothing is opened then.
+    /// This process's own identity could not be made: a call failed with
+    /// this status. Nothing is opened then.
     #[error("own code identity unavailable: {0}")]
     Own(i32),
+    /// This process's own identity could not be made: a call succeeded
+    /// but gave no value. Nothing is opened then.
+    #[error("own code identity incomplete")]
+    OwnMissing,
     /// No running code answers to the token (the sender exited or
     /// replaced itself by `exec`).
     #[error("no such peer: {0}")]
@@ -103,7 +107,7 @@ pub(crate) fn checked(status: i32, kind: fn(i32) -> PeerError) -> Result<(), Pee
 /// Takes ownership of a reference a `Copy` call returned, refusing null.
 fn owned(raw: *const c_void) -> Result<CFType, PeerError> {
     if raw.is_null() {
-        return Err(PeerError::Own(0));
+        return Err(PeerError::OwnMissing);
     }
     // SAFETY: a non-null reference a Security `Copy` call returned, which
     // the caller owns (the create rule); released once, by `CFType`.
@@ -178,7 +182,7 @@ fn requirement_text(requirement: *const c_void) -> Result<String, PeerError> {
     let status = unsafe { SecRequirementCopyString(requirement, 0, &mut text) };
     checked(status, PeerError::Own)?;
     if text.is_null() {
-        return Err(PeerError::Own(0));
+        return Err(PeerError::OwnMissing);
     }
     // SAFETY: a non-null string the `Copy` call returned and we own.
     Ok(unsafe { CFString::wrap_under_create_rule(text) }.to_string())
@@ -203,7 +207,7 @@ fn unique_value(static_code: &CFType) -> Result<Vec<u8>, PeerError> {
     let status = unsafe { SecCodeCopySigningInformation(static_code.as_CFTypeRef(), 0, &mut raw) };
     checked(status, PeerError::Own)?;
     if raw.is_null() {
-        return Err(PeerError::Own(0));
+        return Err(PeerError::OwnMissing);
     }
     // SAFETY: a non-null dictionary the `Copy` call returned and we own.
     let information: CFDictionary = unsafe { CFDictionary::wrap_under_create_rule(raw) };
@@ -212,11 +216,11 @@ fn unique_value(static_code: &CFType) -> Result<Vec<u8>, PeerError> {
     let key = unsafe { kSecCodeInfoUnique };
     let value = information
         .find(key.cast::<c_void>())
-        .ok_or(PeerError::Own(0))?;
+        .ok_or(PeerError::OwnMissing)?;
     // SAFETY: a value held by `information`, alive while it is; retained
     // by the get rule.
     let value = unsafe { CFType::wrap_under_get_rule(*value) };
-    let data = value.downcast::<CFData>().ok_or(PeerError::Own(0))?;
+    let data = value.downcast::<CFData>().ok_or(PeerError::OwnMissing)?;
     Ok(data.bytes().to_vec())
 }
 

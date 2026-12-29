@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#![cfg(target_os = "macos")]
-#![expect(clippy::unwrap_used, reason = "a failed step fails the test")]
 //! The meeting between processes, through the test helper binary
 //! `capture-helper`: what needs a second process (a child, a sender that
 //! replaces itself) or a second build (a copy of the helper re-signed ad
@@ -13,9 +11,14 @@
 //! for its own child before it exits), never on time. Lines are compared
 //! as a set: a host and its child write to separate pipes.
 
+#![cfg(target_os = "macos")]
+#![expect(clippy::unwrap_used, reason = "a failed step fails the test")]
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use garim_capture::helper_roles::{
     CHECKER_ADMITTED, CHECKER_NO_SUCH_PEER, CHECKER_NO_SWAP, CHECKER_REFUSED, CHILD_JOINED,
@@ -81,10 +84,21 @@ struct ResignedCopy {
 }
 
 impl ResignedCopy {
-    fn make() -> ResignedCopy {
-        let dir =
-            std::env::temp_dir().join(format!("garim-capture-helper-copy-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+    fn make(tag: &str) -> ResignedCopy {
+        // Unique within this process (the tag and a count, for tests run
+        // as threads) and across runs (the process and the time, read only
+        // to make the name). A directory that exists is never reused.
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let count = MADE.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let pid = std::process::id();
+        let name = format!("garim-capture-helper-copy-{tag}-{pid}-{count}-{nanos}");
+        let dir = std::env::temp_dir().join(name);
+        if std::fs::create_dir(&dir).is_err() {
+            panic!("the copy's directory could not be made new (it may already exist)");
+        }
         let exe = dir.join("capture-helper");
         let copy = ResignedCopy { dir, exe };
         std::fs::copy(HELPER, &copy.exe).unwrap();
@@ -146,7 +160,7 @@ fn host_and_child_of_this_binary_meet_and_share_memory() {
 /// the copy print its own refusal of the host instead.
 #[test]
 fn a_request_from_a_resigned_copy_is_never_answered() {
-    let copy = ResignedCopy::make();
+    let copy = ResignedCopy::make("never-answered");
     let lines = run(helper(), "macos-meet-host", &[&copy.exe]);
     assert!(has(&lines, HOST_NOBODY_CAME), "{lines:?}");
     assert!(has(&lines, CHILD_NOT_ADMITTED), "{lines:?}");
@@ -159,7 +173,7 @@ fn a_request_from_a_resigned_copy_is_never_answered() {
 /// its child; not "not admitted": an answer did come).
 #[test]
 fn the_child_refuses_an_answer_from_a_host_of_another_build() {
-    let copy = ResignedCopy::make();
+    let copy = ResignedCopy::make("unchecked-host");
     let lines = run(&copy.exe, "macos-answer-unchecked", &[helper()]);
     assert!(has(&lines, UNCHECKED_ANSWERED), "{lines:?}");
     assert!(has(&lines, CHILD_REFUSED), "{lines:?}");
@@ -171,7 +185,7 @@ fn the_child_refuses_an_answer_from_a_host_of_another_build() {
 /// id would find the original there and admit it.
 #[test]
 fn a_token_of_a_sender_that_swapped_itself_is_refused() {
-    let copy = ResignedCopy::make();
+    let copy = ResignedCopy::make("swap");
     let lines = run(helper(), "macos-swap-checker", &[&copy.exe, helper()]);
     assert!(has(&lines, CHECKER_NO_SUCH_PEER), "{lines:?}");
     for wrong in [CHECKER_ADMITTED, CHECKER_REFUSED, CHECKER_NO_SWAP] {
@@ -184,7 +198,7 @@ fn a_token_of_a_sender_that_swapped_itself_is_refused() {
 /// `the_child_refuses_an_answer_from_a_host_of_another_build`.
 #[test]
 fn a_host_of_another_build_never_answers_a_child_of_this_one() {
-    let copy = ResignedCopy::make();
+    let copy = ResignedCopy::make("copy-host");
     let lines = run(&copy.exe, "macos-meet-host", &[helper()]);
     assert!(has(&lines, HOST_NOBODY_CAME), "{lines:?}");
     assert!(has(&lines, CHILD_NOT_ADMITTED), "{lines:?}");
@@ -201,4 +215,12 @@ fn an_unknown_role_exits_64() {
             .unwrap(),
     );
     assert_eq!(child.0.wait().unwrap().code(), Some(64));
+}
+
+/// Each copy has a directory of its own, also when one test makes two.
+#[test]
+fn two_copies_made_in_one_process_have_their_own_directories() {
+    let first = ResignedCopy::make("twice");
+    let second = ResignedCopy::make("twice");
+    assert_ne!(first.dir, second.dir);
 }
