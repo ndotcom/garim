@@ -40341,7 +40341,10 @@ fn the_restart_seam_empties_before_releasing_and_fills_after_a_retake() {
     assert_eq!((seam.retake)(), Retake::Taken);
     record("retaken\n");
     let text = std::fs::read_to_string(logs.join("garim.log")).expect("the log file");
-    assert_eq!(text, "before\nretaken\n");
+    assert_eq!(
+        text.as_bytes(),
+        [slot.header(), b"before\nretaken\n"].concat()
+    );
 }
 
 /// A release that cannot borrow the lock lets nothing go, so the process
