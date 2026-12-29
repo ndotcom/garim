@@ -864,13 +864,21 @@ that weakens one needs an ADR and explicit user approval.
    On Windows Garim writes a log to `logs` inside its configuration
    directory (`%LOCALAPPDATA%\garim\logs`): at most three files of
    1 MB, written only by the running Garim that holds the one-instance
-   lock; it holds the fixed words and numbers Garim logs and nothing
-   else: never a pixel, a landmark, a path under the user's folder or a
-   name; only records of Garim's own crates reach the file (other
+   lock; it holds the fixed words and numbers Garim logs, and at the top
+   of each file one header line (Garim's version, the processor
+   architecture and the count of failed start-up protection steps), and
+   nothing else: never a pixel, a landmark, a path under the user's
+   folder or a name; only records of Garim's own crates reach the file (other
    libraries' records go to standard error alone); it stays after
-   uninstalling and is removed by deleting that folder. (ADR-0032;
+   uninstalling and is removed by deleting that folder while Garim is
+   not running: while it runs, a record written more than a minute
+   after the last attempt opens `garim.log` by name again, which makes
+   the `logs` directory (and the configuration directory above it)
+   again when it is missing, holding only the log. (ADR-0032;
    maintainer, 2026-12-29: "승인함"; entered by the coordinator;
-   wording to be reviewed by them; not built at this writing.)
+   wording to be reviewed by them; built by #1083, #1091 and #1092; the
+   header line and the reopening entered on 2026-12-30 as precisions of
+   what was built, to be reviewed with the rest.)
    One more place holds files that Garim causes to be written outside
    the config dir, on macOS, while the background effect's multiclass
    model is used: Garim's own cache directory, `<the user's cache
