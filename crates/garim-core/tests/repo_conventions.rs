@@ -496,11 +496,12 @@ fn the_neutral_module_hands_out_no_writable_view() -> Result<(), Box<dyn std::er
 
 /// Test- or development-only features, by the crate that defines them. CI's
 /// tree check in `.github/workflows/ci.yml` loops over the same list.
-const TEST_ONLY_FEATURES: [(&str, &str); 6] = [
+const TEST_ONLY_FEATURES: [(&str, &str); 7] = [
     ("garim-core", "test-support"),
     ("garim-vcam", "fake"),
     ("garim-capture", "fake"),
     ("garim-capture", "dev-hide-modes"),
+    ("garim-capture", "helper"),
     ("garim-vision", "test-hooks"),
     ("garim-render", "test-hooks"),
 ];
