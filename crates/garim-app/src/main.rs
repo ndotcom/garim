@@ -48,7 +48,21 @@ fn main() -> ExitCode {
     {
         garim_app::platform::attach_parent_console();
     }
-    garim_app::start::logging();
+    // On Windows Garim's own records also go to a file under the
+    // configuration directory while the one-instance lock is held: a start
+    // from Explorer has no standard error. Making the slot opens nothing.
+    let failed_steps = hardened
+        .steps()
+        .filter(|(_, outcome)| matches!(outcome, garim_app::harden::Outcome::Failed(_)))
+        .count();
+    let log = match garim_app::platform::SYSTEM {
+        garim_app::platform::System::Windows => garim_app::log_file::LogSlot::new(
+            garim_app::settings::config_dir().map(|dir| dir.join("logs")),
+            failed_steps,
+        ),
+        _ => garim_app::log_file::LogSlot::off(),
+    };
+    garim_app::start::logging(log.clone());
     garim_app::start::report(&hardened);
     // ADR-0010: on Linux the first process image ends inside this call and
     // the program starts again from the top with a corrected environment,
@@ -63,8 +77,9 @@ fn main() -> ExitCode {
         cfg!(debug_assertions),
         &hardened,
         &environment,
-        |s, p, l, o| open_window(s, p, l, o, Kind::Window),
-        |s, l| open_window(s, None, l, None, Kind::Camera),
+        &log,
+        |s, p, l, o| open_window(s, p, l, o, Kind::Window, &log),
+        |s, l| open_window(s, None, l, None, Kind::Camera, &log),
         garim_app::start::CameraReads {
             event: || garim_vcam::take_launch_event(LAUNCH_EVENT_BOUND),
             console: garim_vcam::console_session,
@@ -131,13 +146,15 @@ fn take_instance_lock(
 /// can. With the Windows installer's `outcome` it opens on 버전, which says
 /// it once. With [`Kind::Camera`] the window opens hidden, its source asks
 /// nothing at a loop start, and it sweeps nothing until the user first
-/// opens it.
+/// opens it. The window's restart empties `log` before it lets the lock go
+/// and fills it again after it took it back.
 fn open_window(
     settled: &garim_app::platform::Settled,
     paths: Option<garim_app::install::Paths>,
     lock: garim_app::instance::SharedLock,
     outcome: Option<garim_app::start::Token>,
     kind: Kind,
+    log: &garim_app::log_file::LogSlot,
 ) -> ExitCode {
     use garim_app::i18n;
     use garim_app::keeper::CameraChoice;
@@ -251,7 +268,7 @@ fn open_window(
         in_place,
         // The window releases and retakes the lock through it when Garim
         // restarts itself.
-        restart: garim_app::window::RestartSeam::of(lock, marker),
+        restart: garim_app::window::RestartSeam::of(lock, marker, log.clone()),
         event_loop_hook: garim_app::platform::event_loop_hook(marker),
         source: Box::new(source),
         user,
@@ -384,7 +401,7 @@ mod tests {
         let positions: Vec<Option<usize>> = [
             "harden::harden()",
             "platform::attach_parent_console()",
-            "start::logging()",
+            "start::logging(",
             "start::report(",
             "platform::settle_start_environment()",
             "start::run(",
@@ -436,8 +453,7 @@ mod tests {
         // with nothing in between: an attribute or a closure around the
         // gate would break this sequence.
         let body = mains_body();
-        let sequence =
-            format!("lethardened=garim_app::harden::harden();{gate}garim_app::start::logging();");
+        let sequence = format!("lethardened=garim_app::harden::harden();{gate}letfailed_steps=");
         assert!(body.contains(&sequence), "main is: {body:.1000}");
     }
 
@@ -521,7 +537,7 @@ mod tests {
             for expected in [
                 "lock:garim_app::instance::SharedLock,",
                 "letmarker=garim_app::platform::restart_marker();",
-                "restart:garim_app::window::RestartSeam::of(lock,marker),",
+                "restart:garim_app::window::RestartSeam::of(lock,marker,log.clone()),",
                 "event_loop_hook:garim_app::platform::event_loop_hook(marker),",
             ] {
                 assert_eq!(body.matches(expected).count(), 1, "{ending:?}: {body}");
@@ -713,7 +729,7 @@ mod tests {
             for after in [
                 "letsource=",
                 "letsweep=",
-                "restart:garim_app::window::RestartSeam::of(lock,marker),",
+                "restart:garim_app::window::RestartSeam::of(lock,marker,log.clone()),",
                 "event_loop_hook:garim_app::platform::event_loop_hook(marker),",
             ] {
                 assert!(shadowed < at(after), "{ending:?}: {after}");
@@ -722,8 +738,8 @@ mod tests {
             assert_eq!(file.matches("letcamera=").count(), 1, "{ending:?}");
             let main = mains_body();
             for opener in [
-                "|s,p,l,o|open_window(s,p,l,o,Kind::Window)",
-                "|s,l|open_window(s,None,l,None,Kind::Camera)",
+                "|s,p,l,o|open_window(s,p,l,o,Kind::Window,&log)",
+                "|s,l|open_window(s,None,l,None,Kind::Camera,&log)",
             ] {
                 assert_eq!(main.matches(opener).count(), 1, "{opener}: {main}");
             }
@@ -897,7 +913,18 @@ mod tests {
             "!= Ok(garim_app::start::Mode::ByCamera)",
             "{",
             "garim_app::platform::attach_parent_console();",
-            "garim_app::start::logging();",
+            "let failed_steps = hardened",
+            ".steps()",
+            ".filter(|(_, outcome)| matches!(outcome, garim_app::harden::Outcome::Failed(_)))",
+            ".count();",
+            "let log = match garim_app::platform::SYSTEM {",
+            "garim_app::platform::System::Windows => garim_app::log_file::LogSlot::new(",
+            "garim_app::settings::config_dir().map(|dir| dir.join(\"logs\")),",
+            "failed_steps,",
+            "),",
+            "_ => garim_app::log_file::LogSlot::off(),",
+            "};",
+            "garim_app::start::logging(log.clone());",
             "garim_app::start::report(&hardened);",
             "let environment = garim_app::platform::settle_start_environment();",
         ];
@@ -1410,9 +1437,11 @@ mod tests {
         // `own_cover::Refused`: fieldless, in `read`'s and `load`'s
         // refusals; never the file's path, name or size.
         ("own_cover.rs", "?kind", 2),
-        // Three calls: `platform::Failure` (fieldless) once, and
-        // `Refusal::Unavailable`'s `io::ErrorKind` (fieldless) twice.
-        ("start.rs", "?kind", 3),
+        // Four calls: `platform::Failure` (fieldless) once,
+        // `Refusal::Unavailable`'s `io::ErrorKind` (fieldless) twice, and
+        // the log file's `io::ErrorKind` (fieldless, no text and no path)
+        // once, in `note_fill`.
+        ("start.rs", "?kind", 4),
         // `harden::Step` (fieldless) in both calls.
         ("start.rs", "?step", 2),
         // `harden::Outcome`: `Done`, `Skipped` or `Failed(i32)`.
