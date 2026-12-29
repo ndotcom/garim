@@ -413,6 +413,36 @@ fn state_and_log_records_reach_the_policy_and_the_limiter() {
     rig.finish(camera);
 }
 
+/// 40 log records and a state record arrive at once: one wake is given,
+/// the first 32 are taken, and the rest are taken on the next turn with
+/// no further wake (a reader that waits again between them is given a
+/// second one by the level-triggered fake wake).
+#[test]
+fn records_drained_per_wake_are_bounded_and_the_rest_are_taken_without_a_new_wake() {
+    let rig = Rig::new();
+    let (camera, _receivers) = rig.open();
+    let child = rig.backend.child(0);
+    let given = child.host.given();
+    let mut burst = Vec::new();
+    for n in 0..40 {
+        let line = Record::Log {
+            code: FAKE_LOG_CODE,
+            numbers: [n, 0, 0],
+        };
+        burst.extend_from_slice(&line.encode());
+    }
+    let last = Record::State {
+        what: ChildState::InterruptedEnded,
+    };
+    burst.extend_from_slice(&last.encode());
+    assert_eq!(child.send_burst(&burst), crate::process::seams::Put::Done);
+    rig.backend
+        .book()
+        .wait_count(&Call::State(ChildState::InterruptedEnded), 1);
+    assert_eq!(child.host.given(), given + 1);
+    rig.finish(camera);
+}
+
 #[test]
 fn a_flood_of_log_records_is_limited_and_counted() {
     let rig = Rig::new();
@@ -952,12 +982,15 @@ fn an_ask_while_no_child_is_alive_starts_one() {
     rig.finish(camera);
 }
 
+/// The ask half of a [`Reopener`].
+type Ask = Box<dyn Fn(ReopenCause) + Send>;
+
 /// The ask is made inside the reader thread's wait, at its entry, before
 /// it blocks: a lost ask hangs here (nobody moves the clock).
 #[test]
 fn a_poke_between_the_check_and_the_wait_is_not_lost() {
     let rig = Rig::new();
-    let slot: Arc<Mutex<Option<Box<dyn Fn(ReopenCause) + Send>>>> = Arc::default();
+    let slot: Arc<Mutex<Option<Ask>>> = Arc::default();
     let asking = Arc::clone(&slot);
     rig.backend.on_next_wake_entry(Box::new(move || {
         if let Some(ask) = asking.lock().unwrap_or_else(PoisonError::into_inner).take() {
@@ -968,7 +1001,11 @@ fn a_poke_between_the_check_and_the_wait_is_not_lost() {
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(rig.reopener(&camera).ask);
     // A record wakes the thread without a reopen; its next wait is
     // entered with the slot full, and the ask is made there.
-    rig.backend.child(0).logger().unwrap().log(FAKE_LOG_CODE, [0; 3]);
+    rig.backend
+        .child(0)
+        .logger()
+        .unwrap()
+        .log(FAKE_LOG_CODE, [0; 3]);
     rig.backend
         .book()
         .wait_count(&Call::Answered(Answer::Opened), 1);
@@ -1186,7 +1223,11 @@ fn a_state_record_can_act() {
     let (camera, _receivers) = rig.open();
     let book = rig.backend.book();
     book.act_on_states();
-    rig.backend.child(0).states().unwrap().report(ChildState::Disconnected);
+    rig.backend
+        .child(0)
+        .states()
+        .unwrap()
+        .report(ChildState::Disconnected);
     book.wait_count(&Call::Answered(Answer::Opened), 1);
     assert_eq!(rig.backend.starts(), 2);
     rig.finish(camera);

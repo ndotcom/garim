@@ -204,7 +204,10 @@ mod tests {
         assert_eq!(settled(&mut *ending, start), EndState::Ended(How::ByItself));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         // Remembered, also past the bound.
-        assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::Ended(How::ByItself));
+        assert_eq!(
+            ending.state(start + END_FINAL_BOUND),
+            EndState::Ended(How::ByItself)
+        );
     }
 
     #[test]

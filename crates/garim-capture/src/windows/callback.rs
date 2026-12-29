@@ -211,6 +211,7 @@ lost_codes! {
     Timeout = 5,
     Other = 6,
     NoCamera = 7,
+    ProcessNotStarted = 8,
 }
 
 /// One session's cells: made fresh by the owner thread for each reader it

@@ -180,7 +180,7 @@ fn chosen_camera_not_found(view: &LoopView) -> bool {
 /// is left to [`Facts::capture_error`], which has its own row.
 pub(crate) fn start_failure_of(start: Option<StartError>) -> Option<StartFailure> {
     use CaptureErrorKind::{
-        Busy, FormatNotOffered, NoCamera, NotFound, Other, Permission, Timeout,
+        Busy, FormatNotOffered, NoCamera, NotFound, Other, Permission, ProcessNotStarted, Timeout,
     };
     let start = start.filter(|start| !start.ended_by_itself)?;
     match start.error.stage {
@@ -188,7 +188,7 @@ pub(crate) fn start_failure_of(start: Option<StartError>) -> Option<StartFailure
         Stage::Capture(Busy | NotFound) => Some(StartFailure::CameraUnavailable),
         Stage::Capture(FormatNotOffered) => Some(StartFailure::CameraFormat),
         Stage::Detect => Some(StartFailure::Detector),
-        Stage::Capture(Permission | Timeout | Other)
+        Stage::Capture(Permission | Timeout | Other | ProcessNotStarted)
         | Stage::Track
         | Stage::Segment
         | Stage::Pose
@@ -2669,9 +2669,10 @@ mod tests {
                     (Row::CameraCannotOpen, Some("state-strip-camera-silent"))
                 }
                 CaptureErrorKind::Permission => (Row::CameraPermissionOff, None),
-                // The policy's row for the neutral frame, which has no strip;
-                // the capture process's kind is not in the camera row's list
-                // (see the test below).
+                // The policy's row for the neutral frame, which has no strip.
+                // `ProcessNotStarted` is not in the camera row's list: its row
+                // and words are decided with the lane's switch to a capture
+                // process (ADR-0032).
                 CaptureErrorKind::Timeout | CaptureErrorKind::ProcessNotStarted => {
                     (Row::Preparing, None)
                 }
@@ -2721,6 +2722,8 @@ mod tests {
     /// open, ADR-0032); the list that reads "camera unavailable" names
     /// what a camera itself reports, and it is left out of it on purpose:
     /// standing on a running loop it reads neither unavailable nor silent.
+    /// Its row and words are decided with the lane's switch to a capture
+    /// process (ADR-0032).
     #[test]
     fn a_process_not_started_is_not_read_as_camera_unavailable() {
         let view = standing(CaptureErrorKind::ProcessNotStarted);

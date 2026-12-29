@@ -1397,7 +1397,10 @@ fn an_end_reports_the_threads_finish() {
     // The receivers are closed by the thread's teardown.
     let (mut ending, state) = settled(ending, start);
     assert_eq!(state, EndState::Ended(How::ByItself));
-    assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::Ended(How::ByItself));
+    assert_eq!(
+        ending.state(start + END_FINAL_BOUND),
+        EndState::Ended(How::ByItself)
+    );
     assert!(calls.log().contains(&Call::Close(DEVICE)));
     assert!(OpenGuard::acquire().is_ok());
     let closed = kind_of(&receivers[0].next_frame(Duration::ZERO));

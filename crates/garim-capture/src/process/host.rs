@@ -130,10 +130,21 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> Capture for ProcessCapture<
             waker,
             guard,
             value,
-        } = begin_child(&*self.backend, &self.clock, reservation, id, request.output_size)
-            .map_err(|_| not_started())?;
+        } = begin_child(
+            &*self.backend,
+            &self.clock,
+            reservation,
+            id,
+            request.output_size,
+        )
+        .map_err(|_| not_started())?;
         live.index = 1;
-        if !ask_to_open(&mut sender, value, device, (request.output_size, request.fps)) {
+        if !ask_to_open(
+            &mut sender,
+            value,
+            device,
+            (request.output_size, request.fps),
+        ) {
             return Err(not_started());
         }
         let mut limiter = Limiter::default();

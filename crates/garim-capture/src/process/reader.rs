@@ -14,8 +14,8 @@
 //! starting nothing, once it is set. No lock is held across a wait, a
 //! start, a listing, a `put` or a terminate.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -321,7 +321,8 @@ impl Limiter {
             _ => None,
         };
         match line {
-            Some(line) => tracing::warn!(code, a, b, c, "{line}"),
+            // The backend's fixed words go as a field: no message is formatted.
+            Some(line) => tracing::warn!(code, a, b, c, line, "the capture process logged a line"),
             None => tracing::warn!(
                 code,
                 a,
@@ -739,8 +740,7 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
     /// closing seen at either look lets the guard end it.
     fn start_next(&mut self, reservation: Reservation, device: &DeviceId) -> bool {
         let size = self.asking.0;
-        let Ok(begun) = begin_child(&*self.backend, &self.clock, reservation, self.id, size)
-        else {
+        let Ok(begun) = begin_child(&*self.backend, &self.clock, reservation, self.id, size) else {
             self.answer(Answer::StartFailed);
             return false;
         };

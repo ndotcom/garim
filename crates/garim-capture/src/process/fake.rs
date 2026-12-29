@@ -31,16 +31,16 @@ use super::child::{ChildSide, Logger, StateSink, run_until};
 use super::policy::{Answer, Asked, DeviceRule, LookUp, ReopenPolicy};
 use super::records::ChildState;
 use super::ring::words_for;
+use super::seams::{Backend, StartError, Started};
 use crate::capture::{
     Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Ending, Ends, Haste, ReopenCause,
     WhenGone,
 };
 use crate::convert::SourcePicture;
 use crate::handoff::{Counts, FrameReceiver, Publisher, TimeoutHook, hand_off};
+use garim_core::FrameSize;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
-use garim_core::FrameSize;
-use super::seams::{Backend, StartError, Started};
 
 /// Something whose waits are bounded by a [`FakeClock`]: it is woken to
 /// look again whenever the clock moves.
@@ -152,6 +152,8 @@ struct PipeState {
     asked: bool,
     frame: bool,
     waits: u64,
+    /// Waits that returned an event (not a timeout): the wakes given.
+    given: u64,
 }
 
 impl Pipe {
@@ -194,6 +196,7 @@ pub(crate) fn pipe_on(
             asked: false,
             frame: false,
             waits: 0,
+            given: 0,
         }),
         changed: Condvar::new(),
     });
@@ -282,6 +285,12 @@ impl Probe {
         self.0.lock().asked
     }
 
+    /// The wakes this direction's wake has given (waits that returned an
+    /// event rather than a timeout).
+    pub(crate) fn given(&self) -> u64 {
+        self.0.lock().given
+    }
+
     /// Waits until this direction's wake has entered `count` waits.
     pub(crate) fn wait_waits(&self, count: u64) {
         let state = self.0.lock();
@@ -362,7 +371,7 @@ impl Wake for FakeWake {
                     .unwrap_or_else(PoisonError::into_inner)
             }
         };
-        if std::mem::take(&mut state.asked) {
+        let woke = if std::mem::take(&mut state.asked) {
             Woke::Asked
         } else if !state.bytes.is_empty() {
             Woke::Record
@@ -372,11 +381,18 @@ impl Wake for FakeWake {
             Woke::PeerGone
         } else {
             Woke::TimedOut
+        };
+        if woke != Woke::TimedOut {
+            state.given += 1;
         }
+        woke
     }
 
     fn waker(&self) -> Arc<dyn Waker> {
-        assert!(!self.panics_on_waker, "the fake wake's waker panics, as scripted");
+        assert!(
+            !self.panics_on_waker,
+            "the fake wake's waker panics, as scripted"
+        );
         Arc::new(FakeWaker(Arc::clone(&self.pipe)))
     }
 }
@@ -882,6 +898,15 @@ impl FakeChild {
         }
     }
 
+    /// Puts `bytes` on the child's channel to the host in one `put`, so
+    /// the host finds them all at once; `PeerGone` once the child exited.
+    pub(crate) fn send_burst(&self, bytes: &[u8]) -> Put {
+        match self.handles(|h| Arc::clone(&h.to_host)) {
+            Some(to_host) => lock(&to_host).put(bytes),
+            None => Put::PeerGone,
+        }
+    }
+
     /// Lets a child that ignored the ask and the terminate go on.
     pub(crate) fn release(&self) {
         self.process.release();
@@ -898,7 +923,10 @@ impl FakeChild {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(camera) = camera {
-            assert!(camera.join().is_ok(), "a fake child's camera thread panicked");
+            assert!(
+                camera.join().is_ok(),
+                "a fake child's camera thread panicked"
+            );
         }
     }
 }

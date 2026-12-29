@@ -246,9 +246,10 @@ fn make_not_dumpable() -> Outcome {
 /// code in the process, up to the hard one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn core_limit_to_zero() -> Outcome {
+    let limit = garim_capture::hardening::CORE_LIMIT;
     let zero = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
+        rlim_cur: limit,
+        rlim_max: limit,
     };
     // SAFETY: `zero` is a local that outlives the call, which only reads it.
     match unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero) } {
@@ -259,18 +260,10 @@ fn core_limit_to_zero() -> Outcome {
 
 /// The signals whose default action dumps core, which is what makes the
 /// system write a crash report (XNU's `SA_CORE` list, `bsd/sys/signalvar.h`).
+/// Their one home is `garim_capture::hardening` (D13), which a capture
+/// process checks against; the test below pins them to `libc`'s names.
 #[cfg(target_os = "macos")]
-const FATAL_SIGNALS: [libc::c_int; 9] = [
-    libc::SIGQUIT,
-    libc::SIGILL,
-    libc::SIGTRAP,
-    libc::SIGABRT,
-    libc::SIGEMT,
-    libc::SIGFPE,
-    libc::SIGBUS,
-    libc::SIGSEGV,
-    libc::SIGSYS,
-];
+const FATAL_SIGNALS: [libc::c_int; 9] = garim_capture::hardening::MACOS_FATAL_SIGNALS;
 
 /// The status a process ends with when one of [`FATAL_SIGNALS`] reached
 /// the handler (`EX_SOFTWARE` of `sysexits.h`). One fixed value rather than
@@ -278,7 +271,7 @@ const FATAL_SIGNALS: [libc::c_int; 9] = [
 /// parent asserts one constant, and it is not mistaken for a shell's
 /// 128 + n.
 #[cfg(target_os = "macos")]
-const FATAL_SIGNAL_STATUS: i32 = 70;
+const FATAL_SIGNAL_STATUS: i32 = garim_capture::hardening::MACOS_FATAL_SIGNAL_STATUS;
 
 /// What the handler writes to standard error before it ends the process.
 #[cfg(target_os = "macos")]
@@ -472,6 +465,24 @@ mod tests {
             assert_eq!(core_limit_to_zero(), Outcome::Done);
             let limit = libc::rlim_t::from(hardening::CORE_LIMIT);
             assert_eq!(core_limit(), (limit, limit));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let named = [
+                libc::SIGQUIT,
+                libc::SIGILL,
+                libc::SIGTRAP,
+                libc::SIGABRT,
+                libc::SIGEMT,
+                libc::SIGFPE,
+                libc::SIGBUS,
+                libc::SIGSEGV,
+                libc::SIGSYS,
+            ];
+            assert_eq!(FATAL_SIGNALS, named);
+            assert_eq!(hardening::MACOS_FATAL_SIGNALS, named);
+            // `EX_SOFTWARE` of `sysexits.h`; `libc` does not name it.
+            assert_eq!(FATAL_SIGNAL_STATUS, 70);
         }
     }
 

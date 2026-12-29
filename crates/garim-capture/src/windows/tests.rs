@@ -69,8 +69,8 @@ use super::sample::{test_seams as sample_seams, with_picture};
 use super::types::{Packing, SampleLayout, matrix_of, native_matrix, range_of, sample_layout};
 use super::{MediaFoundationCamera, OwnerStart, camera_diagnostics, open_with, start_owner};
 use crate::capture::{
-    ActiveFormat, CaptureRequest, Device, DeviceId, END_FINAL_BOUND, EndState, Ending, Ends,
-    Haste, How,
+    ActiveFormat, CaptureRequest, Device, DeviceId, END_FINAL_BOUND, EndState, Ending, Ends, Haste,
+    How,
 };
 use crate::choose::media_foundation::{NativeType, Plan, Subtype};
 use crate::convert::{ColourRange, Matrix, SourcePicture, SourcePlanes};
@@ -865,11 +865,13 @@ fn every_kind_is_kept_as_it_was_stored() {
         FormatNotOffered,
         Timeout,
         Other,
+        ProcessNotStarted,
     ] {
         // Exhaustive, so a new kind does not compile until it is listed
         // above.
         match kind {
-            Permission | NoCamera | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
+            Permission | NoCamera | NotFound | Busy | FormatNotOffered | Timeout | Other
+            | ProcessNotStarted => {}
         }
         let lost = Lost::default();
         assert_eq!(lost.set(0, kind), kind);
@@ -3309,7 +3311,10 @@ fn an_end_reports_a_release_as_ended() {
     assert_eq!(ending.state(start), EndState::Ending);
     closed_signal.send(Closed::Released).unwrap();
     assert_eq!(ending.state(start), EndState::Ended(How::ByItself));
-    assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::Ended(How::ByItself));
+    assert_eq!(
+        ending.state(start + END_FINAL_BOUND),
+        EndState::Ended(How::ByItself)
+    );
 }
 
 /// The ask does not receive, so a signal sent before `end` is still read.

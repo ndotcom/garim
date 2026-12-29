@@ -556,7 +556,10 @@ impl Counts {
         expect(dead_code, reason = "only the Windows reopen rules read it")
     )]
     pub(crate) fn now(&self) -> (u64, u64) {
-        (self.published.load(Ordering::SeqCst), self.failed.load(Ordering::SeqCst))
+        (
+            self.published.load(Ordering::SeqCst),
+            self.failed.load(Ordering::SeqCst),
+        )
     }
 
     /// A frame was handed over since the last error, timeout or reopen.
@@ -571,8 +574,16 @@ impl Counts {
     /// Moves the mark up to the frames handed over, never back: a plain
     /// store could put back a newer mark `Publisher::fail` stored
     /// meanwhile (as `macos/delegate.rs` `mark_at`).
+    #[cfg_attr(
+        not(any(windows, test, feature = "fake", feature = "helper")),
+        expect(
+            dead_code,
+            reason = "the Windows rules and the fake policy read it; a system's policy will"
+        )
+    )]
     pub(crate) fn mark_not_delivering(&self) {
-        self.mark.fetch_max(self.published.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.mark
+            .fetch_max(self.published.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 }
 
