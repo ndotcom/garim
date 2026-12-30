@@ -1,9 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The capture start's token: only an endpoint name of exactly the form
-//! the host makes is taken, before the entry touches a descriptor.
+//! the host makes is taken, before the entry touches a descriptor. And a
+//! panic in the entry's first steps ends with the panic's code.
 
-use crate::macos::enter::endpoint_name;
+use crate::macos::enter::{caught, endpoint_name};
 use crate::macos::rendezvous::{NAME_PREFIX, endpoint_name_of, is_endpoint_name};
+use crate::process::child::EXIT_PANICKED;
+
+/// A panic in a step before the camera thread is the panic's code (3),
+/// not the runtime's own exit; a step's value and its refusal's code pass
+/// through unchanged.
+#[test]
+fn a_panic_in_the_first_steps_is_the_panic_code() {
+    let panicked = caught(|| -> Result<(), u8> { panic!("a panic before the camera thread") });
+    assert_eq!(panicked, Err(EXIT_PANICKED));
+    assert_eq!(caught(|| Ok::<_, u8>(7)), Ok(7));
+    assert_eq!(caught(|| Err::<(), _>(2)), Err(2));
+}
 
 /// A name of the host's form, through the host's own maker.
 fn a_real_name() -> String {

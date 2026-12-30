@@ -15,8 +15,8 @@ use std::num::{NonZeroU8, NonZeroU32};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ use crate::capture::{
 };
 use crate::capture_process::{self, Hardening};
 use crate::convert::{ColourRange, Plane, SourcePicture, SourcePlanes};
-use crate::handoff::FrameReceiver;
+use crate::handoff::{self, FrameReceiver, Publisher, TimeoutHook};
 use crate::macos::backend::{self, MacBackend, PolicyMaker, START_PATIENCE};
 use crate::macos::enter::{self, CAMERA_THREAD};
 use crate::macos::hardened;
@@ -40,10 +40,11 @@ use crate::macos::rendezvous::{
     join,
 };
 use crate::macos::spawn::{self, ChildProcess, SpawnPlan};
-use crate::process::child::{EXIT_CHANNEL_ENDED, EXIT_REFUSED};
+use crate::process::child::{EXIT_CHANNEL_ENDED, EXIT_REFUSED, StateSink};
 use crate::process::fake::{FakeBackend, FakeClock, FakeSystem};
 use crate::process::host::ProcessCapture;
 use crate::process::reader::ask_to_open;
+use crate::process::records::ChildState;
 use crate::process::ring::init;
 use crate::process::seams::{Backend, Exited, PeerGone, Put, Receiver, Sender, Wake};
 
@@ -386,6 +387,12 @@ pub const OPEN_FAILED: &str = "host: the open failed otherwise";
 pub const FRAMES_CROSSED: &str = "host: the frames crossed whole and in time";
 /// A frame the host took was not the fake's picture, or none came.
 pub const FRAMES_WRONG: &str = "host: the frames did not cross";
+/// The first thing the host's receiver gave that was not a timeout was
+/// `Busy`: the child's report of an interruption crossed and the host's
+/// reader published it.
+pub const INTERRUPTED_BUSY: &str = "host: the interruption is busy in the mailbox";
+/// A frame, another error, or nothing at all came in the place of `Busy`.
+pub const INTERRUPTION_WRONG: &str = "host: the interruption did not cross";
 /// The backend's start alone returned a child.
 pub const STARTED: &str = "host: started";
 /// An ending's state: under way.
@@ -554,11 +561,19 @@ pub fn still_there(pid: i32) -> bool {
 /// - `gated`: the camera's open never returns.
 /// - `panic-early`: the camera thread panics before it serves.
 /// - `real`: the real system, through the product's entry.
+/// - `interrupted`: no picture is delivered, and the camera's receivers
+///   are of the role's own hand-off, whose timeout hook reports
+///   `InterruptedBegan` through the child side's state sink the first
+///   time it runs and is a plain timeout always: so the report is made on
+///   the camera thread, inside the neutral loop's wait, after that thread
+///   sent `Opened`. The hook sends one small record into a pipe nobody
+///   else writes to then; a failed send ends the child through the sink,
+///   as it would anywhere.
 /// - `hardened`: none of the above (a word for the starter's clarity).
 ///
 /// The camera is wrapped so that an open off the camera thread fails. One
 /// thread exists before the entry takes its ends, `helper-pictures`, which
-/// waits on a condition and opens nothing. A failure of the role itself
+/// waits on a condition and opens nothing (none under `interrupted`). A failure of the role itself
 /// before the entry ends it with [`ROLE_BROKE`]. Ends by `exit_now`, never
 /// by returning.
 pub fn capture_child(args: &[String], _out: &mut dyn Write) -> ExitCode {
@@ -584,17 +599,22 @@ pub fn capture_child(args: &[String], _out: &mut dyn Write) -> ExitCode {
     } else {
         FakeSystem::new()
     };
-    let delivering = system.clone();
-    let delivery = thread::Builder::new()
-        .name(String::from("helper-pictures"))
-        .spawn(move || deliver_pictures(&delivering));
-    if delivery.is_err() {
-        spawn::exit_now(ROLE_BROKE)
+    let interrupted = has("interrupted");
+    if !interrupted {
+        let delivering = system.clone();
+        let delivery = thread::Builder::new()
+            .name(String::from("helper-pictures"))
+            .spawn(move || deliver_pictures(&delivering));
+        if delivery.is_err() {
+            spawn::exit_now(ROLE_BROKE)
+        }
     }
     let panic_early = has("panic-early");
-    let checked = move |_| OnCameraThread {
+    let checked = move |states: StateSink| OnCameraThread {
         inner: system,
         role,
+        interrupted: interrupted.then_some(states),
+        kept: Mutex::new(Vec::new()),
     };
     enter::enter_with(checked, token, hardening, move || {
         if panic_early {
@@ -626,6 +646,29 @@ fn stated_hardening(has: &dyn Fn(&str) -> bool) -> Hardening {
 struct OnCameraThread<C: Capture> {
     inner: C,
     role: thread::ThreadId,
+    /// Under `interrupted`: the sink the receivers' hook reports to.
+    interrupted: Option<StateSink>,
+    /// The publishers of the role's own hand-offs, never published to:
+    /// kept while the wrapper lives, since a dropped one fails its
+    /// receivers.
+    kept: Mutex<Vec<Publisher>>,
+}
+
+/// Receivers of a hand-off of the role's own for `request`, whose hook
+/// reports `InterruptedBegan` to `states` once and is a plain timeout.
+fn reporting_hand_off(
+    states: &StateSink,
+    request: CaptureRequest,
+) -> Result<(Publisher, Vec<FrameReceiver>), StageError> {
+    let states = states.clone();
+    let reported = AtomicBool::new(false);
+    let hook: TimeoutHook = Arc::new(move || {
+        if !reported.swap(true, Ordering::SeqCst) {
+            states.report(ChildState::InterruptedBegan);
+        }
+        None
+    });
+    handoff::hand_off(request.output_size, request.consumers, Some(hook))
 }
 
 impl<C: Capture> OnCameraThread<C> {
@@ -658,7 +701,17 @@ impl<C: Capture> Capture for OnCameraThread<C> {
         if !self.on_the_camera_thread() {
             return Err(StageError::capture(CaptureErrorKind::Other));
         }
-        self.inner.open(device, request)
+        let (camera, receivers) = self.inner.open(device, request)?;
+        let Some(states) = &self.interrupted else {
+            return Ok((camera, receivers));
+        };
+        drop(receivers);
+        let (publisher, own) = reporting_hand_off(states, request)?;
+        self.kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(publisher);
+        Ok((camera, own))
     }
 
     fn access_status(&self) -> Access {
@@ -745,6 +798,9 @@ struct HostArgs {
     step: bool,
     impatient: bool,
     gated: bool,
+    /// Under `host:interrupted`: waits for `Busy` in place of the
+    /// pictures, and prints the child's status after the end.
+    interrupted: bool,
 }
 
 /// `<child exe> [host:…]… <child role> [child word…]`: the host's own
@@ -777,13 +833,14 @@ fn host_args(args: &[String]) -> Result<HostArgs, Failed> {
         hold: has("host:hold"),
         step: has("host:step"),
         impatient: has("host:impatient"),
+        interrupted: has("host:interrupted"),
         gated: words.iter().any(|w| *w == "gated"),
     })
 }
 
 /// `macos-process-host <child exe> [host:step | host:impatient |
-/// host:hold | host:stop-after-start | host:ask-after-start | host:joined]
-/// <child role> [child word…]`: a
+/// host:hold | host:stop-after-start | host:ask-after-start | host:joined
+/// | host:interrupted] <child role> [child word…]`: a
 /// `ProcessCapture` over the real backend, on a fake clock that moves 1 ms
 /// on every read (and [`LARGE_STEP`] more under `host:step`). By default
 /// it opens, takes the frames, ends the camera and prints its ending's
@@ -793,7 +850,11 @@ fn host_args(args: &[String]) -> Result<HostArgs, Failed> {
 /// same; `host:ask-after-start` also sends the request to open. `host:impatient` meets with no patience.
 /// `host:joined` passes the endpoint's name as the product does, in one
 /// argument after `capture_process::ARGUMENT`, and gives the child the
-/// word `joined`. It prints the child's
+/// word `joined`. `host:interrupted` (for a child given the word
+/// `interrupted`) takes, in place of the frames, the first thing that is
+/// not a timeout, which must be `Busy` ([`INTERRUPTED_BUSY`], else
+/// [`INTERRUPTION_WRONG`]), and after the three end lines prints the
+/// child's status. It prints the child's
 /// pid, and where the open failed, the child's status.
 pub fn process_host(args: &[String], out: &mut dyn Write) -> ExitCode {
     let outcome = host_process(args, out);
@@ -829,7 +890,7 @@ fn host_process(args: &[String], out: &mut dyn Write) -> Result<(), Failed> {
     if asked.hold {
         return open_and_hold(capture, asked.gated, out);
     }
-    open_stream_and_end(capture, out)
+    open_stream_and_end(capture, asked.interrupted, out)
 }
 
 /// The child's pid line, once the backend has spawned it.
@@ -898,12 +959,34 @@ fn take_the_pictures(receiver: &mut FrameReceiver) -> &'static str {
     FRAMES_WRONG
 }
 
+/// Whether the first thing `receiver` gives that is not a timeout is an
+/// error of kind `Busy`; at most [`FRAME_WAITS`] silences are waited out.
+fn take_the_interruption(receiver: &mut FrameReceiver) -> &'static str {
+    let mut silences = 0;
+    while silences < FRAME_WAITS {
+        match receiver.next_frame(LONG) {
+            Err(error) if error.stage == Stage::Capture(CaptureErrorKind::Timeout) => {
+                silences += 1;
+            }
+            Err(error) if error.stage == Stage::Capture(CaptureErrorKind::Busy) => {
+                return INTERRUPTED_BUSY;
+            }
+            Ok(_) | Err(_) => return INTERRUPTION_WRONG,
+        }
+    }
+    INTERRUPTION_WRONG
+}
+
 /// Opens with the reader's turns on a thread of this role, so that the
 /// thread's end can be joined before the ending is asked; then waits for
 /// the child to be reapable (without reaping it), so that every state
-/// printed is decided by what happened, not by timing.
+/// printed is decided by what happened, not by timing. With `interrupted`
+/// it takes the interruption in place of the pictures and, after the end
+/// lines, prints the child's status: an ending that ended has reaped the
+/// child (its owner's look at whether it exited is the reap).
 fn open_stream_and_end<B: Backend, L: Capture + Send + Sync + 'static>(
     capture: ProcessCapture<B, L>,
+    interrupted: bool,
     out: &mut dyn Write,
 ) -> Result<(), Failed> {
     let size = frame_size()?;
@@ -922,7 +1005,12 @@ fn open_stream_and_end<B: Backend, L: Capture + Send + Sync + 'static>(
         .name(String::from("helper-reader"))
         .spawn(move || while reader.turn() {})?;
     let receiver = receivers.first_mut().ok_or(Failed)?;
-    say(out, take_the_pictures(receiver));
+    let took = if interrupted {
+        take_the_interruption(receiver)
+    } else {
+        take_the_pictures(receiver)
+    };
+    say(out, took);
     let pid = say_pid(out)?;
     let start = Instant::now();
     let mut ending = Box::new(camera).end(Haste::Ordinary, start);
@@ -932,6 +1020,9 @@ fn open_stream_and_end<B: Backend, L: Capture + Send + Sync + 'static>(
     }
     for at in [start, start + END_ASK_BOUND, start + END_FINAL_BOUND] {
         say(out, end_line(ending.state(at)));
+    }
+    if interrupted {
+        say(out, status_line(spawn::wait_status_of(pid, LONG)));
     }
     Ok(())
 }

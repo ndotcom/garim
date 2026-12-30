@@ -239,31 +239,65 @@ fn item_lines<'a>(text: &'a str, head: &str) -> Vec<&'a str> {
     lines[start..=start + length].to_vec()
 }
 
-/// The entry's refusals come in their pinned order, each before what the
-/// next step touches: the hardening is read before the token, the token
-/// before the inherited descriptors, those before the camera thread, and
-/// that before the run loop.
-#[test]
-fn the_entry_checks_in_its_order() {
-    let text = source(Path::new("enter.rs"));
-    let body: Vec<&str> = item_lines(&text, "pub(crate) fn enter_with")
+/// The code lines of the item beginning `head` ([`item_lines`]), trimmed,
+/// with comment lines left out.
+fn code_of<'a>(text: &'a str, head: &str) -> Vec<&'a str> {
+    item_lines(text, head)
         .into_iter()
         .map(str::trim)
         .filter(|line| !line.starts_with("//"))
-        .collect();
-    let first = |needle: &str| body.iter().position(|line| line.contains(needle));
-    let order = [
-        "process_is_hardened(",
-        "endpoint_name(",
-        "from_inherited(",
-        "Builder::new(",
-        "serve_main_thread_until(",
-    ]
-    .map(|needle| (needle, first(needle)));
+        .collect()
+}
+
+/// Each of `needles` is on a line of `body`, the first of each in the
+/// order given.
+fn in_order(body: &[&str], item: &str, needles: [&str; 3]) {
+    let order = needles.map(|needle| (needle, body.iter().position(|l| l.contains(needle))));
     for (needle, at) in order {
-        assert!(at.is_some(), "{needle} not in `enter_with`: {body:#?}");
+        assert!(at.is_some(), "{needle} not in `{item}`: {body:#?}");
     }
     assert!(order.is_sorted_by_key(|(_, at)| *at), "{order:?}");
+}
+
+/// The entry's refusals come in their pinned order, each before what the
+/// next step touches: inside the first steps the hardening is read before
+/// the token and the token before the inherited descriptors; the entry
+/// runs those steps first, under the catch, then the camera thread, then
+/// the run loop, and makes none of the checks itself. The first steps
+/// make no thread (the take needs that none of the mode exists yet), and
+/// the entry is their one caller.
+#[test]
+fn the_entry_checks_in_its_order() {
+    const CHECKS: [&str; 3] = ["process_is_hardened(", "endpoint_name(", "from_inherited("];
+    let text = source(Path::new("enter.rs"));
+    let steps = code_of(&text, "fn first_steps(");
+    in_order(&steps, "first_steps", CHECKS);
+    for thread in ["Builder::new(", "spawn("] {
+        assert!(
+            !steps.iter().any(|line| line.contains(thread)),
+            "{thread} in `first_steps`: {steps:#?}"
+        );
+    }
+    let entry = code_of(&text, "pub(crate) fn enter_with");
+    let entry_order = [
+        "caught(|| first_steps(",
+        "Builder::new(",
+        "serve_main_thread_until(",
+    ];
+    in_order(&entry, "enter_with", entry_order);
+    for check in CHECKS {
+        assert!(
+            !entry.iter().any(|line| line.contains(check)),
+            "{check} in `enter_with`: {entry:#?}"
+        );
+    }
+    let calls: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//") && !line.starts_with("fn first_steps("))
+        .filter(|line| names(line, "first_steps("))
+        .collect();
+    assert_eq!(calls.len(), 1, "{calls:?}");
 }
 
 /// The product's entry serves the child's camera system, whose cameras
