@@ -728,8 +728,8 @@ impl Pipeline {
     /// returned (a detection, a landmark run, a model's session being
     /// built; or the segmenter's build or run) is left detached (logged)
     /// and exits when the step returns, without handing anything over. The
-    /// matte store is
-    /// cleared last, so a matte thread left behind stores nothing.
+    /// matte store is cleared last, so a matte thread left behind stores
+    /// nothing.
     pub fn stop(mut self) {
         self.shut_down();
     }
@@ -776,7 +776,7 @@ impl Pipeline {
         }
         // Never waited for: the stop unparked it long before, so it has
         // usually ended; one inside a preparation ends by itself, finds the
-        // slot closed or not wanted, and drops its result. When the matte
+        // preparation's slot closed or not wanted, and drops its result. When the matte
         // thread hangs (so it never closed the slot) and the inference thread
         // has not ended by this stop's deadline, whether it hangs or is
         // merely late (so "wanted" is still set), its put is accepted and
@@ -1859,7 +1859,9 @@ pub(crate) mod tests {
     /// The stop wakes the output thread out of its wait for a pair: no
     /// frame is delivered and the output limit is a minute, so between the
     /// neutral frames of capture-timeout pairs the output thread sits in
-    /// `take`, and once the slot is closed no put wakes it. The stop comes
+    /// `take`, and once the slot is closed no put wakes it. A neutral frame
+    /// is never held, so after one that `take` waits up to the output
+    /// limit, not the shorter refresh of a held frame. The stop comes
     /// after the start frame and one more send, so the thread has been
     /// through its loop. It can pass on a `close` that does not notify
     /// only when the stop lands between that send and the thread's next

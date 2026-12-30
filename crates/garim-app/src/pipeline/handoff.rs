@@ -344,7 +344,9 @@ mod tests {
             assert!(!state.shelf.iter().flatten().any(holds_a_pose));
         }
         assert!(slot.take(Duration::ZERO, &stop).is_none());
-        assert!(!slot.put(pair(posed())).displaced);
+        let returned = slot.put(pair(posed()));
+        assert!(!returned.displaced);
+        assert!(!holds_a_pose(&returned.plan));
         assert!(slot.take(Duration::ZERO, &stop).is_none());
         // A closed put that took a spare and dropped the pair's plan would
         // leave one.
@@ -365,7 +367,9 @@ mod tests {
         assert_eq!(lock(&slot.state).shelf.iter().flatten().count(), 0);
         slot.close();
         let text = crate::test_log::captured(|| {
-            slot.put(pair(CoverPlan::new()));
+            let returned = slot.put(pair(posed()));
+            assert!(!returned.displaced);
+            assert!(!holds_a_pose(&returned.plan));
         });
         assert!(!text.contains("no spare cover plan"), "{text}");
     }
