@@ -603,11 +603,29 @@ fn a_failed_look_up_listing_leaves_the_device_listed() {
 }
 
 #[test]
-fn a_listing_that_shows_the_device_again_clears_gone() {
+fn once_a_listing_missed_the_device_no_further_listing_is_asked() {
     let mut rig = rig(WhenGone::OpenDefault);
-    rig.listing(&[]);
-    assert!(rig.policy.known_gone());
-    rig.listing(&["camera-z", "camera-a"]);
+    assert_eq!(rig.silent(), None);
+    assert!(rig.policy.wants_listing_check(rig.now()));
+    rig.listing(&["camera-z"]);
+    rig.advance(QUERY_INTERVAL_MS * 3);
+    assert_eq!(rig.silent(), Some(CaptureErrorKind::NotFound));
+    assert!(!rig.policy.wants_listing_check(rig.now()));
+    // Gone clears only through a request that acts and a child that opens.
+    assert_eq!(rig.request(ReopenCause::Device), Asked::Act);
+    let now = rig.now();
+    rig.publisher
+        .fail(StageError::capture(CaptureErrorKind::Timeout));
+    rig.policy.acted(now);
+    rig.opened_on(&id());
+    assert!(!rig.policy.known_gone());
+    assert_eq!(rig.silent(), None);
+}
+
+#[test]
+fn a_disconnected_state_does_not_make_the_device_gone() {
+    let mut rig = rig(WhenGone::OpenDefault);
+    assert_eq!(rig.state(ChildState::Disconnected), Asked::Nothing);
     assert!(!rig.policy.known_gone());
     assert_eq!(rig.silent(), None);
 }
@@ -622,10 +640,10 @@ fn a_listing_of_other_ids_leaves_it_gone() {
     let mut moved = self::rig(WhenGone::OpenDefault);
     moved.act();
     moved.opened_on(&DeviceId(String::from("camera-b")));
-    moved.listing(&["camera-a"]);
-    assert!(moved.policy.known_gone());
     moved.listing(&["camera-b"]);
     assert!(!moved.policy.known_gone());
+    moved.listing(&["camera-a"]);
+    assert!(moved.policy.known_gone());
 }
 
 #[test]
@@ -635,9 +653,7 @@ fn a_failed_listing_changes_nothing() {
     let now = rig.now();
     rig.policy.listing_checked(&failed, now);
     assert!(!rig.policy.known_gone());
-    rig.listing(&[]);
-    rig.policy.listing_checked(&failed, now);
-    assert!(rig.policy.known_gone());
+    assert_eq!(rig.silent(), None);
 }
 
 #[test]
