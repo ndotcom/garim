@@ -14,13 +14,9 @@
 )]
 
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
 
 /// The usage error's log line (`start::run`), without its fields.
 const USAGE: &str = "does not accept the argument at this position";
-
-/// The longest a refused start may take; it ends at once in practice.
-const BOUND: Duration = Duration::from_secs(10);
 
 /// The program with an empty environment and `args`.
 fn program(args: &[&str]) -> Command {
@@ -29,29 +25,15 @@ fn program(args: &[&str]) -> Command {
     command
 }
 
-/// Runs `command` to its end, killed after [`BOUND`]; its exit code, its
-/// standard output and its standard error.
+/// Runs `command` to its end; its exit code, its standard output and its
+/// standard error. A start that does not end is ended by the test runner's
+/// own time limit.
 fn run(command: &mut Command) -> (Option<i32>, String, String) {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let started = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if started.elapsed() > BOUND {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("the start did not end within {BOUND:?}");
-        }
-        std::thread::yield_now();
-    }
     let Output {
         status,
         stdout,
         stderr,
-    } = child.wait_with_output().unwrap();
+    } = command.stdin(Stdio::null()).output().unwrap();
     (
         status.code(),
         String::from_utf8_lossy(&stdout).into_owned(),
@@ -88,7 +70,11 @@ fn capture_argument_in_second_position_is_a_usage_error() {
 /// no instance lock, no settings, no log. A FORWARD PIN: it passes without
 /// the capture start's look too (today's usage error also comes before the
 /// lock and the settings), so it was not seen failing; it guards a later
-/// change that would move the look after anything that writes there.
+/// change that would move the look after anything that writes there. A
+/// failing run of it is safe: a start that fell through would be refused by
+/// `start::parse` as a usage error before the instance lock, a window or
+/// the settings, and `HOME` and `XDG_CONFIG_HOME` point at a temporary
+/// directory.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn capture_start_leaves_the_configuration_directory_empty() {

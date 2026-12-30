@@ -484,6 +484,14 @@ mod tests {
         for ending in ["\n", "\r\n"] {
             let text = with_ending(include_str!("main.rs"), ending);
             let lines: Vec<&str> = text.lines().collect();
+            // Exactly one `main` outside the tests module: a decoy placed
+            // first would otherwise be the one every pin of `main` reads.
+            let mains = lines
+                .iter()
+                .take_while(|line| line.trim() != "#[cfg(test)]")
+                .filter(|line| line.starts_with("fn main("))
+                .count();
+            assert_eq!(mains, 1, "{ending:?}: lines beginning `fn main(`");
             let start = lines
                 .iter()
                 .position(|l| l.starts_with("fn main()"))

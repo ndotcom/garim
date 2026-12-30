@@ -26,7 +26,8 @@ mod sys;
 mod tests;
 
 /// Becomes the capture process with `token` (the text after the argument's
-/// prefix) and never returns; every refusal ends the process with 2.
+/// prefix) and never returns; every refusal ends the process with 2 (the
+/// other codes: `process::child`).
 pub(crate) fn enter_capture_process(token: &str, hardened: bool) -> ! {
     enter::enter(std::ffi::OsStr::new(token), hardened)
 }
