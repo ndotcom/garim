@@ -2973,9 +2973,10 @@ mod tests {
     ];
 
     /// Facts that reach each recovery row, on `base`'s names: the five
-    /// failed starts (the capture process's on the stopped row), a live loop on an unavailable camera and on one that
-    /// gives no usable picture, and the chosen camera not found, after a
-    /// failed start and under a live loop.
+    /// failed starts (the capture process's on the stopped row), a live
+    /// loop on an unavailable camera and on one that gives no usable
+    /// picture, and the chosen camera not found, after a failed start and
+    /// under a live loop.
     fn recovery_facts(base: &Facts) -> Vec<Facts> {
         let names = |facts: Facts| names_of(base, facts);
         let mut all: Vec<Facts> = FAILURES.map(failed_start).into_iter().map(names).collect();
@@ -3304,6 +3305,36 @@ mod tests {
             );
             assert_eq!(shown.action, None, "{input:?}");
         }
+    }
+
+    /// The keeper's facts cannot set both; facts made by hand that do keep
+    /// the detector's sentence.
+    #[test]
+    fn the_detector_s_strip_wins_over_the_not_started_one() {
+        let both = Facts {
+            stopped_on_detector: true,
+            ..failed_start(StartFailure::CaptureProcess)
+        };
+        let shown = view(&both);
+        assert_eq!(shown.row, Row::Stopped);
+        let named = nothing(Some("state-strip-stopped-cannot-cover"));
+        assert_eq!(shown.picture, named);
+    }
+
+    /// What the app may still be showing matters more than why the start
+    /// failed: the bare last frame's row and sentence stand, with 다시 시도.
+    #[test]
+    fn a_bare_last_frame_outranks_the_not_started_strip() {
+        let input = Facts {
+            published: Some(AS_IS),
+            ..failed_start(StartFailure::CaptureProcess)
+        };
+        assert_eq!(input.readers, Readers::Reading);
+        let shown = view(&input);
+        assert_eq!(shown.row, Row::BareFaceLastSent);
+        let warning = nothing(Some("state-strip-as-is-last-sent"));
+        assert_eq!(shown.picture, warning);
+        assert_eq!(shown.action, Some(Action::TryAgain));
     }
 
     #[test]
@@ -6087,7 +6118,7 @@ mod tests {
         }
     }
 
-    /// The recovery facts are four failed starts with no loop, two live
+    /// The recovery facts are five failed starts with no loop, two live
     /// loops on an unavailable camera (busy, and no usable picture), none
     /// of which can reopen, and the chosen camera not found with
     /// and without a loop: 다시 시도 is offered on the failed starts except
@@ -7100,11 +7131,12 @@ mod tests {
             Some(FAILURES[1]),
             Some(FAILURES[2]),
             Some(FAILURES[3]),
+            Some(FAILURES[4]),
         ];
         // (`camera_unavailable`, `camera_silent`): the second only with the
         // first, as `window::pass::facts` sets them.
         let camera = [(false, false), (true, false), (true, true)];
-        let count = 3 * 5 * 5 * 5 * 3 * 4 * 3 * 2 * 2 * 5 * 3 * 4 * 2 * 2;
+        let count = 3 * 5 * 5 * 5 * 3 * 4 * 3 * 2 * 2 * 6 * 3 * 4 * 2 * 2;
         (0..count).map(move |mut i| {
             let session = pick(&sessions, &mut i);
             let (can_reopen, reopening) = pick(&REOPEN_FACTS, &mut i);
@@ -7285,7 +7317,7 @@ mod tests {
             assert_running_camera_row_is_reached(&f, row);
             count += 1;
         }
-        assert_eq!(count, 3 * 4 * 2 * 540_000);
+        assert_eq!(count, 3 * 4 * 2 * 648_000);
     }
 
     /// The strip of a camera that gives no usable picture shows exactly on

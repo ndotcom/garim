@@ -1862,6 +1862,12 @@ mod tests {
         views
     }
 
+    /// A failure label for one of [`try_again_views`]: its row and its
+    /// strip's id, since two of them share the stopped row.
+    fn case_of(view: &StateView) -> String {
+        format!("{:?} {:?}", view.row, view.strip().map(|strip| strip.id()))
+    }
+
     fn try_again_label(strings: &Strings) -> String {
         strings.label(Action::TryAgain.label_id())
     }
@@ -1908,7 +1914,7 @@ mod tests {
     fn the_try_again_button_is_drawn_in_the_strip_with_its_name() {
         let strings = english();
         for view in try_again_views() {
-            let case = format!("{:?}", view.row);
+            let case = case_of(&view);
             let (tree, _) = draw(&themed(), Vec::new(), &pass(&view, None, true), &strings);
             let (_, node) = try_again_node(&tree, &strings).expect("no button");
             assert_eq!(node.role(), Role::Button, "{case}");
@@ -1932,8 +1938,9 @@ mod tests {
             let (tree, _) = draw(&themed(), Vec::new(), &pass(&view, None, true), &strings);
             let (id, _) = try_again_node(&tree, &strings).expect("no button");
             let image = image(&tree);
-            assert!(!image.labelled_by().contains(&id), "{:?}", view.row);
-            assert_eq!(image.labelled_by().len(), 2, "{:?}", view.row);
+            let case = case_of(&view);
+            assert!(!image.labelled_by().contains(&id), "{case}");
+            assert_eq!(image.labelled_by().len(), 2, "{case}");
         }
     }
 
@@ -1970,7 +1977,7 @@ mod tests {
         }
     }
 
-    /// The six strips with the button, in the pseudo-locale (the longest
+    /// The seven strips with the button, in the pseudo-locale (the longest
     /// label) worded for each system: the sentence and the label are whole,
     /// the label on one row, both inside the strip, apart by `space::X2`.
     #[test]
@@ -1980,7 +1987,7 @@ mod tests {
             let strings = Strings::for_system(Locale::Pseudo, system);
             let label = try_again_label(&strings);
             for view in try_again_views() {
-                let case = format!("{system:?} {:?}", view.row);
+                let case = format!("{system:?} {}", case_of(&view));
                 let (tree, _) = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings);
                 strip_fits(&tree, &view, &strings, &case);
                 let galley = one_galley(&tree, &label, &case);
@@ -2003,7 +2010,7 @@ mod tests {
             let strings = Strings::for_system(Locale::Pseudo, system);
             let mut tallest: Option<(Rect, Rect, String)> = None;
             for view in try_again_views() {
-                let case = format!("{system:?} {:?}", view.row);
+                let case = format!("{system:?} {}", case_of(&view));
                 let (tree, _) = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings);
                 let fill = strip_fill(&tree).expect("no strip");
                 let badge = bounds(tree.of_role(Role::Status).expect("no badge node"));
@@ -2014,7 +2021,7 @@ mod tests {
                     tallest = Some((fill, badge, case));
                 }
             }
-            let (fill, badge, case) = tallest.expect("six strips");
+            let (fill, badge, case) = tallest.expect("seven strips");
             // More than one row, so the button made the text wrap here.
             assert!(
                 fill.height() > size::BUTTON_SMALL + 2.0 * space::X3,

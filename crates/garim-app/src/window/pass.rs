@@ -2672,9 +2672,11 @@ mod tests {
                 }
                 CaptureErrorKind::Permission => (Row::CameraPermissionOff, None),
                 // The policy's row for the neutral frame, which has no strip.
-                // `ProcessNotStarted` is not in the camera row's list: its row
-                // and words are decided with the lane's switch to a capture
-                // process (ADR-0032).
+                // `ProcessNotStarted` is made only by a start's first open and
+                // is never published to a running loop (ADR-0032). Should it
+                // ever stand, this row has no strip and no button and the
+                // silent-run row never replaces it, so it would be silent with
+                // no end: the pin shows that state, it does not bless it.
                 CaptureErrorKind::Timeout | CaptureErrorKind::ProcessNotStarted => {
                     (Row::Preparing, None)
                 }
@@ -2724,8 +2726,10 @@ mod tests {
     /// open, ADR-0032); the list that reads "camera unavailable" names
     /// what a camera itself reports, and it is left out of it on purpose:
     /// standing on a running loop it reads neither unavailable nor silent.
-    /// Its row and words are decided with the lane's switch to a capture
-    /// process (ADR-0032).
+    /// It is made only by a start's first open and is never published to a
+    /// running loop; should it ever stand, its row has no strip and no
+    /// button and the silent-run row never replaces it, so it would be
+    /// silent with no end: the pin shows that state, it does not bless it.
     #[test]
     fn a_process_not_started_is_not_read_as_camera_unavailable() {
         let view = standing(CaptureErrorKind::ProcessNotStarted);
@@ -3120,7 +3124,7 @@ mod tests {
     /// Written out again rather than computed, so a wrong arm disagrees.
     #[test]
     fn start_failure_of_table() {
-        use StartFailure::{CameraFormat, CameraUnavailable, Detector, NoCamera};
+        use StartFailure::{CameraFormat, CameraUnavailable, CaptureProcess, Detector, NoCamera};
         let table = [
             (Stage::Capture(CaptureErrorKind::Permission), None),
             (Stage::Capture(CaptureErrorKind::NoCamera), Some(NoCamera)),
@@ -3138,6 +3142,10 @@ mod tests {
             ),
             (Stage::Capture(CaptureErrorKind::Timeout), None),
             (Stage::Capture(CaptureErrorKind::Other), None),
+            (
+                Stage::Capture(CaptureErrorKind::ProcessNotStarted),
+                Some(CaptureProcess),
+            ),
             (Stage::Detect, Some(Detector)),
             (Stage::Track, None),
             (Stage::Segment, None),

@@ -117,6 +117,8 @@ state-strip-not-covering-not-sent = Le style de couverture est « Désactivé 
 state-strip-stopped = Garim n’envoie pas de vidéo
 # draft (detector given up): not yet confirmed by the maintainer
 state-strip-stopped-cannot-cover = Impossible de couvrir les visages, la caméra a donc été éteinte
+# draft (capture process): not yet confirmed by the maintainer
+state-strip-stopped-not-started = Garim n’a pas pu se préparer à ouvrir la caméra. Réessayez, ou quittez Garim et rouvrez-le
 # draft (M6): not yet confirmed by the maintainer
 state-strip-cannot-cover = Impossible de démarrer la couverture des visages, une image vide est donc envoyée
 # draft (M6): not yet confirmed by the maintainer

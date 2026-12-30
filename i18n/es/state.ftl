@@ -117,6 +117,8 @@ state-strip-not-covering-not-sent = La forma de cubrir es “Ninguna”. Las car
 state-strip-stopped = Garim no está enviando ninguna imagen
 # draft (detector given up): not yet confirmed by the maintainer
 state-strip-stopped-cannot-cover = No se pudieron cubrir las caras, así que Garim apagó la cámara
+# draft (capture process): not yet confirmed by the maintainer
+state-strip-stopped-not-started = Garim no pudo prepararse para abrir la cámara. Vuelva a intentarlo, o salga de Garim y vuelva a abrirlo
 # draft (M6): not yet confirmed by the maintainer
 state-strip-cannot-cover = No se pudo empezar a cubrir caras, así que se envía una imagen vacía
 # draft (M6): not yet confirmed by the maintainer

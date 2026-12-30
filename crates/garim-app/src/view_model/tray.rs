@@ -732,6 +732,7 @@ mod tests {
             StartFailure::CameraUnavailable,
             StartFailure::CameraFormat,
             StartFailure::Detector,
+            StartFailure::CaptureProcess,
         ] {
             let input = Facts {
                 start_failed: true,
@@ -752,6 +753,7 @@ mod tests {
             StartFailure::CameraUnavailable,
             StartFailure::CameraFormat,
             StartFailure::Detector,
+            StartFailure::CaptureProcess,
         ] {
             let input = Facts {
                 published: Some(AS_IS),

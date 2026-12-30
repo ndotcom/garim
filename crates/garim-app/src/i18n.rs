@@ -1949,6 +1949,41 @@ mod tests {
         }
     }
 
+    /// The stopped row's sentence after a start in which the capture
+    /// process could not start, as written: a draft in English and Korean
+    /// with its mark directly above it, read with either line ending, and
+    /// marked a draft in every other language's file too.
+    #[test]
+    fn the_not_started_strip_is_the_draft_given() {
+        const ID: &str = "state-strip-stopped-not-started";
+        const MARK: &str = "# draft (capture process): not yet confirmed by the maintainer";
+        assert!(STATE_IDS.contains(&ID));
+        assert_eq!(
+            Strings::new(Locale::En).label(ID),
+            "Garim couldn't get ready to open the camera. Try again, or quit Garim and open it again"
+        );
+        assert_eq!(
+            Strings::new(Locale::Ko).label(ID),
+            "가림이 카메라를 열 준비를 하지 못했어요. 다시 시도하거나, 가림을 종료한 뒤 다시 열어 주세요"
+        );
+        for ending in ["\n", "\r\n"] {
+            for (tag, source) in [("en", EN_STATE), ("ko", KO_STATE)] {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                let lines: Vec<&str> = text.lines().collect();
+                let at = lines.iter().position(|line| scanned_id(line) == Some(ID));
+                let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                assert_eq!(mark, Some(MARK), "{tag} {ending:?}");
+            }
+        }
+        for locale in Locale::SHIPPED {
+            if matches!(locale, Locale::En | Locale::Ko) {
+                continue;
+            }
+            let text = locale.files()[0].replace("\r\n", "\n");
+            assert!(marked_draft(&text, ID), "{locale:?}");
+        }
+    }
+
     /// As the sibling's: the sentence names the way by the labels the
     /// window shows, in both languages.
     #[test]
