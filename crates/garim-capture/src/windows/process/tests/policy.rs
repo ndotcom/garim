@@ -426,3 +426,43 @@ fn a_state_from_the_child_does_nothing() {
     );
     assert!(!rig.policy.wants_reopen());
 }
+
+/// The kinds a child can report: every kind the records' failure table
+/// decodes to (`process/records.rs`, `FAILURE_CODES`; a code outside it
+/// reads as `Other`).
+const CHILD_KINDS: [CaptureErrorKind; 7] = [
+    CaptureErrorKind::Permission,
+    CaptureErrorKind::NoCamera,
+    CaptureErrorKind::NotFound,
+    CaptureErrorKind::Busy,
+    CaptureErrorKind::FormatNotOffered,
+    CaptureErrorKind::Timeout,
+    CaptureErrorKind::Other,
+];
+
+#[test]
+fn the_windows_policy_never_gives_process_not_started() {
+    // `ProcessNotStarted` is the open's answer alone (ADR-0032): after the
+    // open, a reopen whose child could not be started publishes a camera's
+    // words, so the hook never stores that kind by itself.
+    for when_gone in [WhenGone::NotFound, WhenGone::OpenDefault] {
+        for kind in CHILD_KINDS {
+            let mut rig = rig(when_gone);
+            let now = rig.now();
+            rig.policy.lost(kind, now);
+            assert_ne!(rig.silent(), Some(CaptureErrorKind::ProcessNotStarted));
+        }
+        for answer in [
+            Answer::StartFailed,
+            Answer::OldChildNotEnded,
+            Answer::ChildEnded,
+        ] {
+            let mut rig = rig(when_gone);
+            rig.act();
+            rig.answer(answer);
+            assert_ne!(rig.silent(), Some(CaptureErrorKind::ProcessNotStarted));
+            rig.advance(10_000);
+            assert_ne!(rig.silent(), Some(CaptureErrorKind::ProcessNotStarted));
+        }
+    }
+}

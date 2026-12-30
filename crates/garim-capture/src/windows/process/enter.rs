@@ -49,7 +49,16 @@ use crate::process::seams::{Exited, Sender};
 /// the process, through one [`Ender`], with the first code decided.
 pub(crate) fn enter(token: &OsStr, hardened: bool) -> ! {
     let ender = Ender::new(Arc::new(sys::end_this_process));
-    ender.end(run(token, hardened, Hooks::NONE, &ender))
+    ender.end(caught(|| run(token, hardened, Hooks::NONE, &ender)))
+}
+
+/// `run`'s code, or [`EXIT_PANICKED`] when it panics: a panic before the
+/// loop's own catch (the hardening read-back, the token, `take`, the set-up
+/// of the queues and the watch) then ends the process through the
+/// [`Ender`] too, with the first code decided, instead of unwinding out of
+/// `main` with the runtime's own exit.
+pub(super) fn caught(run: impl FnOnce() -> u8) -> u8 {
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or(EXIT_PANICKED)
 }
 
 /// The steps of [`enter`] up to its exit, with Media Foundation; returns

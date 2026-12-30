@@ -3,17 +3,25 @@
 //! its policy, and real starts. A start here runs this test binary as the
 //! child, which refuses the token's argument and exits at once: enough to
 //! look at the handles, the job and the ring a start makes, never a
-//! capture.
+//! capture. Then the product's capture: its look-up before the process's
+//! open, over the shared fake backend and listing, and two rows on its
+//! source text.
 
+use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use garim_core::FrameSize;
+use garim_core::{CaptureErrorKind, FrameSize, StageError};
 
-use super::super::backend::WindowsBackend;
+use super::super::backend::{WindowsBackend, open_through};
 use super::super::spawn::{Hooks, job};
 use super::super::sys;
-use crate::capture::{DeviceId, WhenGone};
+use crate::capture::{CaptureRequest, Device, DeviceId, EndState, Ends, Haste, WhenGone};
+use crate::convert::Layout;
+use crate::fake::FakePicture;
+use crate::process::fake::{FakeBackend, FakeClock, FakeListing};
+use crate::process::host::ProcessCapture;
 use crate::process::ring::words_for;
 use crate::process::seams::{Backend, Region, StartError};
 
@@ -118,4 +126,185 @@ fn a_size_no_ring_holds_is_a_start_error() {
     });
     assert!(matches!(result, Err(StartError)));
     assert_eq!(called.load(Ordering::SeqCst), 0);
+}
+
+const READY: Duration = Duration::from_secs(15);
+
+fn kind(error: StageError) -> CaptureErrorKind {
+    match error.stage {
+        garim_core::Stage::Capture(kind) => kind,
+        _ => CaptureErrorKind::Other,
+    }
+}
+
+fn listed(id: &str) -> Device {
+    Device {
+        id: DeviceId(id.to_owned()),
+        name: id.to_owned(),
+    }
+}
+
+/// A process capture over the fake backend and a fake listing.
+struct Rig {
+    clock: FakeClock,
+    backend: FakeBackend,
+    listing: FakeListing,
+    capture: ProcessCapture<FakeBackend, FakeListing>,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        let clock = FakeClock::new(Duration::from_secs(100));
+        let backend = FakeBackend::new(&clock, 64);
+        let listing = FakeListing::new();
+        let capture =
+            ProcessCapture::new(backend.clone(), listing.clone(), clock.as_clock(), READY);
+        Rig {
+            clock,
+            backend,
+            listing,
+            capture,
+        }
+    }
+
+    fn request(&self) -> CaptureRequest {
+        CaptureRequest {
+            output_size: FrameSize::new(4, 2).unwrap(),
+            fps: NonZeroU32::MIN,
+            consumers: NonZeroU8::MIN,
+            when_gone: WhenGone::NotFound,
+        }
+    }
+}
+
+#[test]
+fn a_device_that_is_not_listed_is_not_found_and_starts_no_child() {
+    let rig = Rig::new();
+    // One character off the asked id: the comparison is exact.
+    rig.listing.set(Ok(vec![listed("camera-b")]));
+    let asked = DeviceId(String::from("camera-a"));
+    let result = open_through(&rig.capture, &asked, rig.request());
+    assert_eq!(result.err().map(kind), Some(CaptureErrorKind::NotFound));
+    assert_eq!(rig.backend.starts(), 0);
+}
+
+#[test]
+fn a_listing_error_at_open_is_returned_and_starts_no_child() {
+    let rig = Rig::new();
+    rig.listing
+        .set(Err(StageError::capture(CaptureErrorKind::Permission)));
+    let asked = DeviceId(String::from("camera-a"));
+    let result = open_through(&rig.capture, &asked, rig.request());
+    assert_eq!(result.err().map(kind), Some(CaptureErrorKind::Permission));
+    assert_eq!(rig.backend.starts(), 0);
+}
+
+#[test]
+fn a_listed_device_is_opened_through_the_process() {
+    let rig = Rig::new();
+    rig.listing
+        .set(Ok(vec![listed("camera-first"), listed("camera-second")]));
+    let second = DeviceId(String::from("camera-second"));
+    let (camera, mut receivers) = open_through(&rig.capture, &second, rig.request()).unwrap();
+    assert_eq!(rig.backend.starts(), 1);
+    let child = rig.backend.child(0);
+    assert_eq!(child.system.opened_device(), Some(second));
+    let picture = FakePicture::marker(Layout::Bgra, rig.request().output_size);
+    child.system.deliver(&picture.picture(), rig.clock.now());
+    assert!(receivers[0].next_frame(Duration::from_secs(3600)).is_ok());
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(Haste::Leaving, start);
+    child.release();
+    loop {
+        match ending.state(start) {
+            EndState::Ending => thread::yield_now(),
+            other => {
+                assert!(matches!(other, EndState::Ended(_)));
+                break;
+            }
+        }
+    }
+    rig.backend.join_children();
+}
+
+/// `text` with LF line ends, and the same with CRLF: a checkout may have
+/// either.
+fn both_line_ends(text: &str) -> [String; 2] {
+    let lf = text.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    [lf, crlf]
+}
+
+/// The lines of `impl Capture for WindowsCapture`, read by lines after
+/// normalising the line ends, up to its closing brace.
+fn windows_capture_impl(text: &str) -> Vec<String> {
+    let text = text.replace("\r\n", "\n");
+    let lines = text
+        .lines()
+        .skip_while(|line| !line.starts_with("impl Capture for WindowsCapture {"))
+        .take_while(|line| *line != "}");
+    let block: Vec<String> = lines.map(str::to_owned).collect();
+    assert!(!block.is_empty(), "no `impl Capture for WindowsCapture`");
+    block
+}
+
+/// The code of each method of the impl, by its name; comments left out,
+/// so a method's doc is not read as the code of the one before it.
+fn methods(block: &[String]) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for line in block {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = line.trim_start().strip_prefix("fn ") {
+            let name = rest.split('(').next().unwrap_or("").to_owned();
+            found.push((name, String::new()));
+        }
+        if let Some((_, body)) = found.last_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    found
+}
+
+const SOURCE: &str = include_str!("../backend.rs");
+
+#[test]
+fn the_windows_capture_lists_without_making_the_host_value() {
+    for text in both_line_ends(SOURCE) {
+        let methods = methods(&windows_capture_impl(&text));
+        for name in [
+            "devices",
+            "formats",
+            "default_device",
+            "access_status",
+            "request_access",
+            "on_arrival",
+        ] {
+            let (_, body) = methods
+                .iter()
+                .find(|(found, _)| found == name)
+                .unwrap_or_else(|| panic!("`{name}` is not written out"));
+            assert!(body.contains("MediaFoundation"), "{name}: {body}");
+            assert!(!body.contains("process()"), "{name}: {body}");
+        }
+    }
+}
+
+#[test]
+fn the_windows_capture_hands_out_the_process_reopener() {
+    for text in both_line_ends(SOURCE) {
+        let methods = methods(&windows_capture_impl(&text));
+        let (_, body) = methods
+            .iter()
+            .find(|(found, _)| found == "reopener")
+            .expect("`reopener` is not written out");
+        assert!(body.contains("process().reopener("), "{body}");
+        let (_, open) = methods
+            .iter()
+            .find(|(found, _)| found == "open")
+            .expect("`open` is not written out");
+        assert!(open.contains("open_through(process(),"), "{open}");
+    }
 }

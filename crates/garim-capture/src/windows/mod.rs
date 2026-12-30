@@ -21,13 +21,6 @@ pub(crate) mod available;
 mod callback;
 mod clock;
 mod owner;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the capture process (ADR-0032): its host's side is called by no product path until the switch"
-    )
-)]
 pub(crate) mod process;
 mod reopen;
 mod sample;
@@ -288,7 +281,10 @@ fn new_hand_off(
 /// finds. No sample is requested and no frame is published after the drop,
 /// and the device is released eventually, or never (leaked, the camera
 /// light may stay on; ADR-0016), and until the process restarts this
-/// process cannot open another camera (`Busy`).
+/// process cannot open another camera (`Busy`). The product's camera
+/// (`process::WindowsCapture`, ADR-0032) runs this camera in a capture
+/// process, which its host terminates instead, so what is leaked there
+/// ends with that process.
 ///
 /// Its receivers can get `Busy` from the stream when another program holds
 /// the camera: Windows reports it at the first frame, not at open.
@@ -322,7 +318,8 @@ fn stop_publishing(owner: &Owner, shared: &Shared) {
 /// objects and the guard (not that the device is off: the Frame Server can
 /// keep it for its clients); `NotEnded` for good when the close leaked
 /// (the guard is then held until the process ends, and the next open is
-/// `Busy`) or the thread ended without a signal; `NotEnded` from
+/// `Busy`; the product's camera, in a capture process, ends that process
+/// instead, ADR-0032) or the thread ended without a signal; `NotEnded` from
 /// [`crate::END_FINAL_BOUND`] while the close is still under way, and
 /// `Ended` if it later releases. The camera's drop after an `end` does not
 /// wait. An `open` that timed out returns no camera while its owner thread
