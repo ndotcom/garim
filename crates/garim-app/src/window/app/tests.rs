@@ -29406,8 +29406,10 @@ fn every_state_has_its_line_button_and_releases_row_under_each_note() {
     }
 }
 
-/// Each of the sixteen lines names its version once, directly after ": ",
-/// in English and Korean, so no particle follows the number.
+/// Each of the seventeen lines names its version once, directly after ": ",
+/// in every shipped language, and the version ends its clause: a full stop
+/// of the language's script or the line's end follows, so no particle
+/// follows the number.
 #[test]
 fn every_state_names_its_version_after_a_colon() {
     let version = newer_version();
@@ -29416,7 +29418,10 @@ fn every_state_names_its_version_after_a_colon() {
         for id in info_view::INSTALL_LINE_IDS {
             let text = strings.install_line(id, &version);
             assert_eq!(text.matches("0.2.0").count(), 1, "{locale:?} {id}: {text}");
-            let after = text.contains(": 0.2.0.") || text.ends_with(": 0.2.0");
+            let rest = text.split_once(": 0.2.0").map(|(_, rest)| rest);
+            let after = rest.is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with('.') || rest.starts_with('。')
+            });
             assert!(after, "{locale:?} {id}: {text}");
         }
         for state in install_states() {

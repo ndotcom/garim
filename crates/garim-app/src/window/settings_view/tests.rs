@@ -944,7 +944,7 @@ fn choosing_an_entry_reports_the_setting_and_the_note_follows_in_the_same_pass()
 /// in `Locale::SHIPPED`'s order, in every window language.
 #[test]
 fn the_language_select_lists_system_then_the_shipped_languages() {
-    const NAMES: [&str; 11] = [
+    const NAMES: [&str; 12] = [
         "Bahasa Indonesia",
         "Deutsch",
         "English",
@@ -955,6 +955,7 @@ fn the_language_select_lists_system_then_the_shipped_languages() {
         "Türkçe",
         "Русский",
         "Українська",
+        "日本語",
         "한국어",
     ];
     assert_eq!(LANGUAGES.len(), Locale::SHIPPED.len() + 1);
