@@ -202,9 +202,11 @@ struct OpenRequest {
 struct Cell {
     request: Mutex<Option<OpenRequest>>,
     /// The code the process is ending with: the first decided, by either
-    /// thread (the camera path marks it at `run_until`'s return); 0
-    /// before. Read by the camera thread, so that where `exit` ends only
-    /// its own thread (the fake) the camera thread ends too.
+    /// thread (the camera path marks it at `run_until`'s return; the early
+    /// return when the channel thread cannot be started marks nothing, and
+    /// needs no mark: nothing else holds the cell then); 0 before. Read by
+    /// the camera thread, so that where `exit` ends only its own thread
+    /// (the fake) the camera thread ends too.
     ended: AtomicU8,
     turn: Condvar,
 }
@@ -338,9 +340,11 @@ fn read_requests(
 ///
 /// The code this returns is the one the process ends with when the
 /// channel thread ends it later: the code marked first, by this function
-/// at its return or by the channel thread before it, stands for both. Not
-/// covered: the host may end the child first (its own terminate, or its
-/// letting go in answer to a record the child sent, such as `Failed`,
+/// at its return or by the channel thread before it, stands for both (the
+/// early return when the channel thread cannot be started marks nothing,
+/// and needs no mark: nothing else holds the cell then). Not covered: the
+/// host may end the child first (its own terminate, or its letting go in
+/// answer to a record the child sent, such as `Failed`,
 /// before this function has returned); a backend's host watch and
 /// `StateSink::report`/`Logger::log` end the process with 1 directly.
 pub(crate) fn run_until<S, R, Tx, Rx, W, N>(
@@ -383,8 +387,11 @@ where
     };
     let code =
         catch_unwind(AssertUnwindSafe(|| camera.run(system, hardened))).unwrap_or(EXIT_PANICKED);
-    // Marked before this function's locals drop: dropping the sender ends
-    // the channel for the host, whose answer could otherwise let the
+    // Marked by the tail expression, before this function's locals and
+    // `side`'s remaining fields drop. Among those are owners of the child's
+    // sender (the `sender` local, the clones `states` and `logger` hold,
+    // and whatever a backend's `notify` holds); when the last owner drops,
+    // the channel ends for the host, whose answer could otherwise let the
     // channel thread exit with 1 first.
     cell.end(code)
 }
