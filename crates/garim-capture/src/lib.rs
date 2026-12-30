@@ -8,7 +8,8 @@
 //! output frame.
 //!
 //! Invariants: `cfg(target_os)` and `unsafe` appear only in the per-system
-//! backend modules, behind the capture trait (ADR-0013); a capture failure or
+//! backend modules, behind the capture trait (ADR-0013), and `cfg(target_os)`
+//! also in the crate root's choice among them; a capture failure or
 //! timeout becomes the neutral frame; no frame is ever written to disk
 //! (ADR-0008); after open the frame path allocates nothing.
 //!
@@ -18,6 +19,7 @@
 #![deny(unsafe_code)]
 
 mod capture;
+pub mod capture_process;
 #[cfg_attr(
     not(any(test, target_os = "macos", target_os = "linux", windows)),
     expect(dead_code, reason = "only the system backends call it")
@@ -57,7 +59,7 @@ mod open_guard;
     not(test),
     expect(
         dead_code,
-        reason = "no product path uses the capture process until each system's switch (ADR-0032)"
+        reason = "no product path uses the capture process's host side until each system's switch (ADR-0032)"
     )
 )]
 mod process;
@@ -73,10 +75,21 @@ mod windows;
 pub use macos::helper_roles;
 /// What a capture process checks of its own hardening (ADR-0032).
 pub use process::hardening;
+#[cfg(windows)]
+use windows::process::enter_capture_process as system_enter;
 /// Roles of the test helper binary; not an API.
 #[cfg(all(windows, feature = "helper"))]
 #[doc(hidden)]
 pub use windows::process::roles as windows_helper_roles;
+/// No capture process exists on this system: a capture start is refused.
+#[cfg(not(windows))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a capture start exits before anything of the application exists; nothing to clean up"
+)]
+fn system_enter(_token: &str, _hardened: bool) -> ! {
+    std::process::exit(2)
+}
 // Test hooks for `tests/delay_load.rs` (test-only feature `fake`).
 #[cfg(all(windows, feature = "fake"))]
 pub use windows::media_foundation_libraries_loaded;

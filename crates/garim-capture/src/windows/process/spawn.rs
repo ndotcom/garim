@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Starting a capture process on Windows (ADR-0032): the one job per host,
 //! the token and the command line, the start inside the job, and the watch
-//! on a process.
+//! on a process. The token's form and its reading are in `token`, a file
+//! of `std` alone so that its fuzz target compiles it by path; it is
+//! re-exported here for the start's other users.
 //!
 //! THE JOB: one per host process, made at the first start that needs it
 //! and kept (only a job that was made is kept); its processes are killed
@@ -19,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::sys::{self, Owned, Signalled};
+pub(super) use super::token::Token;
 use crate::process::seams::Exited;
 
 /// The exit code a host's terminate gives its child ("ended by its host";
@@ -26,7 +29,7 @@ use crate::process::seams::Exited;
 pub(super) const EXIT_TERMINATED: u32 = 5;
 
 /// The argument that carries the token to the child.
-pub(super) const TOKEN_ARGUMENT: &str = "--capture-process=";
+pub(super) const TOKEN_ARGUMENT: &str = crate::capture_process::ARGUMENT;
 
 /// What a test may bend; every field is off in [`Hooks::NONE`], the only
 /// value the product holds.
@@ -90,84 +93,6 @@ pub(super) fn job(hooks: &Hooks) -> io::Result<Arc<Owned>> {
     let job = Arc::new(sys::job_kill_on_close()?);
     *kept = Some(Arc::clone(&job));
     Ok(job)
-}
-
-/// What the child needs to take its handles and check its memory; its
-/// form is this backend's: `w1` and seven decimal numbers.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Token {
-    /// The host's process id.
-    pub(super) host: u32,
-    /// The section's handle value in the host.
-    pub(super) section: u64,
-    /// The frame event's handle value in the host.
-    pub(super) frame: u64,
-    /// The host-to-child event's handle value in the host.
-    pub(super) to_child: u64,
-    /// The child-to-host event's handle value in the host.
-    pub(super) to_host: u64,
-    /// The section's length in bytes.
-    pub(super) section_bytes: u64,
-    /// The ring's length in words.
-    pub(super) ring_words: u64,
-}
-
-impl Token {
-    /// The token's text.
-    pub(super) fn value(&self) -> String {
-        format!(
-            "w1,{},{},{},{},{},{},{}",
-            self.host,
-            self.section,
-            self.frame,
-            self.to_child,
-            self.to_host,
-            self.section_bytes,
-            self.ring_words
-        )
-    }
-
-    /// Reads a token strictly: `w1`, then seven fields of decimal digits
-    /// only (no sign, no space), each within `u64` and the first within
-    /// `u32`, and nothing more.
-    pub(super) fn parse(text: &OsStr) -> Option<Token> {
-        let mut fields = text.to_str()?.split(',');
-        if fields.next()? != "w1" {
-            return None;
-        }
-        let mut numbers = [0_u64; 7];
-        for number in &mut numbers {
-            *number = digits(fields.next()?)?;
-        }
-        if fields.next().is_some() {
-            return None;
-        }
-        let [
-            host,
-            section,
-            frame,
-            to_child,
-            to_host,
-            section_bytes,
-            ring_words,
-        ] = numbers;
-        Some(Token {
-            host: u32::try_from(host).ok()?,
-            section,
-            frame,
-            to_child,
-            to_host,
-            section_bytes,
-            ring_words,
-        })
-    }
-}
-
-fn digits(field: &str) -> Option<u64> {
-    if field.is_empty() || !field.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    field.parse().ok()
 }
 
 /// The child's command line: the executable's path quoted by the rule of
