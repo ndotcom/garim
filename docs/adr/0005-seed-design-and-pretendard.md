@@ -193,9 +193,12 @@ per system, which this ADR chose against: rejected.
 What a user of the other languages sees: no change in the window's own
 text. Every text of the eleven shipped languages on the three systems
 (16,830 texts, at each of the nine text tokens: 151,470 layouts per set of
-files) was laid out with both sets through the window's own text layout:
-no difference in any glyph, position, advance or size; the vertical
-metrics are identical in the three weights. In a NAME the user's system
+files) was laid out and rasterised with both sets through the window's own
+text layout, at 1 and at 2 pixels per point: no glyph differs in place,
+advance or pixels (5,274 distinct glyphs' atlas pixels compared exactly),
+and no text in size; the vertical metrics are identical in the three
+weights. Placeables carried sample values; text the user's system
+supplies was not part of it. In a NAME the user's system
 supplies (a camera's, an application's): Han characters, which were drawn
 as the missing-glyph box, are now drawn; and sixteen CJK bracket
 characters (《》「」『』【】 and the like) are full-width in JP, so a name
