@@ -20,13 +20,17 @@
 //!
 //! `main` calls [`harden`] once, right after the ONNX Runtime switches and
 //! before any thread exists, and logs the [`Report`]; a failed call is
-//! reported, never fatal. The calls per system:
+//! reported, never fatal. A capture start (ADR-0032) then calls
+//! [`complete_for_capture`] before it enters the capture process, which
+//! makes macOS's fatal-signal step in a debug build too (ADR-0018's
+//! amendment of 2026-12-30). The calls per system:
 //!
 //! - Linux: `prctl(PR_SET_DUMPABLE, 0)`, which per the kernel's
 //!   `fs/coredump.c` stops piped collectors too (systemd-coredump, apport;
 //!   Debian's patched ones unverified, ADR-0018), then
 //!   `setrlimit(RLIMIT_CORE, 0)`.
-//! - macOS: `setrlimit(RLIMIT_CORE, 0)`, then, in a release build,
+//! - macOS: `setrlimit(RLIMIT_CORE, 0)`, then, in a release build or a
+//!   capture start,
 //!   `sigaction` for SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGEMT, SIGFPE,
 //!   SIGBUS, SIGSEGV and SIGSYS with a handler that writes one fixed line to
 //!   standard error and calls `_exit(70)`, run on the alternate stack the
@@ -47,8 +51,9 @@
 //! attach; a piped collector can then still take a dump of a debug build,
 //! and [`Report::all_done`] does not show it (the step is `Skipped`). A
 //! release build on Linux, being not dumpable, may refuse a `perf` attach
-//! to the running process (untested). A debug build on macOS skips the
-//! fatal-signal step so that a development crash keeps its report.
+//! to the running process (untested). An application start in a debug
+//! build on macOS skips the fatal-signal step so that a development crash
+//! keeps its report; a capture start makes it in every build.
 //!
 //! What the macOS handler does not stop: reports no handler can stop (a
 //! kill by SIGKILL, a code-signing kill, a guard exception and
@@ -62,8 +67,8 @@
 //! threads, and other threads a library made (a fault that is not a stack
 //! overflow is still caught on such a thread: the handler runs on the
 //! thread's own stack, measured); a fault before the step. The runtime gives its
-//! threads an alternate stack only if SIGSEGV and SIGBUS had their default
-//! action when the process started, so a Garim started with one of them
+//! threads an alternate stack only if SIGSEGV or SIGBUS had its default
+//! action when the process started, so a Garim started with both of them
 //! ignored has none, and a stack overflow then dies by SIGILL with a
 //! report. A library loaded later (ONNX Runtime, AppKit, AVFoundation,
 //! CoreML) could install its own action for one of the nine; nothing checks
@@ -107,8 +112,10 @@ pub enum Step {
     /// Windows Error Reporting told to collect no heap (Windows).
     ErrorReportHeap,
     /// A handler that ends the process by `_exit` installed for every signal
-    /// whose default action makes the system write a crash report; a debug
-    /// build skips it so that a development crash keeps its report (macOS).
+    /// whose default action makes the system write a crash report; an
+    /// application start in a debug build skips it so that a development
+    /// crash keeps its report, and a capture start makes it in every build
+    /// (macOS).
     FatalSignals,
 }
 
@@ -118,8 +125,9 @@ pub enum Outcome {
     /// The call succeeded.
     Done,
     /// The call was not made: a debug build on Linux skips the not-dumpable
-    /// step so a debugger can attach, and on macOS the fatal-signal step so
-    /// that a development crash keeps its report.
+    /// step so a debugger can attach, and an application start in a debug
+    /// build on macOS the fatal-signal step so that a development crash
+    /// keeps its report.
     Skipped,
     /// The call failed with this OS error code (`errno`, or the `HRESULT`
     /// on Windows), and nothing else.
@@ -145,6 +153,32 @@ impl Report {
             .all(|(_, outcome)| !matches!(outcome, Outcome::Failed(_)))
     }
 
+    /// What this report says to a capture process's entry (ADR-0032):
+    /// whether no step failed, and on macOS, when the fatal-signal step is
+    /// `Done`, the address of the handler it installed (`None` otherwise
+    /// and on every other system). Never panics.
+    pub fn for_capture(&self) -> garim_capture::capture_process::Hardening {
+        garim_capture::capture_process::Hardening {
+            all_done: self.all_done(),
+            fatal_signal_handler: self.installed_handler(),
+        }
+    }
+
+    /// The fatal-signal handler's address, the same expression the
+    /// installer writes, when the step is done.
+    #[cfg(target_os = "macos")]
+    fn installed_handler(&self) -> Option<usize> {
+        self.steps()
+            .any(|step| step == (Step::FatalSignals, Outcome::Done))
+            .then_some(end_on_fatal_signal as extern "C" fn(libc::c_int) as usize)
+    }
+
+    /// No system but macOS has the step.
+    #[cfg(not(target_os = "macos"))]
+    fn installed_handler(&self) -> Option<usize> {
+        None
+    }
+
     /// A report with chosen outcomes, for the tests of what `main` does
     /// with one.
     #[cfg(test)]
@@ -159,9 +193,33 @@ impl Report {
 /// thread exists. Never panics and never allocates; a failed call is
 /// reported in the [`Report`], not fatal (ADR-0018: the host continues and
 /// says so). A debug build skips Linux's not-dumpable step and macOS's
-/// fatal-signal step.
+/// fatal-signal step; a capture start makes the latter afterwards through
+/// [`complete_for_capture`].
 pub fn harden() -> Report {
     harden_with(!cfg!(debug_assertions))
+}
+
+/// What a capture start adds to `report` (ADR-0018's amendment of
+/// 2026-12-30): on macOS, the fatal-signal step when a debug build skipped
+/// it; the report with that outcome. On every other system, and when the
+/// step was not skipped, `report` as it is and no call made. Never panics.
+#[cfg(target_os = "macos")]
+pub fn complete_for_capture(mut report: Report) -> Report {
+    for step in report.steps.iter_mut().flatten() {
+        if *step == (Step::FatalSignals, Outcome::Skipped) {
+            step.1 = end_by_exit_on_fatal_signals();
+        }
+    }
+    report
+}
+
+/// What a capture start adds to `report` (ADR-0018's amendment of
+/// 2026-12-30): on macOS, the fatal-signal step when a debug build skipped
+/// it; the report with that outcome. On every other system, and when the
+/// step was not skipped, `report` as it is and no call made. Never panics.
+#[cfg(not(target_os = "macos"))]
+pub fn complete_for_capture(report: Report) -> Report {
+    report
 }
 
 /// As [`harden`]; `release` chooses the steps a debug build skips: Linux's
@@ -184,7 +242,8 @@ pub(crate) fn harden_with(release: bool) -> Report {
 }
 
 /// As [`harden`]; `release` chooses the steps a debug build skips: Linux's
-/// not-dumpable step and macOS's fatal-signal step.
+/// not-dumpable step and macOS's fatal-signal step, which
+/// [`complete_for_capture`] makes for a capture start.
 #[cfg(target_os = "macos")]
 pub(crate) fn harden_with(release: bool) -> Report {
     let fatal_signals = if release {
@@ -446,6 +505,24 @@ pub(crate) fn narrow_library_import_search(_library: &std::path::Path) -> std::i
 mod tests {
     use super::*;
 
+    /// Whether this test runs in a process of its own, as nextest gives
+    /// every test. A test that installs a handler, or reads a state that
+    /// another test of this module changes for good, calls this first and
+    /// returns when it is false: under a plain `cargo test` the tests share
+    /// one process, which must not be left with a handler. Says so when it
+    /// skips.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn in_its_own_process(test: &str) -> bool {
+        let own = std::env::var_os("NEXTEST_RUN_ID").is_some();
+        if !own {
+            println!(
+                "{test} is skipped: outside nextest the tests share a process, which it would \
+                 leave with a handler or read after another test changed it"
+            );
+        }
+        own
+    }
+
     /// ADR-0032: a capture process checks its own hardening against these.
     /// This module READS the core limit, the macOS fatal signals and their
     /// exit status from `garim_capture::hardening`; the two Windows values
@@ -606,6 +683,41 @@ mod tests {
         assert!(std::env::current_exe().is_ok());
     }
 
+    /// ADR-0018's amendment of 2026-12-30: no capture process exists on
+    /// Linux, and its not-dumpable step stays skipped in a debug build.
+    /// Its own process: another test here makes the process not dumpable
+    /// for good.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn completing_leaves_the_not_dumpable_step_skipped() {
+        if !in_its_own_process("completing_leaves_the_not_dumpable_step_skipped") {
+            return;
+        }
+        let report = complete_for_capture(harden_with(false));
+        assert_eq!(
+            report.steps().next(),
+            Some((Step::NotDumpable, Outcome::Skipped))
+        );
+        assert_eq!(report, harden_with(false));
+        assert_eq!(is_dumpable(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn completing_changes_nothing_on_windows() {
+        let report = harden_with(true);
+        assert_eq!(complete_for_capture(report), report);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn the_report_states_no_handler_off_macos() {
+        let report = harden_with(false);
+        let stated = report.for_capture();
+        assert_eq!(stated.fatal_signal_handler, None);
+        assert_eq!(stated.all_done, report.all_done());
+    }
+
     #[cfg(target_os = "macos")]
     mod fatal_signals {
         use super::super::*;
@@ -656,6 +768,114 @@ mod tests {
                 assert_eq!(status, 0, "signal {signal}");
                 assert_ne!(old.sa_sigaction, handler, "signal {signal}");
             }
+        }
+
+        /// The address the step writes as each signal's handler.
+        fn the_handler() -> usize {
+            end_on_fatal_signal as extern "C" fn(libc::c_int) as usize
+        }
+
+        /// The handler now installed for `signal`.
+        fn handler_of(signal: libc::c_int) -> usize {
+            let mut old = libc::sigaction::default();
+            // SAFETY: `old` is a local the call writes; no new action is given.
+            let status = unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) };
+            assert_eq!(status, 0, "signal {signal}");
+            old.sa_sigaction
+        }
+
+        /// A report whose core-limit and fatal-signal steps had these
+        /// outcomes.
+        fn report_of(core_limit: Outcome, fatal_signals: Outcome) -> Report {
+            Report::with_steps([
+                Some((Step::CoreLimit, core_limit)),
+                Some((Step::FatalSignals, fatal_signals)),
+                None,
+                None,
+            ])
+        }
+
+        /// ADR-0018's amendment of 2026-12-30: a capture start performs
+        /// the step that a debug build skipped. Its own process (it
+        /// installs the handler).
+        #[test]
+        fn completing_a_debug_report_installs_the_handler() {
+            if !super::in_its_own_process("completing_a_debug_report_installs_the_handler") {
+                return;
+            }
+            let report = complete_for_capture(harden_with(false));
+            assert_eq!(
+                report.steps().nth(1),
+                Some((Step::FatalSignals, Outcome::Done))
+            );
+            assert!(report.all_done());
+            for signal in FATAL_SIGNALS {
+                assert_eq!(handler_of(signal), the_handler(), "signal {signal}");
+            }
+        }
+
+        /// A step that was made, done or failed, is not made again. Its
+        /// own process, so that nothing was installed before.
+        #[test]
+        fn completing_a_report_with_the_step_done_changes_nothing() {
+            if !super::in_its_own_process("completing_a_report_with_the_step_done_changes_nothing")
+            {
+                return;
+            }
+            for made in [Outcome::Done, Outcome::Failed(1)] {
+                let report = report_of(Outcome::Done, made);
+                assert_eq!(complete_for_capture(report), report, "{made:?}");
+            }
+            assert_eq!(handler_of(libc::SIGQUIT), libc::SIG_DFL);
+        }
+
+        /// The address stated to the entry is the one all nine signals
+        /// read back, and only when the step is done. Its own process (it
+        /// installs the handler).
+        #[test]
+        fn a_report_states_the_handler_only_when_the_step_is_done() {
+            if !super::in_its_own_process("a_report_states_the_handler_only_when_the_step_is_done")
+            {
+                return;
+            }
+            let done = harden_with(true);
+            let stated = done.for_capture();
+            assert_eq!(stated.fatal_signal_handler, Some(the_handler()));
+            assert_eq!(stated.all_done, done.all_done());
+            for signal in FATAL_SIGNALS {
+                assert_eq!(
+                    Some(handler_of(signal)),
+                    stated.fatal_signal_handler,
+                    "signal {signal}"
+                );
+            }
+            for not_done in [Outcome::Skipped, Outcome::Failed(1)] {
+                let report = report_of(Outcome::Done, not_done);
+                let stated = report.for_capture();
+                assert_eq!(stated.fatal_signal_handler, None, "{not_done:?}");
+                assert_eq!(stated.all_done, report.all_done(), "{not_done:?}");
+            }
+            let limit_failed = report_of(Outcome::Failed(1), Outcome::Done);
+            let stated = limit_failed.for_capture();
+            assert_eq!(stated.fatal_signal_handler, Some(the_handler()));
+            assert!(!stated.all_done);
+        }
+
+        /// What `harden` installs is what the capture child's check
+        /// accepts, and the check refuses the same address before it is
+        /// installed. Its own process (it installs the handler).
+        #[test]
+        fn the_capture_childs_check_accepts_what_harden_installs() {
+            if !super::in_its_own_process("the_capture_childs_check_accepts_what_harden_installs") {
+                return;
+            }
+            let address = the_handler();
+            assert!(!garim_capture::macos_process_is_hardened(address));
+            let stated = harden_with(true).for_capture();
+            assert_eq!(stated.fatal_signal_handler, Some(address));
+            assert!(garim_capture::macos_process_is_hardened(
+                stated.fatal_signal_handler.unwrap()
+            ));
         }
 
         const CASE: &str = "GARIM_FATAL_SIGNAL_CASE";

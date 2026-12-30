@@ -46,7 +46,8 @@ fn main() -> ExitCode {
     if let Some(token) =
         garim_capture::capture_process::requested(first.as_deref(), arguments.next().is_some())
     {
-        garim_capture::capture_process::enter(token, hardened.all_done());
+        let hardened = garim_app::harden::complete_for_capture(hardened);
+        garim_capture::capture_process::enter(token, hardened.for_capture());
     }
     // A start from a terminal joins that terminal, so the log shows there
     // (Windows; nothing elsewhere). Not a start by the camera filter: its
@@ -465,7 +466,8 @@ mod tests {
             "letfirst=arguments.next();",
             "ifletSome(token)=garim_capture::capture_process::requested(",
             "first.as_deref(),arguments.next().is_some()){",
-            "garim_capture::capture_process::enter(token,hardened.all_done());}"
+            "lethardened=garim_app::harden::complete_for_capture(hardened);",
+            "garim_capture::capture_process::enter(token,hardened.for_capture());}"
         );
         let body = mains_body();
         let sequence =
@@ -507,9 +509,12 @@ mod tests {
             let harden = first("garim_app::harden::harden()");
             let look = first("garim_capture::capture_process::requested(");
             assert!(harden.is_some() && harden < look, "{ending:?}: {body:#?}");
+            let completed =
+                first("let hardened = garim_app::harden::complete_for_capture(hardened);");
             let entered =
-                first("garim_capture::capture_process::enter(token, hardened.all_done());");
-            assert!(look < entered, "{ending:?}: {body:#?}");
+                first("garim_capture::capture_process::enter(token, hardened.for_capture());");
+            assert!(look < completed, "{ending:?}: {body:#?}");
+            assert!(completed < entered, "{ending:?}: {body:#?}");
             for later in [
                 "attach_parent_console",
                 "LogSlot",
@@ -993,7 +998,8 @@ mod tests {
             "let first = arguments.next();",
             "if let Some(token) =",
             "garim_capture::capture_process::requested(first.as_deref(), arguments.next().is_some())",
-            "garim_capture::capture_process::enter(token, hardened.all_done());",
+            "let hardened = garim_app::harden::complete_for_capture(hardened);",
+            "garim_capture::capture_process::enter(token, hardened.for_capture());",
             "if garim_app::start::parse(std::env::args_os().skip(1), false)",
             "!= Ok(garim_app::start::Mode::ByCamera)",
             "{",
