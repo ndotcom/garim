@@ -21,11 +21,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use garim_capture::helper_roles::{
-    ASKED, CHECKER_ADMITTED, CHECKER_NO_SUCH_PEER, CHECKER_NO_SWAP, CHECKER_REFUSED, CHILD_JOINED,
-    CHILD_MAPPED_NOTHING, CHILD_NOT_ADMITTED, CHILD_REFUSED, CHILD_WRITTEN, END_BY_ITSELF,
-    FDS_PREFIX, FRAMES_CROSSED, HOST_ADMITTED, HOST_NOBODY_CAME, IDENTITY_PREFIX, OPEN_NOT_STARTED,
-    OPEN_TIMED_OUT, OPENED, PATTERN_SEEN, PID_PREFIX, RELAY_PREFIX, SECOND_TAKE_REFUSED, STARTED,
-    STATUS_EXITED_2, STATUS_KILLED, UNCHECKED_ANSWERED, VALUE_UNREAD, still_there, wait_gone,
+    ASKED, CHECKER_ADMITTED, CHECKER_NO_SUCH_PEER, CHECKER_NO_SWAP, CHECKER_REFUSED,
+    CHILD_ALREADY_GONE, CHILD_JOINED, CHILD_MAPPED_NOTHING, CHILD_NOT_ADMITTED, CHILD_REFUSED,
+    CHILD_WRITTEN, END_BY_ITSELF, FDS_PREFIX, FRAMES_CROSSED, HOST_ADMITTED, HOST_NOBODY_CAME,
+    IDENTITY_PREFIX, OPEN_NOT_STARTED, OPEN_TIMED_OUT, OPENED, PATTERN_SEEN, PID_PREFIX,
+    RELAY_PREFIX, SECOND_TAKE_REFUSED, STARTED, STATUS_EXITED_2, STATUS_KILLED, UNCHECKED_ANSWERED,
+    VALUE_UNREAD, still_there, wait_gone,
 };
 
 const HELPER: &str = env!("CARGO_BIN_EXE_capture-helper");
@@ -310,7 +311,9 @@ fn child_goes_with_its_killed_host(host_words: &[&str], last: &str) -> bool {
     let mut lines = BufReader::new(stdout).lines();
     let mut seen = Vec::new();
     while !(has(&seen, last) && seen.iter().any(|l| l.starts_with(PID_PREFIX))) {
-        seen.push(lines.next().unwrap().unwrap());
+        let line = lines.next().unwrap().unwrap();
+        assert_ne!(line, CHILD_ALREADY_GONE, "{seen:?}");
+        seen.push(line);
     }
     let pid = pid_in(&seen);
     assert!(
@@ -322,9 +325,13 @@ fn child_goes_with_its_killed_host(host_words: &[&str], last: &str) -> bool {
     wait_gone(pid, LONG)
 }
 
-/// Killed while streaming; while its camera's open does not return,
-/// after it was started, met and sent its request; and after the start
-/// alone, before any record.
+/// Killed in three phases. Streaming: the frames that crossed are the
+/// sign that the child lived (the neutral half holds it, so the role
+/// cannot look). After the start and the request (`gated`): the child was
+/// met and SENT its request when its host was killed; this does not show
+/// that it sat inside its camera's `open`. After the start alone, before
+/// any record. In the last two the role, which holds the child, has seen
+/// by a non-blocking reap that it had not exited.
 #[test]
 fn a_child_whose_host_is_killed_exits() {
     let streaming = [helper_text(), "host:hold", "macos-capture-child"];

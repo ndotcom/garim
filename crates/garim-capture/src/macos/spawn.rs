@@ -68,6 +68,16 @@ pub(crate) enum Probe {
     Reaped(Option<i32>),
 }
 
+/// What registering for the exit event found.
+pub(crate) enum Registered {
+    /// Registered: the closure waits at most its argument for the event.
+    Watching(Box<dyn FnMut(Duration) -> Event + Send>),
+    /// The process is gone already (dead or dying): counts as the event.
+    Gone,
+    /// No event can be waited for (no kqueue).
+    Unavailable,
+}
+
 /// How one wait for the exit event ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Event {
@@ -84,8 +94,9 @@ pub(crate) enum Event {
 pub(crate) trait ProcessOps: Send + Sync {
     /// The non-blocking reap.
     fn probe(&self, pid: i32) -> Probe;
-    /// Waits at most `timeout` for the exit event.
-    fn exit_event(&self, pid: i32, timeout: Duration) -> Event;
+    /// Registers for the exit event, without waiting; called under the
+    /// state lock while the child is not reaped.
+    fn register_exit(&self, pid: i32) -> Registered;
     /// The blocking reap; the raw status, or `None` when there was none.
     fn reap(&self, pid: i32) -> Option<i32>;
     /// Sends SIGKILL.
@@ -220,6 +231,15 @@ impl ChildProcess {
         *life == Life::Reaped
     }
 
+    /// Whether the state lock is held now, for the tests' seam.
+    #[cfg(test)]
+    pub(crate) fn life_is_locked(&self) -> bool {
+        matches!(
+            self.inner.life.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     /// The timeouts handed to the waits for a reap, for the tests.
     #[cfg(test)]
     pub(crate) fn reap_waits(&self) -> Vec<Duration> {
@@ -234,28 +254,39 @@ impl Exited for ChildProcess {
 
     /// At most `timeout` in all: the clock is read once here, and each
     /// later wait (the exit event's, then the reap's) gets only what is
-    /// left. A child already being reaped is waited for on the condition
-    /// variable alone: after its reap the pid may name another process,
-    /// whose exit event must not be asked for.
+    /// left. The exit event is registered while the state says the child
+    /// runs, under the state lock: nobody reaps without that lock, so the
+    /// pid is still this child's. A child already being reaped, or reaped,
+    /// is never registered for: after its reap the pid may name another
+    /// process. A wait that ends without the event judges the state once
+    /// more under the lock, so a reap by another caller meanwhile is seen.
     fn wait(&self, timeout: Duration) -> bool {
         let entered = Instant::now();
         let left = || timeout.saturating_sub(entered.elapsed());
         let mut life = lock(&self.inner.life);
         let state = *life;
-        match state {
+        let registered = match state {
             Life::Reaped => return true,
             Life::Reaping => return self.wait_reaped(life, left()),
             Life::Running => {
                 if self.inner.probe(&mut life) {
                     return true;
                 }
+                // One `kevent` that registers and does not wait, under the
+                // lock: a bounded system call, as the reap thread's
+                // creation is.
+                self.inner.ops.register_exit(self.inner.pid)
             }
-        }
+        };
         drop(life);
-        match self.inner.ops.exit_event(self.inner.pid, left()) {
-            Event::TimedOut => false,
-            Event::Unavailable => self.has_exited(),
+        let event = match registered {
+            Registered::Watching(mut wait) => wait(left()),
+            Registered::Gone => Event::Exited,
+            Registered::Unavailable => Event::Unavailable,
+        };
+        match event {
             Event::Exited => self.after_exit_event(left),
+            Event::TimedOut | Event::Unavailable => self.has_exited(),
         }
     }
 
@@ -306,8 +337,8 @@ impl ProcessOps for System {
         }
     }
 
-    fn exit_event(&self, pid: i32, timeout: Duration) -> Event {
-        exit_event_of(pid, timeout)
+    fn register_exit(&self, pid: i32) -> Registered {
+        register_exit_of(pid)
     }
 
     fn reap(&self, pid: i32) -> Option<i32> {
@@ -347,32 +378,63 @@ fn timespec(timeout: Duration) -> libc::timespec {
     }
 }
 
-/// Waits at most `timeout` for `pid`'s exit event in a kqueue of this
-/// call (a retry after a signal gets only what is left). Also for a
-/// process that is not a child: it signals and reaps nothing.
-fn exit_event_of(pid: i32, timeout: Duration) -> Event {
-    // SAFETY: makes a new descriptor or fails; no memory is passed.
-    let kq = unsafe { libc::kqueue() };
-    if kq < 0 {
-        return Event::Unavailable;
-    }
-    // SAFETY: `kqueue` returned a new descriptor nothing else owns.
-    let kq = unsafe { OwnedFd::from_raw_fd(kq) };
-    let change = libc::kevent {
+/// The registration of `pid`'s exit event, once.
+fn exit_change(pid: i32) -> libc::kevent {
+    libc::kevent {
         ident: pid.unsigned_abs() as usize,
         filter: libc::EVFILT_PROC,
         flags: libc::EV_ADD | libc::EV_ONESHOT,
         fflags: libc::NOTE_EXIT,
         data: 0,
         udata: std::ptr::null_mut(),
+    }
+}
+
+/// Registers for `pid`'s exit event in a kqueue of its own, without
+/// waiting. Also for a process that is not a child: it signals and reaps
+/// nothing.
+fn register_exit_of(pid: i32) -> Registered {
+    // SAFETY: makes a new descriptor or fails; no memory is passed.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Registered::Unavailable;
+    }
+    // SAFETY: `kqueue` returned a new descriptor nothing else owns.
+    let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+    let change = exit_change(pid);
+    let no_wait = timespec(Duration::ZERO);
+    // SAFETY: one change and no room for events, as the counts say, so
+    // the call only registers; `no_wait` lives for the call; `kq` is
+    // owned here.
+    let n = unsafe {
+        libc::kevent(
+            kq.as_raw_fd(),
+            &change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            &no_wait,
+        )
     };
+    match n {
+        n if n >= 0 => Registered::Watching(Box::new(move |timeout| exit_on(&kq, timeout))),
+        _ if errno() == libc::ESRCH => Registered::Gone,
+        _ => Registered::Unavailable,
+    }
+}
+
+/// Waits at most `timeout` on `kq` for the exit event registered there (a
+/// retry after a signal gets only what is left). After two interruptions
+/// by a signal it says `TimedOut` although time may be left, so a wait
+/// can end a little early.
+fn exit_on(kq: &OwnedFd, timeout: Duration) -> Event {
     let entered = Instant::now();
     for _ in 0..2 {
         let wait = timespec(timeout.saturating_sub(entered.elapsed()));
-        let mut event = change;
-        // SAFETY: one change and room for one event, as the counts say;
-        // `wait` lives for the call; `kq` is owned here.
-        let n = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, &mut event, 1, &wait) };
+        let mut event = exit_change(0);
+        // SAFETY: no changes and room for one event, as the counts say;
+        // `wait` lives for the call; `kq` is borrowed for it.
+        let n = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &wait) };
         match n {
             0 => return Event::TimedOut,
             n if n > 0 => {
@@ -383,7 +445,6 @@ fn exit_event_of(pid: i32, timeout: Duration) -> Event {
                     Event::Unavailable
                 };
             }
-            _ if errno() == libc::ESRCH => return Event::Exited,
             _ if errno() == libc::EINTR => {}
             _ => return Event::Unavailable,
         }
@@ -573,7 +634,7 @@ mod watch {
 
     use libc::pid_t;
 
-    use super::{Event, exit_event_of, lock};
+    use super::{Event, Registered, lock, register_exit_of};
 
     #[derive(Default)]
     struct Seen {
@@ -619,7 +680,11 @@ mod watch {
     /// Whether `pid`, any process, is gone (dead or dying) within
     /// `bound`; signals and reaps nothing.
     pub(crate) fn wait_gone(pid: i32, bound: Duration) -> bool {
-        exit_event_of(pid, bound) == Event::Exited
+        match register_exit_of(pid) {
+            Registered::Watching(mut wait) => wait(bound) == Event::Exited,
+            Registered::Gone => true,
+            Registered::Unavailable => false,
+        }
     }
 
     /// Waits until this process's child `pid` can be reaped, without
@@ -666,9 +731,10 @@ mod watch {
         Ok(unsafe { OwnedFd::from_raw_fd(copy) })
     }
 
-    /// Whether a process `pid` exists now (it may be a zombie not yet
-    /// reaped): a signal of number zero, which checks and sends nothing.
-    /// Never waits.
+    /// Whether a process `pid` exists now: a signal of number zero, which
+    /// checks and sends nothing. Never waits. It cannot tell a running
+    /// process from one that exited and is not yet reaped: a zombie
+    /// counts as there.
     pub(crate) fn still_there(pid: i32) -> bool {
         // SAFETY: signal zero delivers nothing; the call only checks that
         // the process exists and may be signalled.

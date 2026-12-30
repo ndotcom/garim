@@ -247,3 +247,27 @@ fn the_wake_is_a_wake_of_the_receivers_pipe() {
     assert_eq!(sender.put(&record(6)), Put::Done);
     assert_eq!(wake.wait(LONG), Woke::Record);
 }
+
+/// This test binary is not the helper started in a role: the helpers'
+/// take refuses and leaves descriptors 3 and 4, which this test holds as
+/// a pipe's ends (as a job server's could be), open and its own.
+#[test]
+fn the_helpers_take_refuses_outside_the_helper_binary() {
+    let held: Vec<std::fs::File> = (0..2)
+        .map(|_| std::fs::File::open("/dev/null").unwrap())
+        .collect();
+    let numbers: Vec<i32> = held.iter().map(AsRawFd::as_raw_fd).collect();
+    assert_eq!(
+        numbers,
+        [3, 4],
+        "3 and 4 were not free in this test process"
+    );
+    let (_sender, read) = pipe::to_child().unwrap();
+    let (write, _receiver, _wake) = pipe::from_child().unwrap();
+    drop(held);
+    let read = crate::macos::spawn::place_at(read, 3).unwrap();
+    let write = crate::macos::spawn::place_at(write, 4).unwrap();
+    assert!(pipe::inherited_for_helper().is_err());
+    assert!(pipe::check_inherited(3, 4).is_ok());
+    drop((read, write));
+}

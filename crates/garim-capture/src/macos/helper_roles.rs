@@ -408,6 +408,8 @@ pub const STATUS_UNKNOWN: &str = "status: unknown";
 /// The host's backend started the child, met it and sent its request to
 /// open, through the neutral sending of the request.
 pub const ASKED: &str = "host: started and asked";
+/// The child had already exited when the host role looked.
+pub const CHILD_ALREADY_GONE: &str = "host: the child had already exited";
 /// Begins the line with what a relayed child wrote to its pipe.
 pub const RELAY_PREFIX: &str = "relay: ";
 /// A second take of the inherited ends was refused.
@@ -507,8 +509,9 @@ pub fn wait_gone(pid: i32, bound: Duration) -> bool {
     spawn::wait_gone(pid, bound)
 }
 
-/// Whether the process `pid` exists now, without waiting (a zombie not
-/// yet reaped counts): for the tests, before they kill a child's host.
+/// Whether the process `pid` exists now, without waiting: for the tests,
+/// before they kill a child's host. It cannot tell a running child from
+/// one that exited and is not yet reaped (a zombie counts as there).
 pub fn still_there(pid: i32) -> bool {
     spawn::still_there(pid)
 }
@@ -704,10 +707,16 @@ fn start_and_hold(backend: &MacBackend, ask: bool, out: &mut dyn Write) -> Resul
         if !ask_to_open(&mut started.sender, START_VALUE, &device, asking) {
             return Err(Failed);
         }
-        say(out, ASKED);
-    } else {
-        say(out, STARTED);
     }
+    // The role holds the child itself: a non-blocking reap says whether it
+    // had already ended by itself, which a look from outside cannot tell
+    // from a zombie.
+    let line = match (started.child.has_exited(), ask) {
+        (true, _) => CHILD_ALREADY_GONE,
+        (false, true) => ASKED,
+        (false, false) => STARTED,
+    };
+    say(out, line);
     say_pid(out)?;
     wait_input_closed()?;
     drop(started);

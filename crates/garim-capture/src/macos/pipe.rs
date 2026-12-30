@@ -230,12 +230,25 @@ pub(crate) unsafe fn from_inherited() -> io::Result<(PipeSender, PipeReceiver, P
     Ok((PipeSender { fd: write }, receiver, wake))
 }
 
-/// [`from_inherited`] for the test helper's roles.
+/// [`from_inherited`] for the test helper's roles. Refuses, touching no
+/// descriptor, unless this process is the helper binary `capture-helper`
+/// started in a role (its first argument begins with `--role=`): a test
+/// that called a role in its own process would otherwise take 3 and 4
+/// from whatever holds them there (a job server's pipe).
 #[cfg(feature = "helper")]
 pub(crate) fn inherited_for_helper() -> io::Result<(PipeSender, PipeReceiver, PipeWake)> {
-    // SAFETY: each helper role is a process entry, started by a test or a
-    // role through `spawn` with the two ends at 3 and 4; nothing in the
-    // role's process owns them before this call.
+    let helper = std::env::current_exe()
+        .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "capture-helper"));
+    let in_a_role = std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first.as_encoded_bytes().starts_with(b"--role="));
+    if !(helper && in_a_role) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    // SAFETY: the guard above: this process is the helper binary started in
+    // a role, a process entry that a test or a role started through `spawn`
+    // with the two ends at 3 and 4; nothing in the role's process owns them
+    // before this call.
     unsafe { from_inherited() }
 }
 
