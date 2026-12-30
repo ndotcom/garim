@@ -342,6 +342,24 @@ fn handles_survive_the_camera_closing() {
     );
 }
 
+/// A mailbox closed while its publisher lives (the process camera's end
+/// closes them on the caller's thread): a later frame is not handed out
+/// and its slot goes back to the pool.
+#[test]
+fn a_put_into_a_closed_mailbox_is_dropped_and_frees_its_slot() {
+    let (mut publisher, mut receivers) = open(NonZeroU8::MIN);
+    for mailbox in &publisher.mailboxes {
+        mailbox.close();
+    }
+    publish_fill(&mut publisher, 1);
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).unwrap_err(),
+        other()
+    );
+    let free = publisher.slots.iter_mut().filter_map(Arc::get_mut).count();
+    assert_eq!(free, publisher.slots.len());
+}
+
 #[test]
 fn a_timeout_asks_the_backend_and_returns_its_error() {
     let unplugged = StageError::capture(CaptureErrorKind::NotFound);
