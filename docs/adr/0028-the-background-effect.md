@@ -800,9 +800,7 @@ designed. The sentences they correct are left above as accepted.
    when the effect is switched off (the output's copy at that thread's
    next attempt to send, as on a new generation), freed with the loop (a
    matte thread left behind keeps its own until its step returns or the
-   process ends; an inference thread left behind inside a detection that
-   does not return keeps its own input buffer as it keeps the frame it is
-   detecting), never logged, written or compared. On the first frame of a new capture generation
+   process ends; an inference thread left behind inside a step that does not return (a detection, a landmark run or the building of a model's session) keeps what it was working with until that step returns or the process ends: the frame it was given, its input buffers, its records of the faces it was tracking (the tracker's and the policy's, and the landmark stage's per-face state), and the stopped loop's settings and status; its camera mailbox can hold one newer frame, replaced by the newest while the camera still runs; none of it is sent, logged or written (maintainer, 2026-12-31: "전부 권고대로"; issue #1116)), never logged, written or compared. On the first frame of a new capture generation
    the store, the waiting input and the inference thread's input are
    zeroed at once; the output's copy at that thread's next attempt to
    send; the matte thread's input, smoothing state, probabilities and
