@@ -1610,11 +1610,14 @@ fn a_reopen_that_cannot_start_its_child_publishes_no_process_not_started() {
     rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
     let book = rig.backend.book();
     book.wait_count(&Call::Answered(Answer::StartFailed), 1);
-    // The first look takes what was published; the second asks the hook.
-    for _ in 0..2 {
-        if let Err(error) = receivers[0].next_frame(Duration::ZERO) {
-            assert_ne!(kind(error), CaptureErrorKind::ProcessNotStarted);
-        }
+    // The first look takes the act's published `Timeout`; the second asks
+    // the hook, which has no stored kind (the act cleared it, and a failed
+    // start stores none) and so answers a plain `Timeout`.
+    for look in 0..2 {
+        let Err(error) = receivers[0].next_frame(Duration::ZERO) else {
+            panic!("look {look} gave a frame");
+        };
+        assert_eq!(kind(error), CaptureErrorKind::Timeout, "look {look}");
     }
     rig.finish(camera);
 }
