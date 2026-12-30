@@ -64,6 +64,6 @@ help-stop-title = 映像を止めたいとき
 # draft (help): not yet confirmed by the maintainer
 help-stop-1 = 会議アプリにあるビデオ停止ボタンを使ってください。
 # draft (help): not yet confirmed by the maintainer
-help-exam-title = 試験・試験監督用のソフトウェア
+help-exam-title = 試験や試験監督用のソフトウェア
 # draft (help): not yet confirmed by the maintainer
-help-exam-1 = 試験・試験監督用のソフトウェアは、仮想カメラを受け付けなかったり、仮想カメラの使用を規則違反とみなしたりすることがあります。Garimは、そのようなソフトウェアで動作することを保証しません。
+help-exam-1 = 試験や試験監督用のソフトウェアは、仮想カメラを受け付けなかったり、仮想カメラの使用を規則違反とみなしたりすることがあります。Garimは、そのようなソフトウェアで動作することを保証しません。
