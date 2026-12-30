@@ -268,13 +268,15 @@ fn open_through_hands_the_question_on() {
     rig.listing.set(Ok(vec![listed("camera-a")]));
     let device = DeviceId(String::from("camera-a"));
     let asked = AtomicUsize::new(0);
-    let wanted = || {
-        asked.fetch_add(1, Ordering::SeqCst);
-        false
-    };
+    let wanted = || asked.fetch_add(1, Ordering::SeqCst) == 0;
     let result = open_through(&rig.capture, &device, rig.request(), &wanted);
+    // Two asks: the process capture's `unstarted_while` asks once before
+    // anything and once after its reservation, before it starts a child,
+    // where this question's no ends the open. A body here that asked the
+    // question once itself and then opened without it would ask once and
+    // start a child; so the count follows the process capture's ask sites.
     assert_eq!(result.err().map(kind), Some(CaptureErrorKind::Other));
-    assert!(asked.load(Ordering::SeqCst) > 0);
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
     assert_eq!(rig.backend.starts(), 0);
 }
 

@@ -252,7 +252,8 @@ pub(super) fn open_through<B: Backend, L: Capture + Send + Sync + 'static>(
 /// as `open` does, and with `Other` when the caller's question said no
 /// while the open waited: no child is started when it said no before the
 /// start; a started child is terminated and its end is reported by
-/// `left_behind`.
+/// `left_behind`. The wait for an earlier child's exit is not cut short by
+/// it, and nothing is asked once the child said it opened.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsCapture;
 
