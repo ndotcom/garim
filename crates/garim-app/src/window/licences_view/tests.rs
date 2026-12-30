@@ -367,7 +367,7 @@ fn the_windows_only_entries_and_onnx_runtime_follow_the_system() {
 }
 
 /// Every attribution is quoted from its record: whole trimmed lines of its
-/// licence file (but YuNet's, below), Pretendard's two first lines joined,
+/// licence file (but YuNet's, below), Pretendard JP's two first lines joined,
 /// or a substring of its `THIRD_PARTY.md` row.
 #[test]
 fn each_attribution_is_quoted_from_its_licence_file() {
