@@ -119,8 +119,8 @@ highest first: Normal camera in use > Setup needed > Face covered > Resting.
 | Solid mask | 얼굴 가리는 중 / Face covered | An app reads Garim Camera |
 | Hollow mask | 쉬는 중 / Resting | No process that this Garim started holds a camera, and no application reads Garim Camera. It claims what Garim knows and no more: Garim does not see the device or its light (ADR-0032; until 2026-12-29 this row was also said while the camera was on for the window's own preview, which was wrong) |
 | Hollow mask | 미리보기 중 / Previewing | The camera is on and nothing is sent to an application (a live loop whose picture goes to no application; a known count of none) |
-| Hollow mask | 카메라를 닫는 중 / Closing the camera | A loop's camera is being ended and the end has not returned |
-| Mask with dot | 카메라를 놓지 못함 / Camera not released | The camera's end has not returned within five seconds: something needs the user (quitting Garim releases it) |
+| Hollow mask | 카메라를 닫는 중 / Closing the camera | A camera's end is awaited and has not returned: a loop's camera is being ended, or a capture process that a start left behind (a start that failed, or one given up because it was no longer wanted) has not exited |
+| Mask with dot | 카메라를 놓지 못함 / Camera not released | The camera's end has not returned within five seconds (for a capture process a start left behind: of that start's return): something needs the user (quitting Garim releases it) |
 
 While the setup guide's checking frame stands, shown or not, the tray
 reads 준비 중; on a setup step it reads 설정 필요. A launch with camera
@@ -154,9 +154,9 @@ The tray decides in this order; the first match wins.
 | 1 | A bare face is sent, was the last thing sent, or is shown in the window ("show as is") | Camera | The bare-face warning first |
 | 2 | A meeting app reads the normal camera | Camera | That row's sentence |
 | 3 | Camera permission not decided yet or off, or Garim Camera missing | Mask with dot | That row's sentence |
-| 3a | The camera's end has not returned within five seconds of being asked (a set-up row, 3, comes before it) | Mask with dot | "Garim couldn't release the camera. Quitting Garim releases it" / "가림이 카메라를 놓지 못했어요. 가림을 종료하면 풀려요" |
-| 3b | A loop's camera is being ended and the end has not returned | Hollow mask | 카메라를 닫는 중 / Closing the camera |
-| 4 | No loop runs or is starting, nothing asks for one (window hidden, no reader known) and no camera's end is awaited, whatever earlier start error other than camera permission was kept | Hollow mask | 쉬는 중 / Resting |
+| 3a | The camera's end has not returned within five seconds of being asked (for a capture process a start left behind: of that start's return) (a set-up row, 3, comes before it) | Mask with dot | "Garim couldn't release the camera. Quitting Garim releases it" / "가림이 카메라를 놓지 못했어요. 가림을 종료하면 풀려요" |
+| 3b | A camera's end is awaited and has not returned: a loop's camera is being ended, or a capture process that a start left behind (a start that failed, or one given up because it was no longer wanted) has not exited | Hollow mask | 카메라를 닫는 중 / Closing the camera |
+| 4 | No loop runs or is starting, nothing asks for one (window hidden, no reader known) and no camera's end is awaited (a capture process left behind by a start counts as an awaited end), whatever earlier start error other than camera permission was kept | Hollow mask | 쉬는 중 / Resting |
 | 4a | A live loop's picture goes to no application (a known count of none, and none until a moment ago); where the reader count is unknown the tray keeps the solid mask and the row's badge as before | Hollow mask | 미리보기 중 / Previewing |
 | 5 | A loop runs and gives no covered picture: stopped, another program feeds Garim Camera, inference unavailable, Garim Camera cannot be fed | Mask with dot | That row's sentence |
 | 6 | Starting, preparing | Hollow mask | That row's sentence |
@@ -175,11 +175,24 @@ an end is awaited the row is the badge "카메라를 닫는 중 / Closing the
 camera" with no strip and no picture, and "준비 중 / Getting ready" follows
 only when a start really begins; when the end is overdue the row is the
 badge "카메라를 놓지 못함 / Camera not released" with the sentence of row
-3a as its strip, no button and no picture. Limits until the capture
-process exists: on Windows an overdue end cannot be known yet (the close
-returns within a second while its thread may still hold the device), so
-rows 3a is not reached there; and a camera that Garim itself still holds
-can still be reported as "another app may be using it" at the next open.
+3a as its strip, no button and no picture. The same row is shown after a
+start that failed or was given up while a capture process it left has not
+exited: "Closing the camera", with no strip, no button and no picture,
+also where the start failed: the failed start's own row and its "Try
+again" follow only when that process has exited, and no start is made
+before. When that process does not exit, the row is "Camera not released"
+with the sentence of row 3a and no button: "Try again" is not offered,
+because no start can be made until Garim is quit. After a start that was
+given up (the window was hidden or the screen locked while it started,
+with no application reading Garim Camera) nothing else is shown: no start
+error is kept, and the next time the window is shown the start is made
+again. With the capture process, "Closing the camera" is shown for at
+least one of the keeper's turns after a start whose capture process had
+not exited when the start returned (ADR-0032's amendment of 2026-12-31).
+A limit where the camera is opened in Garim's own process (macOS and
+Linux at this writing; on Windows it is in a capture process since
+#1112): a camera that Garim itself still holds can still be reported as
+"another app may be using it" at the next open.
 Wording to be reviewed by the maintainer.)
 (Row 6a entered by the coordinator on 2026-12-11: with the window hidden
 the tray is the status line, so a frame that goes out without a matte is
