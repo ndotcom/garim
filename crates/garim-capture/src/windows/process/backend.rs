@@ -210,12 +210,21 @@ pub(super) fn open_through<B: Backend, L: Capture + Send + Sync + 'static>(
 /// `--capture-process=` (`capture_process::enter`): the child is the
 /// current executable.
 ///
-/// `open` fails as the process capture's does (`ProcessNotStarted` when no
-/// child could be started, or while one that was terminated has not
-/// exited; the child's own kind when its open failed; `Timeout` past
-/// 15 s; `Other` for a child that ended or wrote what a child never
-/// writes), and before that with `NotFound` for a device not listed and
-/// with a listing's own error.
+/// `formats` runs in this process and activates the device to read its
+/// types, as listing does (`MediaFoundation::formats`).
+///
+/// `open` fails, before any child is started, with a listing's own error,
+/// `NotFound` for a device not listed or an id longer than 448 bytes,
+/// `Other` for a size no ring holds (an odd width), and
+/// `FormatNotOffered` for an odd height (the hand-off's refusal); and then
+/// as the process capture's `open` does: `ProcessNotStarted` while another
+/// camera of this process is open or still starting (the in-process
+/// backend answered `Busy` there), after waiting up to
+/// [`END_FINAL_BOUND`](crate::END_FINAL_BOUND) for one that was
+/// terminated, and when no child could be started or asked to open; the
+/// child's own kind when its open failed; `Timeout` past 15 s; and `Other`
+/// for a child that ended or wrote what a child never writes, and when the
+/// reader thread cannot be started.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsCapture;
 

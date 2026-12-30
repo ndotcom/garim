@@ -284,7 +284,9 @@ fn new_hand_off(
 /// process cannot open another camera (`Busy`). The product's camera
 /// (`process::WindowsCapture`, ADR-0032) runs this camera in a capture
 /// process, which its host terminates instead, so what is leaked there
-/// ends with that process.
+/// ends with that process when it exits; a child that does not exit after
+/// its terminate is ADR-0032's stated limit (its amendment of 2026-12-29,
+/// item 10).
 ///
 /// Its receivers can get `Busy` from the stream when another program holds
 /// the camera: Windows reports it at the first frame, not at open.

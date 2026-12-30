@@ -52,11 +52,13 @@ pub(crate) fn enter(token: &OsStr, hardened: bool) -> ! {
     ender.end(caught(|| run(token, hardened, Hooks::NONE, &ender)))
 }
 
-/// `run`'s code, or [`EXIT_PANICKED`] when it panics: a panic before the
-/// loop's own catch (the hardening read-back, the token, `take`, the set-up
-/// of the queues and the watch) then ends the process through the
-/// [`Ender`] too, with the first code decided, instead of unwinding out of
-/// `main` with the runtime's own exit.
+/// `run`'s code, or [`EXIT_PANICKED`] for a panic that unwinds out of
+/// `run`: in the steps before the loop's own catch (for example the
+/// hardening read-back, the token, `take`, the set-up of the queues and
+/// the watch), or in a drop on its way out. Such a panic then ends the
+/// process through the [`Ender`] too, instead of unwinding out of `main`
+/// with the runtime's own exit. Only the code `run` would have returned is
+/// replaced: a code already marked through the `Ender` stands.
 pub(super) fn caught(run: impl FnOnce() -> u8) -> u8 {
     catch_unwind(AssertUnwindSafe(run)).unwrap_or(EXIT_PANICKED)
 }

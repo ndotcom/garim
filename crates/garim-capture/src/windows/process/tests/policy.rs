@@ -444,25 +444,29 @@ const CHILD_KINDS: [CaptureErrorKind; 7] = [
 fn the_windows_policy_never_gives_process_not_started() {
     // `ProcessNotStarted` is the open's answer alone (ADR-0032): after the
     // open, a reopen whose child could not be started publishes a camera's
-    // words, so the hook never stores that kind by itself.
+    // words. So the hook gives exactly what the policy stores, and none of
+    // the values below is `ProcessNotStarted`. `when_gone` changes none of
+    // them: it is read only by the device rule.
     for when_gone in [WhenGone::NotFound, WhenGone::OpenDefault] {
         for kind in CHILD_KINDS {
             let mut rig = rig(when_gone);
             let now = rig.now();
             rig.policy.lost(kind, now);
-            assert_ne!(rig.silent(), Some(CaptureErrorKind::ProcessNotStarted));
+            assert_eq!(rig.silent(), Some(kind), "{kind:?}, {when_gone:?}");
         }
         for answer in [
             Answer::StartFailed,
             Answer::OldChildNotEnded,
             Answer::ChildEnded,
         ] {
+            // The act begins a new session with nothing stored, and none of
+            // these answers stores a kind or marks the device not listed.
             let mut rig = rig(when_gone);
             rig.act();
             rig.answer(answer);
-            assert_ne!(rig.silent(), Some(CaptureErrorKind::ProcessNotStarted));
+            assert_eq!(rig.silent(), None, "{answer:?}, {when_gone:?}");
             rig.advance(10_000);
-            assert_ne!(rig.silent(), Some(CaptureErrorKind::ProcessNotStarted));
+            assert_eq!(rig.silent(), None, "{answer:?}, {when_gone:?}, 10 s on");
         }
     }
 }

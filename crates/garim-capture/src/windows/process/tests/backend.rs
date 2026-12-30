@@ -21,7 +21,7 @@ use crate::capture::{CaptureRequest, Device, DeviceId, EndState, Ends, Haste, Wh
 use crate::convert::Layout;
 use crate::fake::FakePicture;
 use crate::process::fake::{FakeBackend, FakeClock, FakeListing};
-use crate::process::host::ProcessCapture;
+use crate::process::host::{ProcessCamera, ProcessCapture};
 use crate::process::ring::words_for;
 use crate::process::seams::{Backend, Region, StartError};
 
@@ -167,6 +167,25 @@ impl Rig {
         }
     }
 
+    /// Ends `camera` in haste, waits for `Ended`, and joins every child.
+    fn finish(&self, camera: ProcessCamera<FakeBackend>) {
+        let start = Instant::now();
+        let mut ending = Box::new(camera).end(Haste::Leaving, start);
+        for child in self.backend.children() {
+            child.release();
+        }
+        loop {
+            match ending.state(start) {
+                EndState::Ending => thread::yield_now(),
+                other => {
+                    assert!(matches!(other, EndState::Ended(_)));
+                    break;
+                }
+            }
+        }
+        self.backend.join_children();
+    }
+
     fn request(&self) -> CaptureRequest {
         CaptureRequest {
             output_size: FrameSize::new(4, 2).unwrap(),
@@ -212,19 +231,24 @@ fn a_listed_device_is_opened_through_the_process() {
     let picture = FakePicture::marker(Layout::Bgra, rig.request().output_size);
     child.system.deliver(&picture.picture(), rig.clock.now());
     assert!(receivers[0].next_frame(Duration::from_secs(3600)).is_ok());
-    let start = Instant::now();
-    let mut ending = Box::new(camera).end(Haste::Leaving, start);
-    child.release();
-    loop {
-        match ending.state(start) {
-            EndState::Ending => thread::yield_now(),
-            other => {
-                assert!(matches!(other, EndState::Ended(_)));
-                break;
-            }
-        }
-    }
-    rig.backend.join_children();
+    rig.finish(camera);
+}
+
+#[test]
+fn a_second_open_while_a_camera_is_open_is_process_not_started() {
+    let rig = Rig::new();
+    rig.listing.set(Ok(vec![listed("camera-a")]));
+    let device = DeviceId(String::from("camera-a"));
+    let (camera, _receivers) = open_through(&rig.capture, &device, rig.request()).unwrap();
+    // The first child lives and was not terminated: the gate refuses at
+    // once, without waiting on the clock.
+    let second = open_through(&rig.capture, &device, rig.request());
+    assert_eq!(
+        second.err().map(kind),
+        Some(CaptureErrorKind::ProcessNotStarted)
+    );
+    assert_eq!(rig.backend.starts(), 1);
+    rig.finish(camera);
 }
 
 /// `text` with LF line ends, and the same with CRLF: a checkout may have
