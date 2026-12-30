@@ -5912,13 +5912,13 @@ mod tests {
     /// row's start after a CJK character: for each such mark the Japanese
     /// values hold (derived from the copied list and pinned: `、 。 ？ ！ …`
     /// and `] ) : .`), `漢字<mark>` six times (enough to wrap at eight em,
-    /// few enough to keep the test under a second) is laid out at every
-    /// width from a floor up to eight em, and no row after the first
-    /// begins with the mark. The floor is the widest `字` plus mark, plus
-    /// a tenth of the font size: below it a row holds only `字` and the
-    /// engine's last resort begins the next row with the mark, which is
-    /// right. The step is one point, well under half an em, because a
-    /// half-width mark ends a row only in a band about one em wide.
+    /// few enough to keep the test short) is laid out at every width from
+    /// a floor up to eight em, and no row after the first begins with the
+    /// mark. The floor is the widest `字` plus mark, plus a tenth of the
+    /// font size: below it a row holds only `字` and the engine's last
+    /// resort begins the next row with the mark, which is right. The step
+    /// is one point, well under half an em, because a half-width mark
+    /// ends a row only in a band about one em wide.
     /// Premises: some width wraps, and at some width a row before the last
     /// ends with the mark. When a text brings a new such mark (`々` in
     /// 様々), the pin fails: add the mark to the pinned list, nothing else.
