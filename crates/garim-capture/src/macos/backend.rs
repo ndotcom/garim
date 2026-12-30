@@ -41,7 +41,7 @@ use crate::macos::peer::OwnIdentity;
 use crate::macos::pipe::{self, FrameNotify, PipeReceiver, PipeSender, PipeWake};
 use crate::macos::rendezvous::{Endpoint, Patience, SpawnValue, join};
 use crate::macos::spawn::{SpawnPlan, exit_now, spawn};
-use crate::process::child::{ChildSide, EXIT_CHANNEL_ENDED, EXIT_REFUSED, Exit, run_until};
+use crate::process::child::{ChildSide, EXIT_CHANNEL_ENDED, EXIT_REFUSED, Ender, Exit, run_until};
 use crate::process::policy::ReopenPolicy;
 use crate::process::ring::words_for;
 use crate::process::seams::{
@@ -275,7 +275,8 @@ pub(crate) fn serve<S: Capture>(system: &S, hardened: bool, name: &CStr) -> ! {
     };
     let sender = Arc::new(Mutex::new(sender));
     let exit: Exit = Arc::new(|code| exit_now(code));
-    let notify = FrameNotify::new(Arc::clone(&sender), Arc::clone(&exit));
-    let side = ChildSide::new(Arc::new(region), sender, receiver, wake, notify, exit);
+    let ender = Ender::new(exit);
+    let notify = FrameNotify::new(Arc::clone(&sender), ender.clone());
+    let side = ChildSide::new(Arc::new(region), sender, receiver, wake, notify, ender);
     exit_now(run_until(system, side, hardened))
 }

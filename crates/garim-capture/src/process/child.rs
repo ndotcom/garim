@@ -59,6 +59,33 @@ const FRAME_WAIT: Duration = Duration::from_secs(1);
 /// report and runs no tidy stop; the fake's ends only its thread.
 pub(crate) type Exit = Arc<dyn Fn(u8) -> ! + Send + Sync>;
 
+/// The one way the child's process ends: through the cell, so that the
+/// code that stands is the first one decided, whoever decides it (the
+/// camera path's return, the channel thread, the state sink, the logger, a
+/// backend's own notify path or host watch). A backend makes it before a
+/// second thread exists that may end the child, and hands clones to each.
+#[derive(Clone)]
+pub(crate) struct Ender {
+    cell: Arc<Cell>,
+    exit: Exit,
+}
+
+impl Ender {
+    /// The handle over the backend's `exit`, with a cell of its own.
+    pub(crate) fn new(exit: Exit) -> Ender {
+        Ender {
+            cell: Arc::default(),
+            exit,
+        }
+    }
+
+    /// Ends the process with the first code decided; `code` stands only if
+    /// none was, and is marked so that a later end carries it.
+    pub(crate) fn end(&self, code: u8) -> ! {
+        (self.exit)(self.cell.end(code))
+    }
+}
+
 /// The child's one sender, shared by everything that sends.
 type SharedSender = Arc<Mutex<dyn Sender>>;
 
@@ -73,7 +100,7 @@ fn send(sender: &Mutex<dyn Sender>, record: Record) -> Put {
 }
 
 /// What a backend hands [`run_until`]: the child's ends of the region and
-/// the channel, the frame signal, and its `exit`.
+/// the channel, the frame signal, and its [`Ender`].
 pub(crate) struct ChildSide<R, S, Rx, W, N> {
     region: Arc<R>,
     sender: Arc<Mutex<S>>,
@@ -82,7 +109,7 @@ pub(crate) struct ChildSide<R, S, Rx, W, N> {
     notify: N,
     states: StateSink,
     logger: Logger,
-    exit: Exit,
+    ender: Ender,
 }
 
 impl<R: Region, S: Sender, Rx: Receiver, W: Wake, N: Notify> ChildSide<R, S, Rx, W, N> {
@@ -94,25 +121,25 @@ impl<R: Region, S: Sender, Rx: Receiver, W: Wake, N: Notify> ChildSide<R, S, Rx,
         receiver: Rx,
         wake: W,
         notify: N,
-        exit: Exit,
+        ender: Ender,
     ) -> ChildSide<R, S, Rx, W, N> {
         let shared: SharedSender = sender.clone();
         ChildSide {
             region,
             states: StateSink {
                 sender: Arc::clone(&shared),
-                exit: Arc::clone(&exit),
+                ender: ender.clone(),
             },
             logger: Logger {
                 sender: shared,
-                exit: Arc::clone(&exit),
+                ender: ender.clone(),
                 dropped: Arc::default(),
             },
             sender,
             receiver,
             wake,
             notify,
-            exit,
+            ender,
         }
     }
 
@@ -133,14 +160,15 @@ impl<R: Region, S: Sender, Rx: Receiver, W: Wake, N: Notify> ChildSide<R, S, Rx,
 #[derive(Clone)]
 pub(crate) struct StateSink {
     sender: SharedSender,
-    exit: Exit,
+    ender: Ender,
 }
 
 impl StateSink {
-    /// Sends `what`; on failure the process exits with code 1 here.
+    /// Sends `what`; on failure the process ends here, with the code
+    /// already decided or else 1.
     pub(crate) fn report(&self, what: ChildState) {
         if send(&self.sender, Record::State { what }) != Put::Done {
-            (self.exit)(EXIT_CHANNEL_ENDED)
+            self.ender.end(EXIT_CHANNEL_ENDED)
         }
     }
 }
@@ -149,7 +177,7 @@ impl StateSink {
 #[derive(Clone)]
 pub(crate) struct Logger {
     sender: SharedSender,
-    exit: Exit,
+    ender: Ender,
     /// Lines a full channel dropped, not yet told.
     dropped: Arc<AtomicU64>,
 }
@@ -157,7 +185,7 @@ pub(crate) struct Logger {
 impl Logger {
     /// Sends the line `code` with `numbers`. A full channel drops it and
     /// counts it; the count goes first in the next line that fits. A host
-    /// that is gone ends the child here (code 1).
+    /// that is gone ends the child here (the code already decided, or 1).
     pub(crate) fn log(&self, code: u16, numbers: [u64; 3]) {
         let put = {
             let mut sender = lock(&self.sender);
@@ -183,7 +211,7 @@ impl Logger {
             Put::Full => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
-            Put::PeerGone => (self.exit)(EXIT_CHANNEL_ENDED),
+            Put::PeerGone => self.ender.end(EXIT_CHANNEL_ENDED),
         }
     }
 }
@@ -201,12 +229,11 @@ struct OpenRequest {
 #[derive(Default)]
 struct Cell {
     request: Mutex<Option<OpenRequest>>,
-    /// The code the process is ending with: the first decided, by either
-    /// thread (the camera path marks it at `run_until`'s return; the early
-    /// return when the channel thread cannot be started marks nothing, and
-    /// needs no mark: nothing else holds the cell then); 0 before. Read by
-    /// the camera thread, so that where `exit` ends only its own thread
-    /// (the fake) the camera thread ends too.
+    /// The code the process is ending with: the first decided, by any
+    /// holder of the [`Ender`] or by the camera path at each of
+    /// `run_until`'s returns; 0 before. Read by the camera thread, so that
+    /// where `exit` ends only its own thread (the fake) the camera thread
+    /// ends too.
     ended: AtomicU8,
     turn: Condvar,
 }
@@ -290,42 +317,32 @@ impl Assembly {
     }
 }
 
-/// Marks the cell ended and exits the process with the code that stands.
-fn end(cell: &Cell, exit: &Exit, code: u8) -> ! {
-    exit(cell.end(code))
-}
-
 /// The channel thread's body: reads records until the channel ends, which
 /// exits the process at once. A panic exits with 3.
-fn channel_thread(mut receiver: impl Receiver, mut wake: impl Wake, cell: &Cell, exit: &Exit) {
+fn channel_thread(mut receiver: impl Receiver, mut wake: impl Wake, ender: &Ender) {
     let _: Result<(), _> = catch_unwind(AssertUnwindSafe(|| {
-        read_requests(&mut receiver, &mut wake, cell, exit)
+        read_requests(&mut receiver, &mut wake, ender)
     }));
-    end(cell, exit, EXIT_PANICKED)
+    ender.end(EXIT_PANICKED)
 }
 
-fn read_requests(
-    receiver: &mut impl Receiver,
-    wake: &mut impl Wake,
-    cell: &Cell,
-    exit: &Exit,
-) -> ! {
+fn read_requests(receiver: &mut impl Receiver, wake: &mut impl Wake, ender: &Ender) -> ! {
     let mut decoder = Decoder::default();
     let mut assembly = Assembly::default();
     loop {
         match decoder.next(|into| receiver.take(into).ok()) {
             Decoded::Record(record) => match assembly.add(record) {
-                Ok(Some(request)) => cell.put(request),
+                Ok(Some(request)) => ender.cell.put(request),
                 Ok(None) => {}
-                Err(Malformed) => end(cell, exit, EXIT_REFUSED),
+                Err(Malformed) => ender.end(EXIT_REFUSED),
             },
             Decoded::Nothing => {
                 if wake.wait(CHANNEL_WAIT) == Woke::PeerGone {
-                    end(cell, exit, EXIT_CHANNEL_ENDED)
+                    ender.end(EXIT_CHANNEL_ENDED)
                 }
             }
-            Decoded::PeerEnded => end(cell, exit, EXIT_CHANNEL_ENDED),
-            Decoded::Malformed => end(cell, exit, EXIT_REFUSED),
+            Decoded::PeerEnded => ender.end(EXIT_CHANNEL_ENDED),
+            Decoded::Malformed => ender.end(EXIT_REFUSED),
         }
     }
 }
@@ -338,15 +355,18 @@ fn read_requests(
 /// the process's own hardening: false refuses (2) before any camera is
 /// opened.
 ///
-/// The code this returns is the one the process ends with when the
-/// channel thread ends it later: the code marked first, by this function
-/// at its return or by the channel thread before it, stands for both (the
-/// early return when the channel thread cannot be started marks nothing,
-/// and needs no mark: nothing else holds the cell then). Not covered: the
-/// host may end the child first (its own terminate, or its letting go in
-/// answer to a record the child sent, such as `Failed`,
-/// before this function has returned); a backend's host watch and
-/// `StateSink::report`/`Logger::log` end the process with 1 directly.
+/// The code this returns is marked in the side's cell before it returns,
+/// and the code that stands is the first one marked, so that whatever ends
+/// the process (this function's caller, the channel thread, the state
+/// sink, the logger, a backend's notify path, and on Windows the host watch
+/// and `run_with`'s returns, each through the [`Ender`]) carries the one
+/// first decided. Not covered: the host may end the child from outside
+/// first (its own terminate, or its letting go in answer to a record the
+/// child sent, such as `Failed`, before this function has returned); a
+/// panic that aborts inside a system callback ends the process with the
+/// system's own status (on macOS the fatal-signal handler's); and a panic
+/// in the drops after the mark (a backend wrapper's own code) is not seen
+/// by the cell.
 pub(crate) fn run_until<S, R, Tx, Rx, W, N>(
     system: &S,
     side: ChildSide<R, Tx, Rx, W, N>,
@@ -366,17 +386,18 @@ where
         receiver,
         wake,
         mut notify,
-        exit,
+        ender,
         ..
     } = side;
-    let cell = Arc::new(Cell::default());
-    let reading = Arc::clone(&cell);
+    let cell = Arc::clone(&ender.cell);
     let channel = thread::Builder::new()
         .name(String::from("garim-capture-channel"))
-        .spawn(move || channel_thread(receiver, wake, &reading, &exit));
-    // The channel thread is detached: the process's exit ends it.
+        .spawn(move || channel_thread(receiver, wake, &ender));
+    // The channel thread is detached: the process's exit ends it. Marked as
+    // every return is: a backend's own threads may already hold the
+    // `Ender`.
     if channel.is_err() {
-        return EXIT_CHANNEL_ENDED;
+        return cell.end(EXIT_CHANNEL_ENDED);
     }
     let sender: SharedSender = sender;
     let camera = Camera {
@@ -570,7 +591,8 @@ mod tests {
         process: Arc<FakeProcess>,
         system: FakeSystem,
         to_child: Option<FakeSender>,
-        from_child: FakeReceiver,
+        /// The host's receiving end; `None` once a test has dropped it.
+        from_child: Option<FakeReceiver>,
         wake: FakeWake,
         decoder: Decoder,
         region: Arc<FakeRegion>,
@@ -603,7 +625,7 @@ mod tests {
             child_rx,
             child_wake,
             notify,
-            process.exit(),
+            Ender::new(process.exit()),
         );
         (side, to_child, from_child, wake, region, probe)
     }
@@ -637,7 +659,7 @@ mod tests {
                 process,
                 system,
                 to_child: Some(to_child),
-                from_child,
+                from_child: Some(from_child),
                 wake,
                 decoder: Decoder::default(),
                 region,
@@ -669,7 +691,7 @@ mod tests {
         /// comes: the test's timeout is the oracle).
         fn next_record(&mut self) -> Record {
             loop {
-                let from_child = &mut self.from_child;
+                let from_child = self.from_child.as_mut().unwrap();
                 match self.decoder.next(|into| from_child.take(into).ok()) {
                     Decoded::Record(record) => return record,
                     Decoded::Nothing => {
@@ -991,6 +1013,111 @@ mod tests {
     fn a_refusals_2_stands_when_the_channel_ends_after_the_return() {
         let (child, returned, release) = held_after_return(FakeSystem::new(), false);
         the_returned_code_stands_then_finish(child, &returned, release, EXIT_REFUSED);
+    }
+
+    /// A child whose `run_until` returned 3 (a panicking open) and is held
+    /// before its exit, with the host's receiving end dropped (its sender
+    /// kept, so the channel thread does not end first): the code returned
+    /// and the sender that lets it go on.
+    fn panicked_with_a_dead_channel() -> (Child, mpsc::Sender<()>) {
+        let (mut child, returned, release) =
+            held_after_return(FakeSystem::new().panicking_open(), true);
+        child.ask_to_open(START);
+        assert_eq!(returned.recv(), Ok(EXIT_PANICKED));
+        child.from_child = None;
+        (child, release)
+    }
+
+    #[test]
+    fn a_state_report_on_a_dead_channel_after_a_decided_code_ends_with_that_code() {
+        let (child, release) = panicked_with_a_dead_channel();
+        let states = child.states.clone();
+        let reporting = child
+            .process
+            .spawn(move || states.report(ChildState::Disconnected));
+        reporting.join().unwrap();
+        assert_eq!(child.process.wait_code(), EXIT_PANICKED);
+        drop(release);
+        assert_eq!(child.finish(), EXIT_PANICKED);
+    }
+
+    #[test]
+    fn a_log_on_a_dead_channel_after_a_decided_code_ends_with_that_code() {
+        let (child, release) = panicked_with_a_dead_channel();
+        let logger = child.logger.clone();
+        let logging = child.process.spawn(move || logger.log(0x0100, [1, 2, 3]));
+        logging.join().unwrap();
+        assert_eq!(child.process.wait_code(), EXIT_PANICKED);
+        drop(release);
+        assert_eq!(child.finish(), EXIT_PANICKED);
+        // A full channel only drops the line: the child goes on.
+        let process = FakeProcess::new();
+        let (side, _to_child, _from_child, _wake, _region, _probe) = side(&process, 0);
+        side.logger().log(0x0100, [1, 2, 3]);
+        assert!(!process.has_exited());
+    }
+
+    #[test]
+    fn an_end_marks_the_cell_so_a_later_end_carries_its_code() {
+        let codes = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&codes);
+        let ender = Ender::new(Arc::new(move |code| {
+            recorded.lock().unwrap().push(code);
+            panic!("the child exits {code}");
+        }));
+        for code in [EXIT_CHANNEL_ENDED, EXIT_REFUSED] {
+            let ending = ender.clone();
+            assert!(std::thread::spawn(move || ending.end(code)).join().is_err());
+        }
+        assert_eq!(
+            *codes.lock().unwrap(),
+            [EXIT_CHANNEL_ENDED, EXIT_CHANNEL_ENDED]
+        );
+    }
+
+    /// A sink that exited without marking the cell fails the direct check
+    /// of the cell after the report; as a second check the camera thread,
+    /// over a camera that stays open, returns only once the cell holds a
+    /// code (the host's sender is kept until it has), so it would hang.
+    #[test]
+    fn the_sinks_end_with_1_when_nothing_was_decided() {
+        let process = FakeProcess::new();
+        let (side, mut to_child, mut from_child, mut wake, _region, _probe) = side(&process, ROOMY);
+        let states = side.states();
+        let ender = side.ender.clone();
+        let exit = process.exit();
+        let system = FakeSystem::new();
+        let running = system.clone();
+        let camera = process.spawn(move || exit(run_until(&running, side, true)));
+        let mut asked = vec![Record::Start { value: START }];
+        asked.extend(device_chunks(&FakeSystem::device()).unwrap());
+        asked.push(Record::Open {
+            size: size(),
+            fps: std::num::NonZeroU32::MIN,
+        });
+        for record in asked {
+            assert_eq!(to_child.put(&record.encode()), Put::Done);
+        }
+        // Streaming: `Opened` has come.
+        let mut decoder = Decoder::default();
+        loop {
+            match decoder.next(|into| from_child.take(into).ok()) {
+                Decoded::Record(record) => {
+                    break assert_eq!(record, Record::Opened { size: size() });
+                }
+                Decoded::Nothing => {
+                    wake.wait(LONG);
+                }
+                other => panic!("the child's channel gave {other:?}"),
+            }
+        }
+        drop(from_child);
+        let reporting = process.spawn(move || states.report(ChildState::Disconnected));
+        reporting.join().unwrap();
+        assert_eq!(ender.cell.ended(), Some(EXIT_CHANNEL_ENDED));
+        assert_eq!(process.wait_code(), EXIT_CHANNEL_ENDED);
+        camera.join().unwrap();
+        drop(to_child);
     }
 
     #[test]
