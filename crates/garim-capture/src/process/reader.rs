@@ -649,7 +649,22 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
 
     /// The stream fails with `kind`, the policy is told, and the child is
     /// given up. Nothing restarts by itself.
+    ///
+    /// While the camera closes it is none of that: the end's ask (its
+    /// sender's drop, made after `closing` was set under the lock) ends the
+    /// child's channel, so an end seen in a turn that began before the
+    /// close is the end that was asked. The child is let go as `close`
+    /// lets it go, not terminated (the ending terminates at its bounds),
+    /// and nothing is published or told to the policy; the callers see
+    /// `live` gone, as after a loss, and the next turn closes. This covers
+    /// a child that has opened: inside a reopen's wait the give-up paths
+    /// of `answer_next` and `failed_next` still terminate, on purpose (a
+    /// child that never opened is ended, not asked).
     fn lose(&mut self, kind: CaptureErrorKind) {
+        if self.closing() {
+            self.live = None;
+            return;
+        }
         self.publish_loss(kind);
         self.give_up();
     }
@@ -913,9 +928,11 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
         }
     }
 
-    /// The new child's first loss, published once.
+    /// The new child's first loss, published once; given up also while
+    /// closing (see `lose`).
     fn failed_next(&mut self, kind: CaptureErrorKind) {
-        self.lose(kind);
+        self.publish_loss(kind);
+        self.give_up();
         self.answer(Answer::Failed);
     }
 }
