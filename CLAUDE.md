@@ -155,7 +155,7 @@ All rules here and under `.claude/rules/` are binding as written.
 - `platform/windows/`   C++ DirectShow source filter (x86, x64 and Arm64X
   DLLs; ADR-0009)
 - `platform/linux/`     v4l2loopback / PipeWire helpers (Rust)
-- `assets/fonts/`       bundled UI typeface (Pretendard, OFL-1.1; ship the
+- `assets/fonts/`       bundled UI typeface (Pretendard JP, OFL-1.1; ship the
   files unmodified with `OFL.txt`, see ADR-0005)
 - `assets/backgrounds/` default background images (24 generated pictures,
   1280×720 JPEG, with `SOURCES.md`; ADR-0031)
