@@ -8,7 +8,9 @@
 //! the system for the device's own YUV code (`420v` for Motion-JPEG, which
 //! the system then decodes), and converts each buffer once, on the private
 //! serial capture queue, into the pool. Errors after open arrive through
-//! notifications and the receivers' timeout hook and reach every receiver.
+//! notifications and the receivers' timeout hook and reach every receiver,
+//! except that a camera opened in a capture child ([`ChildAvFoundation`])
+//! reports an interruption and its end to the host instead.
 //! `AvFoundation::reopener` stops and starts the session again inside
 //! the same hand-off, on the camera's own serial queue (`reopen`).
 //! `AvFoundation::on_arrival` reports cameras that arrive (`arrival`).
