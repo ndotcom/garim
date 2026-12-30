@@ -1157,6 +1157,7 @@ mod hardened;
 mod log_count;
 mod peer;
 mod pipe;
+mod policy;
 mod rendezvous;
 mod reopen;
 mod spawn;

@@ -359,7 +359,7 @@ pub(crate) fn find_device(id: &str) -> Option<Retained<AVCaptureDevice>> {
 }
 
 /// Queries the device at most once a second across all receivers.
-const QUERY_INTERVAL_MS: u64 = 1000;
+pub(crate) const QUERY_INTERVAL_MS: u64 = 1000;
 
 /// The pool, the mailboxes and their `Shared`, whose timeout hook runs
 /// [`check_silence`] for the current session. The hook holds the `Shared`
