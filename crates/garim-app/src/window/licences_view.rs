@@ -162,7 +162,7 @@ const ENTRIES: &[Entry] = &[
         "licences-pretendard",
         Licence::Named("SIL Open Font License 1.1"),
         &[
-            "Copyright (c) 2021, Kil Hyung-jin (https://github.com/orioncactus/pretendard), with Reserved Font Name Pretendard.",
+            "Copyright (c) 2021, Kil Hyung-jin (https://github.com/orioncactus/pretendard), with Reserved Font Name Pretendard JP.",
         ],
     ),
     work(

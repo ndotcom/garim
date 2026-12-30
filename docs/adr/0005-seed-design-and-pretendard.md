@@ -171,6 +171,57 @@ run time (`libs/hwui/PathParser.cpp`).
 **Sizes** are a look decision of the UI lane's, made from built pictures
 and recorded in `docs/ui-spec.md` with the slice.
 
+## Amendment, 2026-12-30: the typeface is Pretendard JP
+
+The bundled face becomes Pretendard JP, the same project's superset of
+Pretendard (release v1.3.9 for both; OFL-1.1; Reserved Font Name
+"Pretendard JP"), in the same three weights, shipped unmodified under
+upstream's file names with its `OFL.txt`. Why: Japanese (the maintainer's
+decision of 2026-12-28 to widen the languages). Pretendard has kana and no
+Han characters; Pretendard JP adds 7,723 code points, 7,492 of them Han
+(7,138 in U+4E00..U+9FFF, the rest compatibility and extension
+ideographs), among them every kanji of JIS X 0208 levels 1
+and 2, and lacks none of Pretendard's.
+
+Considered: (1) a chain of the two faces: both files shipped (15.9 MB of
+fonts in all, against 11.2 MB for the swap; today 4.7), two reserved
+names, and Japanese text would mix Pretendard's proportional brackets with
+JP's Han: rejected; (2) a subset of JP holding only the added characters:
+a modified font, which may not carry the reserved name, and a build step
+for a font: rejected; (3) the system's Japanese face: its metrics differ
+per system, which this ADR chose against: rejected.
+
+What a user of the other languages sees: no change in the window's own
+text. Every text of the eleven shipped languages on the three systems
+(16,830 texts, at each of the nine text tokens: 151,470 layouts per set of
+files) was laid out and rasterised with both sets through the window's own
+text layout, at 1 and at 2 pixels per point: no glyph differs in place,
+advance or pixels (the atlas pixels of 5,274 distinct pairs of character
+and text token compared exactly; a control compares different glyphs'
+crops and sees them differ, and every compared crop but 18 that are
+empty in both sets holds ink),
+and no text in size; the vertical metrics are identical in the three
+weights. Placeables carried sample values; text the user's system
+supplies was not part of it. In a NAME the user's system
+supplies (a camera's, an application's): Han characters, which were drawn
+as the missing-glyph box, are now drawn; and sixteen CJK bracket
+characters (《》「」『』【】 and the like) are set in a full-width box in JP (the same drawing, measured for the
+corner bracket: its advance 4.77 → 13.1 at one text size), so a name that
+holds one is wider.
+
+Cost: the fonts are about 11.2 MB in every package, in place of "about
+4.7 MB" above (6.46 MB more in each binary). Making a fresh context, setting the
+fonts and the first pass that lays out text, timed together (release
+build, Apple M1, ten runs each, median): 0.35 ms with the old files,
+0.44 ms with the new; that figure is three short lines: what grows as more glyphs are drawn (the atlas) is not
+in it. Resident memory and the packages' sizes on release bundles were not
+measured when this was written; the pull request that carries this
+amendment says what was measured before it merged. "Text
+metrics match on every platform and in the wireframes" still holds. The
+licences screen and `THIRD_PARTY.md` name the face "Pretendard JP".
+(Entered by the coordinator; the choice of the face is the maintainer's of
+2026-12-28; wording to be reviewed by them.)
+
 ## More Information
 
 - `docs/design/README.md`, `docs/ui-spec.md` (v5).
