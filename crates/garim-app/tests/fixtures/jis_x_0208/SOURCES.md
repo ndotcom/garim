@@ -28,22 +28,28 @@ UTF-8, LF.
   "Unicode Version 18.0.0", "© 2026 Unicode®, Inc."). Unicode's data
   files are under the Unicode License v3 (https://www.unicode.org/terms_of_use.html),
   whose text is `LICENSE-UNICODE`.
-- Cross-checks, both equal to the Unihan list, compared as ku-ten to
-  character with no difference: CPython 3.15.0's `euc_jp` codec (the two
-  bytes 0xA0 + ku, 0xA0 + ten for rows 16-84, keeping each code that
-  decodes to one character), and WHATWG's `index-jis0208.txt` restricted
-  to rows 16-84.
+- CPython 3.15.0's `euc_jp` list (the two bytes 0xA0 + ku, 0xA0 + ten
+  for rows 16-84, keeping each code that decodes to one character) is the
+  one the file was written from, as said above, so it is not a further
+  check. The one further cross-check, equal to the Unihan list compared
+  as ku-ten to character with no difference: WHATWG's index,
+  https://encoding.spec.whatwg.org/index-jis0208.txt (275,768 bytes,
+  SHA-256 `341dcde7e8b984e9c7bbf5ed75c8da7c6087d47083a1a2b3ed558bfd5bef9468`;
+  its header: "Date: 2024-09-18"), restricted to rows 16-84 through
+  pointer = (ku − 1) × 94 + (ten − 1).
 - The kana: CPython 3.15.0's `euc_jp` codec, rows 4 and 5, decoded the
   same way (`kJis0` lists Han characters only).
 
 ## How they were made
 
 `LC_ALL=C python -I jis.py <dir>`, Python 3.15.0, with `<dir>` holding
-`dl/unihan/Unihan_OtherMappings.txt` from the zip above. The part of the
+`dl/unihan/Unihan_OtherMappings.txt` from the zip above and
+`dl/whatwg/index-jis0208.txt`, WHATWG's index above. The part of the
 script that writes the tables is below. It leaves out the rest of the
 script: reading `kJis0` from `Unihan_OtherMappings.txt`, asserting that no
-ku-ten repeats in it, and comparing that list with `py` as ku-ten to
-character, which found no difference.
+ku-ten repeats in it, comparing that list with `py` as ku-ten to
+character, and comparing it with WHATWG's index restricted to rows 16-84,
+both of which found no difference.
 
 ```python
 def euc(ku_range):
