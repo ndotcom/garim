@@ -1772,14 +1772,22 @@ fn tone_for(row: Row) -> Tone {
     }
 }
 
-/// The stopped row's strip. The detector's sentence comes first. The
-/// capture process's sentence says "Try again", so it takes the very
-/// condition under which [`action_for`] offers that button.
+/// A start failed and no loop runs: the condition under which
+/// [`action_for`] offers 다시 시도. [`stopped_strip`] reads it too, because
+/// the capture process's sentence says "Try again" and must never stand
+/// without that button.
+fn failed_with_no_loop(facts: &Facts) -> bool {
+    facts.start_failed && facts.liveness != Liveness::Live
+}
+
+/// The stopped row's strip. The detector's sentence comes first; the
+/// capture process's stands only where [`failed_with_no_loop`] holds.
 fn stopped_strip(facts: &Facts) -> &'static str {
-    let failed_with_no_loop = facts.start_failed && facts.liveness != Liveness::Live;
     if facts.stopped_on_detector {
         "state-strip-stopped-cannot-cover"
-    } else if failed_with_no_loop && facts.start_failure == Some(StartFailure::CaptureProcess) {
+    } else if failed_with_no_loop(facts)
+        && facts.start_failure == Some(StartFailure::CaptureProcess)
+    {
         "state-strip-stopped-not-started"
     } else {
         "state-strip-stopped"
@@ -1993,7 +2001,6 @@ fn update_sentence(facts: &Facts, no_reader: bool) -> Option<Message> {
 /// thing to answer. [`Row::CameraNotReleased`] has none either: the keeper
 /// is inside the camera's end and could not act on a press.
 fn action_for(row: Row, facts: &Facts, camera_group: bool) -> Option<Action> {
-    let failed_with_no_loop = facts.start_failed && facts.liveness != Liveness::Live;
     let live = facts.liveness == Liveness::Live && !facts.start_failed;
     match row {
         Row::CameraPermissionOff => Some(Action::OpenCameraSettings),
@@ -2004,7 +2011,7 @@ fn action_for(row: Row, facts: &Facts, camera_group: bool) -> Option<Action> {
         | Row::Stopped
         | Row::BareFaceLastSent
         | Row::NotCoveringLastSent
-            if failed_with_no_loop =>
+            if failed_with_no_loop(facts) =>
         {
             Some(Action::TryAgain)
         }
@@ -3305,6 +3312,21 @@ mod tests {
             );
             assert_eq!(shown.action, None, "{input:?}");
         }
+    }
+
+    /// A loop that stopped is not live either: the sentence and its button
+    /// stand together there too, not only before any loop was started.
+    #[test]
+    fn the_not_started_strip_stands_on_a_stopped_loop_after_a_failed_start() {
+        let stopped = Facts {
+            liveness: Liveness::Stopped,
+            ..failed_start(StartFailure::CaptureProcess)
+        };
+        let shown = view(&stopped);
+        assert_eq!(shown.row, Row::Stopped);
+        let named = nothing(Some("state-strip-stopped-not-started"));
+        assert_eq!(shown.picture, named);
+        assert_eq!(shown.action, Some(Action::TryAgain));
     }
 
     /// The keeper's facts cannot set both; facts made by hand that do keep
@@ -7315,6 +7337,14 @@ mod tests {
                 assert_eq!(row, start_row(failure, f.chosen_camera_not_found), "{f:?}");
             }
             assert_running_camera_row_is_reached(&f, row);
+            // The sweep never sets `stopped_on_detector`, so this is exact.
+            let not_started = row == Row::Stopped
+                && f.start_failed
+                && f.liveness != Liveness::Live
+                && f.start_failure == Some(StartFailure::CaptureProcess);
+            let strip = shown.strip().map(Message::id);
+            let named = strip == Some("state-strip-stopped-not-started");
+            assert_eq!(named, not_started, "{f:?}");
             count += 1;
         }
         assert_eq!(count, 3 * 4 * 2 * 648_000);

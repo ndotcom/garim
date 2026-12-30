@@ -2469,7 +2469,7 @@ mod tests {
         for locale in Locale::SHIPPED {
             let strings = Strings::for_system(locale, System::Windows);
             for view in one_view_per_row() {
-                let case = format!("{locale:?} {:?}", view.row);
+                let case = format!("{locale:?} {}", case_of(&view));
                 let (tree, output) = draw(&ctx, Vec::new(), &noticed(&view, LONGEST), &strings);
                 let panel = matches!(view.picture, Picture::Panel { .. });
                 assert_eq!(output.picture_place_free, !panel, "{case}");

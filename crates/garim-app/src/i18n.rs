@@ -1950,9 +1950,11 @@ mod tests {
     }
 
     /// The stopped row's sentence after a start in which the capture
-    /// process could not start, as written: a draft in English and Korean
-    /// with its mark directly above it, read with either line ending, and
-    /// marked a draft in every other language's file too.
+    /// process could not start, as written in English and Korean; in every
+    /// language's file its draft mark stands directly above it and the
+    /// detector's sentence directly before that mark. The files are read by
+    /// `lines()`, which ends a line at LF and at CRLF alike, so a checkout
+    /// with either ending reads the same.
     #[test]
     fn the_not_started_strip_is_the_draft_given() {
         const ID: &str = "state-strip-stopped-not-started";
@@ -1966,21 +1968,18 @@ mod tests {
             Strings::new(Locale::Ko).label(ID),
             "가림이 카메라를 열 준비를 하지 못했어요. 다시 시도하거나, 가림을 종료한 뒤 다시 열어 주세요"
         );
-        for ending in ["\n", "\r\n"] {
-            for (tag, source) in [("en", EN_STATE), ("ko", KO_STATE)] {
-                let text = source.replace("\r\n", "\n").replace('\n', ending);
-                let lines: Vec<&str> = text.lines().collect();
-                let at = lines.iter().position(|line| scanned_id(line) == Some(ID));
-                let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
-                assert_eq!(mark, Some(MARK), "{tag} {ending:?}");
-            }
-        }
         for locale in Locale::SHIPPED {
-            if matches!(locale, Locale::En | Locale::Ko) {
-                continue;
-            }
-            let text = locale.files()[0].replace("\r\n", "\n");
-            assert!(marked_draft(&text, ID), "{locale:?}");
+            let lines: Vec<&str> = locale.files()[0].lines().collect();
+            let at = lines.iter().position(|line| scanned_id(line) == Some(ID));
+            let mark_at = at.and_then(|at| at.checked_sub(1));
+            assert_eq!(mark_at.map(|at| lines[at]), Some(MARK), "{locale:?}");
+            let before =
+                mark_at.and_then(|at| lines[..at].iter().rev().find_map(|line| scanned_id(line)));
+            assert_eq!(
+                before,
+                Some("state-strip-stopped-cannot-cover"),
+                "{locale:?}"
+            );
         }
     }
 

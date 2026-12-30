@@ -118,7 +118,7 @@ state-strip-stopped = Garim nie wysyła wideo
 # draft (detector given up): not yet confirmed by the maintainer
 state-strip-stopped-cannot-cover = Nie udało się zakryć twarzy, więc kamera została wyłączona
 # draft (capture process): not yet confirmed by the maintainer
-state-strip-stopped-not-started = Garim nie mógł przygotować się do otwarcia kamery. Spróbuj ponownie albo zakończ Garim i otwórz go ponownie
+state-strip-stopped-not-started = Garim nie przygotował się do otwarcia kamery. Spróbuj ponownie albo zakończ Garim i otwórz go znów
 # draft (M6): not yet confirmed by the maintainer
 state-strip-cannot-cover = Nie udało się uruchomić zakrywania twarzy, więc wysyłany jest pusty obraz
 # draft (M6): not yet confirmed by the maintainer
