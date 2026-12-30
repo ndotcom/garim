@@ -46,10 +46,24 @@ fn a_wrong_token_is_refused() {
         "w1,4242,420,424,428,432,12288,18446744073709551616",
         "w1,4294967296,420,424,428,432,12288,488",
         "W1,4242,420,424,428,432,12288,488",
+        "w1,04242,420,424,428,432,12288,488",
+        "w1,4242,420,424,428,432,12288,0488",
+        "w1,4242,00,424,428,432,12288,488",
     ];
     for token in wrong {
         assert_eq!(Token::parse(OsStr::new(token)), None, "{token:?}");
     }
+}
+
+#[test]
+fn a_zero_field_is_read_as_written() {
+    let text = "w1,4242,0,424,428,432,12288,488";
+    let zero = Token {
+        section: 0,
+        ..token()
+    };
+    assert_eq!(Token::parse(OsStr::new(text)), Some(zero));
+    assert_eq!(zero.value(), text);
 }
 
 #[test]
