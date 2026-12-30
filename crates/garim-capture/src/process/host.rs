@@ -177,8 +177,11 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> Capture for ProcessCapture<
 }
 
 /// What [`Capture::left_behind`] returns: asks the gate afresh at every
-/// look, never blocks and terminates nothing (every child in the gate was
-/// already terminated or asked by whoever let go of it).
+/// look, never blocks and terminates nothing. It is asked only when no
+/// camera of this capture is alive (the trait says so), so every child in
+/// the gate then is one that a failed or given-up open, or a dropped
+/// camera, let go of after terminating or asking it. How each
+/// child ended is not known here: `How::Terminated` stands for any end.
 struct LeftEnding {
     gate: Arc<Gate>,
     started: Instant,
@@ -187,11 +190,14 @@ struct LeftEnding {
 impl Ending for LeftEnding {
     fn state(&mut self, now: Instant) -> EndState {
         if !self.gate.occupied() {
-            EndState::Ended(How::Terminated)
-        } else if now < self.started + END_FINAL_BOUND {
-            EndState::Ending
-        } else {
-            EndState::NotEnded
+            return EndState::Ended(How::Terminated);
+        }
+        // An `Instant` too late to add the bound to has no bound that
+        // passes: an overflow never says `NotEnded`. Not testable, as no
+        // real `Instant` is that late.
+        match self.started.checked_add(END_FINAL_BOUND) {
+            Some(bound) if now >= bound => EndState::NotEnded,
+            _ => EndState::Ending,
         }
     }
 }

@@ -2587,10 +2587,18 @@ impl Rig {
 /// An open whose child never says `Opened` and ignores its terminate,
 /// given up while it waits: returns what the open returned, with the
 /// child still alive.
+///
+/// The return is awaited by the counted spin, not by `join` alone: a host
+/// that did not ask while it waits would otherwise hang the test until the
+/// runner's timeout. On a spin that runs out the clock is moved past the
+/// ready bound first, so the open times out and the scope can join it.
 fn given_up_while_awaiting(rig: &Rig, question: &Question) -> Result<(), StageError> {
     rig.backend.script([Script::NeverOpens]);
     thread::scope(|scope| {
-        let opening = scope.spawn(|| rig.open_while(question).map(|_| ()));
+        let (sent, returned) = std::sync::mpsc::channel();
+        let opening = scope.spawn(move || {
+            let _ = sent.send(rig.open_while(question).map(|_| ()));
+        });
         let child = rig.backend.child(0);
         child.process.ignore();
         child.system.wait_opens(1);
@@ -2598,8 +2606,47 @@ fn given_up_while_awaiting(rig: &Rig, question: &Question) -> Result<(), StageEr
         question.say_no();
         // The wait's slice: the next look.
         rig.clock.advance(TURN);
-        opening.join().unwrap()
+        let mut result = None;
+        let spun = catch_unwind(AssertUnwindSafe(|| {
+            spin_until("the open to return at the next look", || {
+                result = returned.try_recv().ok();
+                result.is_some()
+            });
+        }));
+        if spun.is_err() {
+            rig.clock.advance(READY);
+            let _ = opening.join();
+            panic!("the open did not return at the next look");
+        }
+        opening.join().unwrap();
+        result.unwrap()
     })
+}
+
+/// The no is said first: it wakes nothing, so the failure's put is what
+/// wakes the host, and its next look finds both. The answer is read before
+/// the question is asked, so the child's own kind is what the open returns.
+#[test]
+fn a_childs_failure_and_a_no_in_the_same_look_is_the_childs_kind() {
+    let rig = Rig::new();
+    rig.backend.script([Script::NeverOpens]);
+    let question = Question::yes_for(u64::MAX);
+    let error = thread::scope(|scope| {
+        let opening = scope.spawn(|| rig.open_while(&question).map(|_| ()));
+        let child = rig.backend.child(0);
+        child.system.wait_opens(1);
+        child.host.wait_waits(1);
+        question.say_no();
+        let failed = Record::Failed {
+            kind: CaptureErrorKind::NotFound,
+        };
+        assert_eq!(child.send(&failed), crate::process::seams::Put::Done);
+        rig.clock.advance(TURN);
+        opening.join().unwrap().unwrap_err()
+    });
+    assert_eq!(kind(error), CaptureErrorKind::NotFound);
+    rig.backend.child(0).release();
+    rig.backend.join_children();
 }
 
 #[test]

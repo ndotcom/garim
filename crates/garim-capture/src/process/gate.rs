@@ -334,6 +334,23 @@ mod tests {
     }
 
     #[test]
+    fn occupied_is_a_start_in_flight_or_a_child_not_exited() {
+        let clock = clock();
+        let gate = Arc::new(Gate::default());
+        assert!(!gate.occupied());
+        let reservation = gate.reserve().unwrap();
+        assert!(gate.occupied());
+        drop(reservation);
+        assert!(!gate.occupied());
+        let (process, watch) = child(&clock);
+        gate.reserve().unwrap().fill(1, Arc::clone(&watch));
+        assert!(gate.occupied());
+        watch.terminate();
+        assert!(process.has_exited());
+        assert!(!gate.occupied());
+    }
+
+    #[test]
     fn an_armed_guard_terminates_and_a_disarmed_one_does_not() {
         let clock = clock();
         let (process, watch) = child(&clock);
