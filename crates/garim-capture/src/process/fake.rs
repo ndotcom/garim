@@ -1374,9 +1374,9 @@ pub(crate) struct PolicyBook {
     silence: AtomicU8,
     /// Whether frames arrived, by the attached counts, at each `lost`.
     delivering_at_losses: Mutex<Vec<bool>>,
-    /// Each call with the errors the publisher had put out when it was
-    /// made, by the attached counts (0 before the attach).
-    failed_at: Mutex<Vec<(Call, u64)>>,
+    /// Each call with the frames and the errors the publisher had put out
+    /// when it was made, by the attached counts (0 before the attach).
+    counts_at: Mutex<Vec<(Call, (u64, u64))>>,
 }
 
 impl PolicyBook {
@@ -1434,10 +1434,25 @@ impl PolicyBook {
 
     /// The errors the publisher had put out when `call` was first made.
     pub(crate) fn failed_at(&self, call: &Call) -> Option<u64> {
-        lock(&self.failed_at)
+        self.counts_at(call).map(|(_, failed)| failed)
+    }
+
+    /// The frames the publisher had handed on when `call` was first made.
+    pub(crate) fn published_at(&self, call: &Call) -> Option<u64> {
+        self.counts_at(call).map(|(published, _)| published)
+    }
+
+    fn counts_at(&self, call: &Call) -> Option<(u64, u64)> {
+        lock(&self.counts_at)
             .iter()
             .find(|(made, _)| made == call)
-            .map(|(_, failed)| *failed)
+            .map(|(_, counts)| *counts)
+    }
+
+    /// The frames handed on and the errors put out so far (0, 0 before the
+    /// attach).
+    pub(crate) fn counts_now(&self) -> (u64, u64) {
+        self.counts.get().map_or((0, 0), Counts::now)
     }
 
     /// Says the device is known gone (or not).
@@ -1451,8 +1466,8 @@ impl PolicyBook {
     }
 
     fn record(&self, call: Call) {
-        let failed = self.counts.get().map_or(0, |counts| counts.now().1);
-        lock(&self.failed_at).push((call.clone(), failed));
+        let counts = self.counts_now();
+        lock(&self.counts_at).push((call.clone(), counts));
         lock(&self.calls).push(call);
         self.changed.notify_all();
     }

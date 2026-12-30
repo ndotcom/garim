@@ -234,6 +234,8 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
         let backend = &*self.backend;
         let clock = &self.clock;
         let mut other = |record: Record| match record {
+            // Nothing is published, an interruption's `Busy` included: no
+            // stream exists yet, so no receiver holds anything to drop.
             Record::State { what } => {
                 policy.state(what, clock());
             }
