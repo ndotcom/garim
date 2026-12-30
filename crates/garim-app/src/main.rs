@@ -11,7 +11,6 @@
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
 use eframe as _;
 use fluent_bundle as _;
-use garim_capture as _;
 use garim_render as _;
 use garim_vision as _;
 use tracing as _;
@@ -39,6 +38,16 @@ fn main() -> ExitCode {
     }
     // Core dumps and error-report memory off (ADR-0018); never panics.
     let hardened = garim_app::harden::harden();
+    // A capture process (ADR-0032) is this executable started by a host
+    // with one argument: it becomes that here, before anything of the
+    // application exists, and never returns.
+    let mut arguments = std::env::args_os().skip(1);
+    let first = arguments.next();
+    if let Some(token) =
+        garim_capture::capture_process::requested(first.as_deref(), arguments.next().is_some())
+    {
+        garim_capture::capture_process::enter(token, hardened.all_done());
+    }
     // A start from a terminal joins that terminal, so the log shows there
     // (Windows; nothing elsewhere). Not a start by the camera filter: its
     // parent is the application reading Garim Camera, and the filter
@@ -448,12 +457,73 @@ mod tests {
             assert!(file.find(root) < first_item, "{ending:?}: {file:.600}");
             assert!(file.contains(root), "{ending:?}: {file:.600}");
         }
-        // Right after the start-up protection and right before logging,
-        // with nothing in between: an attribute or a closure around the
-        // gate would break this sequence.
+        // After the start-up protection and the look for a capture start,
+        // and right before logging, with nothing in between: an attribute
+        // or a closure around the gate would break this sequence.
+        let look = concat!(
+            "letmutarguments=std::env::args_os().skip(1);",
+            "letfirst=arguments.next();",
+            "ifletSome(token)=garim_capture::capture_process::requested(",
+            "first.as_deref(),arguments.next().is_some()){",
+            "garim_capture::capture_process::enter(token,hardened.all_done());}"
+        );
         let body = mains_body();
-        let sequence = format!("lethardened=garim_app::harden::harden();{gate}letfailed_steps=");
+        let sequence =
+            format!("lethardened=garim_app::harden::harden();{look}{gate}letfailed_steps=");
         assert!(body.contains(&sequence), "main is: {body:.1000}");
+    }
+
+    /// A capture start (ADR-0032) becomes the capture process before
+    /// anything of the application exists: in `main`, read by lines, the
+    /// look stands after the start-up protection and before the console,
+    /// the log, the report, the settled environment and the start's own
+    /// parse and run, and nothing of `garim_app` is called between the
+    /// protection and the look.
+    #[test]
+    fn a_capture_process_is_entered_before_anything_of_the_application() {
+        for ending in ["\n", "\r\n"] {
+            let text = with_ending(include_str!("main.rs"), ending);
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines
+                .iter()
+                .position(|l| l.starts_with("fn main()"))
+                .unwrap();
+            // `main`'s closing brace is the first line that is exactly `}`.
+            let length = lines[start..].iter().position(|l| *l == "}").unwrap();
+            let body: Vec<&str> = lines[start..start + length]
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.starts_with("//"))
+                .collect();
+            let first = |needle: &str| body.iter().position(|line| line.contains(needle));
+            let harden = first("garim_app::harden::harden()");
+            let look = first("garim_capture::capture_process::requested(");
+            assert!(harden.is_some() && harden < look, "{ending:?}: {body:#?}");
+            let entered =
+                first("garim_capture::capture_process::enter(token, hardened.all_done());");
+            assert!(look < entered, "{ending:?}: {body:#?}");
+            for later in [
+                "attach_parent_console",
+                "LogSlot",
+                "start::logging",
+                "start::report",
+                "settle_start_environment",
+                "start::parse",
+                "start::run",
+            ] {
+                let at = first(later);
+                assert!(
+                    at.is_some() && entered < at,
+                    "{ending:?}: {later}: {body:#?}"
+                );
+            }
+            for line in &body[harden.unwrap() + 1..look.unwrap()] {
+                assert!(
+                    !line.contains("garim_app::"),
+                    "{ending:?}: `{line}` before the look"
+                );
+            }
+        }
     }
 
     /// The window's locale comes from the stored 언어, with the system's
@@ -897,7 +967,10 @@ mod tests {
     }
 
     /// `main` up to its call of `start::run` (inside which the lock step
-    /// is taken) holds only the statements it holds today.
+    /// is taken) holds only the statements it holds today. The look for a
+    /// capture start stands before the lock step because a process started
+    /// as the capture process must never take the instance lock, open a
+    /// window or read settings.
     #[test]
     fn main_does_only_its_known_steps_before_the_lock_step() {
         let lines = lines_before("fn main()", "garim_app::start::run(");
@@ -908,6 +981,11 @@ mod tests {
             "std::env::set_var(\"ORT_RUNNING_UNIT_TESTS\", \"1\");",
             "}",
             "let hardened = garim_app::harden::harden();",
+            "let mut arguments = std::env::args_os().skip(1);",
+            "let first = arguments.next();",
+            "if let Some(token) =",
+            "garim_capture::capture_process::requested(first.as_deref(), arguments.next().is_some())",
+            "garim_capture::capture_process::enter(token, hardened.all_done());",
             "if garim_app::start::parse(std::env::args_os().skip(1), false)",
             "!= Ok(garim_app::start::Mode::ByCamera)",
             "{",

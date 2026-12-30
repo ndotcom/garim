@@ -26,7 +26,7 @@ use crate::process::seams::Exited;
 pub(super) const EXIT_TERMINATED: u32 = 5;
 
 /// The argument that carries the token to the child.
-pub(super) const TOKEN_ARGUMENT: &str = "--capture-process=";
+pub(super) const TOKEN_ARGUMENT: &str = crate::capture_process::ARGUMENT;
 
 /// What a test may bend; every field is off in [`Hooks::NONE`], the only
 /// value the product holds.
