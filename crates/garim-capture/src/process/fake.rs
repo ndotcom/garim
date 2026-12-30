@@ -27,7 +27,7 @@ use super::seams::{
     Clock, Exited, Notify, PeerGone, Put, Receiver, Region, Sender, Wake, Waker, Woke,
 };
 
-use super::child::{ChildSide, Logger, StateSink, run_until};
+use super::child::{ChildSide, Ender, Logger, StateSink, run_until};
 use super::policy::{Answer, Asked, DeviceRule, LookUp, ReopenPolicy};
 use super::records::ChildState;
 use super::ring::words_for;
@@ -1237,7 +1237,7 @@ impl FakeBackend {
             child_rx,
             child_wake,
             notify.clone(),
-            process.exit(),
+            Ender::new(process.exit()),
         );
         let handles = Arc::new(Mutex::new(Some(ChildHandles {
             to_host,
