@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 
 use garim_core::{CaptureErrorKind, FrameSize, StageError};
 
-use crate::capture::{CaptureRequest, Device, DeviceId, EndState, Ends, Haste, WhenGone};
+use crate::capture::{Capture, CaptureRequest, Device, DeviceId, EndState, Ends, Haste, WhenGone};
 use crate::convert::Layout;
 use crate::fake::FakePicture;
+use crate::macos::MacCapture;
 use crate::macos::backend::READY_BOUND;
-use crate::macos::capture::open_through;
+use crate::macos::capture::{PROCESS, open_through};
 use crate::process::fake::{FakeBackend, FakeClock, FakeListing};
 use crate::process::host::{ProcessCamera, ProcessCapture};
 
@@ -136,6 +137,18 @@ fn the_question_is_handed_to_the_process() {
     assert_eq!(result.err().map(kind), Some(CaptureErrorKind::Other));
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     assert_eq!(rig.backend.starts(), 0);
+}
+
+/// No test in this binary calls `process()` or opens through
+/// `MacCapture`: each such call would make the real process capture, and
+/// this row would then read one that a test made. The clock reading is an
+/// argument only; nothing here rests on it.
+#[test]
+fn nothing_is_left_behind_and_no_host_value_is_made_before_any_open() {
+    assert!(MacCapture.left_behind(Instant::now()).is_none());
+    // A `left_behind` that made the host value would also answer `None`
+    // (its gate is empty): this is what tells the two apart.
+    assert!(PROCESS.get().is_none());
 }
 
 /// `text` with LF line ends, and the same with CRLF: a checkout may have

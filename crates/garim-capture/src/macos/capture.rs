@@ -19,7 +19,7 @@ use crate::process::seams::Backend;
 
 /// The one process capture of this process: its gate is the one child at
 /// a time.
-static PROCESS: OnceLock<ProcessCapture<MacBackend, AvFoundation>> = OnceLock::new();
+pub(super) static PROCESS: OnceLock<ProcessCapture<MacBackend, AvFoundation>> = OnceLock::new();
 
 /// The process capture, made at the first call. Making it reads nothing
 /// and cannot fail.
@@ -71,29 +71,40 @@ pub(super) fn open_through<B: Backend, L: Capture + Send + Sync + 'static>(
 /// `open` fails, before any child is started, with `NotFound` for a
 /// device not listed or an id longer than 448 bytes, `Other` for a size
 /// no ring holds (an odd width), and `FormatNotOffered` for an odd height
-/// (the hand-off's refusal); and then as the process capture's `open`
-/// does: `ProcessNotStarted` while another camera of this process is open
-/// or still starting (the in-process backend answered `Busy` there),
-/// after waiting up to [`END_FINAL_BOUND`](crate::END_FINAL_BOUND) for one
-/// that was terminated, and when no child could be started or asked to
-/// open: the executable's path could not be read, the spawn failed, or
-/// the meeting or one of its validations failed within its 10 s (a child
-/// that refuses with 2; after the bundle was replaced, either the host's
-/// own identity cannot be made, a file overwritten in place or removed,
-/// or a child of the new file is started and refused at the meeting, up
-/// to 10 s later, and until Garim is started again every start does the
-/// same); the child's own kind when its open failed (`Permission`,
-/// `Busy`, `NotFound`, `Other`); `Timeout` when the child has not said it
-/// opened within 10 s of the ask, after which it is terminated and
-/// nothing starts it again by itself; and `Other` for a child that ended
-/// or wrote what a child never writes, and when the reader thread cannot
-/// be started. `open_while` fails as `open` does, and with `Other` when
-/// the caller's question said no while the open waited: no child is
+/// (the hand-off's refusal, which comes after the gate's reservation: so
+/// while another camera of this process is open an odd height answers
+/// `ProcessNotStarted`, and it may first wait for a terminated child); and
+/// then as the process capture's `open` does: `ProcessNotStarted` while
+/// another camera of this process is open or still starting (the
+/// in-process backend answered `Busy` there), after waiting up to
+/// [`END_FINAL_BOUND`](crate::END_FINAL_BOUND) for one that was
+/// terminated, and when no child could be started or asked to open: the
+/// executable's path could not be read, the spawn failed, or the meeting
+/// or one of its validations failed within its 10 s (a child that refuses
+/// with 2; after the bundle was replaced, either the host's own identity
+/// cannot be made, a file overwritten in place or removed, or a child of
+/// the new file is started and refused at the meeting, up to 10 s later,
+/// and until Garim is started again every start does the same); the
+/// child's own kind when its open failed (`Permission`, `Busy`,
+/// `NotFound`, `FormatNotOffered`, `Other`); `Timeout` when the child has
+/// not said it opened within 10 s of the ask, after which it is terminated
+/// and nothing starts it again by itself; and `Other` for a child that
+/// ended or wrote what a child never writes, and when the reader thread
+/// cannot be started. `open_while` fails as `open` does, and with `Other`
+/// when the caller's question said no while the open waited: no child is
 /// started when it said no before the start; a started child is
 /// terminated and its end is reported by `left_behind`. The question cuts
 /// only the wait for the child's `Opened`: not the wait for an earlier
 /// child's exit (up to 5 s) and not the meeting inside the start (up to
 /// 10 s), and nothing is asked once the child said it opened.
+///
+/// A limit: a reopen's start is made on the camera's reader thread and
+/// waits in the meeting for up to 10 s (`START_BOUND`). While it does, the
+/// gate is marked as starting, so an open of a camera answers
+/// `ProcessNotStarted` at once, and an ordinary ending of the camera can
+/// report that it has not ended after
+/// [`END_FINAL_BOUND`](crate::END_FINAL_BOUND). This happens only when a
+/// child is slow to come up or never does.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MacCapture;
 
@@ -130,9 +141,9 @@ impl Capture for MacCapture {
     }
 
     /// The process capture's answer, when this process has one. Reads
-    /// `PROCESS` without making it: a process that opened no camera has no
-    /// capture process to wait for, and making the host value here would
-    /// give it one it never used.
+    /// `PROCESS` without making it: a process that was never asked to open
+    /// a camera has no capture process to wait for, and making the host
+    /// value here would give it one it never used.
     fn left_behind(&self, now: Instant) -> Option<Box<dyn Ending>> {
         PROCESS.get().and_then(|process| process.left_behind(now))
     }

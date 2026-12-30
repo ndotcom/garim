@@ -143,7 +143,9 @@ fn the_products_backend_reads_the_executable_at_every_start() {
     let (source, asked) = counting(Some(NO_SUCH_EXECUTABLE));
     let backend = backend_over(source);
     for _ in 0..2 {
-        // The start runs up to the spawn, which fails: no file, no child.
+        // Asked at every start. Where this binary can make its own
+        // identity and the endpoint, the start goes on to the spawn, which
+        // fails: no file, no child.
         assert!(matches!(backend.start(size(), &|_| {}), Err(StartError)));
     }
     assert_eq!(asked.load(Ordering::SeqCst), 2);

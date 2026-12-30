@@ -66,11 +66,15 @@ const _: () = assert!(
 /// How long a capture child's own open may take: the host's wait from its
 /// ask to the child's `Opened`. In process `startRunning` has no bound; a
 /// capture process exists so that no camera call can hold the host
-/// without end. 10 s: Chromium's bound from "start asked" to "started"
-/// for a capture that runs in another process (`kCaptureStartTimeout`),
-/// and the Windows open's own bound; Firefox, OBS and WebKit wait without
-/// one. Chromium's 10 s also holds the process's launch; Garim allows the
-/// meeting its own [`START_BOUND`] besides.
+/// without end. 10 s, as the Windows open's own bound and as Chromium's
+/// `kCaptureStartTimeout` (Blink's `video_capture_impl.h`: the renderer's
+/// timer from its start request to "started"; `video_capture_service_impl.cc`
+/// launches the capture service with no timer of its own, so the launch
+/// falls inside those 10 s). Firefox (`video_capture_avfoundation.mm`
+/// waits on a monitor with no deadline), OBS (`OBSAVCapture.m`:
+/// `startRunning` on its session queue, no timer) and WebKit
+/// (`AVVideoCaptureSource.mm`: `startRunning` with no deadline) wait
+/// without one. Garim allows the meeting its own [`START_BOUND`] besides.
 pub(crate) const OPEN_BOUND: Duration = Duration::from_secs(10);
 
 /// The host's ready bound. On macOS the child's coming-up (the loader,
