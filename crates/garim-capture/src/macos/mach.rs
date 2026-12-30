@@ -22,14 +22,6 @@
 //! received is owned by exactly one owner or destroyed with its message;
 //! nothing read from shared memory is trusted here.
 
-#![cfg_attr(
-    not(any(test, feature = "helper")),
-    expect(
-        dead_code,
-        reason = "the host's side, unused until the product's capture starts children (ADR-0032)"
-    )
-)]
-
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;

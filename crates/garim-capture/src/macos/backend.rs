@@ -19,14 +19,6 @@
 //! camera cannot be opened before the neutral loop's channel thread
 //! exists, which from then on ends the process at the channel's end.
 
-#![cfg_attr(
-    not(any(test, feature = "helper")),
-    expect(
-        dead_code,
-        reason = "the host's side, unused until the product's capture starts children (ADR-0032)"
-    )
-)]
-
 use std::ffi::{CStr, CString};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
@@ -163,6 +155,13 @@ impl MacBackend {
     /// `patience` (the product's is [`START_PATIENCE`]), whose cameras'
     /// reopen policies `policy` makes. A `prefix` with a NUL fails every
     /// start before anything is spawned.
+    #[cfg_attr(
+        not(feature = "helper"),
+        expect(
+            dead_code,
+            reason = "only the capture helper's roles start children of a fixed path"
+        )
+    )]
     pub(crate) fn new(
         exe: CString,
         leading: Vec<CString>,

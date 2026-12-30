@@ -114,10 +114,10 @@ use objc2_core_video::{
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString};
 
 use self::access::{OnAnswer, Waiters};
+pub use self::capture::MacCapture;
 use self::choose::{
     FrameDuration, Scaled, access_for_status, permission_for_status, plan_format, requested_code,
 };
-pub use self::capture::MacCapture;
 pub use self::delegate::capture_now;
 use self::delegate::{Shared, StateReport};
 pub(crate) use self::enter::enter_capture_process;

@@ -22,14 +22,6 @@
 //! here: a host that reaped children by itself would break "our pid until
 //! we reap it".
 
-#![cfg_attr(
-    not(any(test, feature = "helper")),
-    expect(
-        dead_code,
-        reason = "the host's side, unused until the product's capture starts children (ADR-0032)"
-    )
-)]
-
 use std::ffi::{CStr, c_char};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
