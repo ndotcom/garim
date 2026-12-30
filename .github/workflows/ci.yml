@@ -161,11 +161,13 @@ jobs:
     # (nextest about 21, the release harden tests about 6, the
     # crash-report check about 1.5, the scripts' tests 14 to 17), so 65;
     # it comes back down when the scripts' tests are faster. The other
-    # systems: about 34 minutes on windows-latest with nothing restored
-    # from the build cache (2026-12-30: Media Foundation's install about
-    # 3, nextest about 25, the runtime check about 2, the post-steps
-    # about 2.5; estimated from runs whose nextest step had passed by
-    # minute 29), so 50. The cold build is the one to fit: a job cut by
+    # systems share one number, the slowest leg's: about 34 minutes on
+    # windows-latest with nothing restored from the build cache
+    # (2026-12-30: Media Foundation's install about 3, nextest about 25,
+    # the runtime check about 2, the post-steps about 2.5; estimated
+    # from runs whose nextest step had passed by minute 29; the other
+    # Windows legs and Linux were not measured cold and take less with
+    # a cache), so 50. The cold build is the one to fit: a job cut by
     # its limit saves no cache, so the next one is cold again. Issue
     # #1071.
     timeout-minutes: ${{ matrix.os == 'macos-26' && 65 || 50 }}
