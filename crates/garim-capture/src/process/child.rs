@@ -62,8 +62,8 @@ pub(crate) type Exit = Arc<dyn Fn(u8) -> ! + Send + Sync>;
 /// The one way the child's process ends: through the cell, so that the
 /// code that stands is the first one decided, whoever decides it (the
 /// camera path's return, the channel thread, the state sink, the logger, a
-/// backend's own notify path or host watch). A backend makes it first,
-/// before anything that may end the child, and hands clones to each.
+/// backend's own notify path or host watch). A backend makes it before a
+/// second thread exists that may end the child, and hands clones to each.
 #[derive(Clone)]
 pub(crate) struct Ender {
     cell: Arc<Cell>,
@@ -1075,14 +1075,16 @@ mod tests {
         );
     }
 
-    /// Would hang if the sink exited without marking the cell: the camera
-    /// thread, over a camera that stays open, returns only once the cell
-    /// holds a code, and the host's sender is kept until it has.
+    /// A sink that exited without marking the cell fails the direct check
+    /// of the cell after the report; as a second check the camera thread,
+    /// over a camera that stays open, returns only once the cell holds a
+    /// code (the host's sender is kept until it has), so it would hang.
     #[test]
     fn the_sinks_end_with_1_when_nothing_was_decided() {
         let process = FakeProcess::new();
         let (side, mut to_child, mut from_child, mut wake, _region, _probe) = side(&process, ROOMY);
         let states = side.states();
+        let ender = side.ender.clone();
         let exit = process.exit();
         let system = FakeSystem::new();
         let running = system.clone();
@@ -1112,6 +1114,7 @@ mod tests {
         drop(from_child);
         let reporting = process.spawn(move || states.report(ChildState::Disconnected));
         reporting.join().unwrap();
+        assert_eq!(ender.cell.ended(), Some(EXIT_CHANNEL_ENDED));
         assert_eq!(process.wait_code(), EXIT_CHANNEL_ENDED);
         camera.join().unwrap();
         drop(to_child);
