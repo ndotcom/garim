@@ -125,6 +125,16 @@ impl Gate {
         self.reserve()
     }
 
+    /// Whether any child of this capture has not exited, or a start holds
+    /// the reservation: what [`Capture::left_behind`] awaits.
+    ///
+    /// [`Capture::left_behind`]: crate::Capture::left_behind
+    pub(crate) fn occupied(&self) -> bool {
+        let mut state = self.lock();
+        state.live.retain(|(_, watch)| !watch.has_exited());
+        state.starting || !state.live.is_empty()
+    }
+
     /// The children of camera `id` not yet seen exited.
     pub(crate) fn unexited_of(&self, id: u64) -> Vec<Arc<Watch>> {
         self.lock()

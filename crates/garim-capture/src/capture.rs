@@ -90,6 +90,35 @@ pub trait Capture {
         request: CaptureRequest,
     ) -> Result<(Self::Camera, Vec<FrameReceiver>), StageError>;
 
+    /// As [`Capture::open`]; while the open waits for something it can
+    /// leave, it asks `wanted` and gives the open up when the answer is no:
+    /// an error then, of no particular kind (the caller that made `wanted`
+    /// knows it said no). `wanted` is asked on the calling thread only.
+    /// Default: asks nothing; an open that runs in this process cannot be
+    /// left once begun (ADR-0032).
+    fn open_while(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<(Self::Camera, Vec<FrameReceiver>), StageError> {
+        let _ = wanted;
+        self.open(device, request)
+    }
+
+    /// The end of every capture process this capture started that has not
+    /// exited. To be asked only when no camera of this capture is alive:
+    /// after an open, or a start around it, that did not give the caller a
+    /// camera (the answer covers every capture process, so a live camera's
+    /// child would be in it too). `None` when there is none (always, for a
+    /// capture that opens in this process). The caller watches it as it
+    /// watches a camera's ending, so that it says nothing is held only when
+    /// no capture process it started is alive (ADR-0032, decision 2).
+    fn left_behind(&self, now: Instant) -> Option<Box<dyn Ending>> {
+        let _ = now;
+        None
+    }
+
     /// Whether this process may use cameras, as the system says now. Never
     /// asks the user and never raises a prompt; opens and lists nothing;
     /// never fails. Default, for a system with no such question (where a
@@ -192,7 +221,9 @@ pub enum Haste {
 /// On Windows an `open` that timed out returns an error and no camera,
 /// while its owner thread goes on and may still open the device, then
 /// close it, leak it or hang: nothing holds an [`Ending`] for it, so no
-/// outcome is reported for that device.
+/// outcome is reported for that device. An [`Ending`] also comes from
+/// [`Capture::left_behind`], for the capture processes an open or a
+/// camera's drop left behind.
 pub trait Ends: Send + 'static {
     /// Starts ending the camera and returns at once, without waiting for
     /// the close. When publishing stops depends on the system: the
@@ -506,6 +537,37 @@ pub(crate) mod tests {
         assert_eq!(
             ending.state(now + END_FINAL_BOUND),
             EndState::Ended(How::ByItself)
+        );
+    }
+
+    #[test]
+    fn the_default_open_while_calls_open() {
+        use std::cell::Cell;
+
+        let asks = Cell::new(0_u32);
+        let no = || {
+            asks.set(asks.get() + 1);
+            false
+        };
+        let request = CaptureRequest {
+            output_size: FrameSize::new(4, 2).unwrap(),
+            fps: NonZeroU32::MIN,
+            consumers: NonZeroU8::MIN,
+            when_gone: WhenGone::NotFound,
+        };
+        let opened = Listing(Ok(Vec::new())).open_while(&DeviceId(String::new()), request, &no);
+        // `Listing::open`'s own error, not a give-up: the default asks nothing.
+        assert_eq!(opened.map(|_| ()), Err(LISTING_FAILED));
+        assert_eq!(asks.get(), 0);
+    }
+
+    #[test]
+    fn the_default_capture_leaves_nothing_behind() {
+        // An arbitrary origin; no assertion rests on the clock.
+        assert!(
+            Listing(Ok(Vec::new()))
+                .left_behind(Instant::now())
+                .is_none()
         );
     }
 

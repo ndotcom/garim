@@ -2544,3 +2544,269 @@ fn counters_read_the_current_childs_ring() {
     assert_eq!(counters.pool_drops, 0);
     rig.finish(camera);
 }
+
+// ---- An open given up, and what is left behind (ADR-0032) ----------------
+
+/// A question that says yes to its first `yes` asks and no to every later
+/// one, and counts its asks.
+struct Question {
+    asks: AtomicU64,
+    yes: AtomicU64,
+}
+
+impl Question {
+    fn yes_for(yes: u64) -> Question {
+        Question {
+            asks: AtomicU64::new(0),
+            yes: AtomicU64::new(yes),
+        }
+    }
+
+    fn ask(&self) -> bool {
+        self.asks.fetch_add(1, Ordering::SeqCst) < self.yes.load(Ordering::SeqCst)
+    }
+
+    fn asks(&self) -> u64 {
+        self.asks.load(Ordering::SeqCst)
+    }
+
+    /// Every ask from now on says no.
+    fn say_no(&self) {
+        self.yes.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Rig {
+    fn open_while(&self, question: &Question) -> Result<(Camera, Vec<FrameReceiver>), StageError> {
+        let wanted = || question.ask();
+        self.capture
+            .open_while(&FakeSystem::device(), request(WhenGone::NotFound), &wanted)
+    }
+}
+
+/// An open whose child never says `Opened` and ignores its terminate,
+/// given up while it waits: returns what the open returned, with the
+/// child still alive.
+fn given_up_while_awaiting(rig: &Rig, question: &Question) -> Result<(), StageError> {
+    rig.backend.script([Script::NeverOpens]);
+    thread::scope(|scope| {
+        let opening = scope.spawn(|| rig.open_while(question).map(|_| ()));
+        let child = rig.backend.child(0);
+        child.process.ignore();
+        child.system.wait_opens(1);
+        child.host.wait_waits(1);
+        question.say_no();
+        // The wait's slice: the next look.
+        rig.clock.advance(TURN);
+        opening.join().unwrap()
+    })
+}
+
+#[test]
+fn an_open_given_up_while_it_waits_for_opened_returns_at_the_next_look_and_terminates_its_child_once()
+ {
+    let rig = Rig::new();
+    let question = Question::yes_for(u64::MAX);
+    let error = given_up_while_awaiting(&rig, &question).unwrap_err();
+    assert_eq!(kind(error), CaptureErrorKind::Other);
+    // Two asks before the child, at least one in the wait, and the no.
+    assert!(question.asks() >= 4, "asked {}", question.asks());
+    let child = rig.backend.child(0);
+    // Returned with the child alive: no wait for its exit.
+    assert!(!child.process.has_exited());
+    assert_eq!(child.process.terminated(), 1);
+    child.release();
+    rig.backend.join_children();
+    assert_eq!(child.process.terminated(), 1);
+}
+
+#[test]
+fn an_open_not_wanted_at_its_start_starts_no_child() {
+    let rig = Rig::new();
+    let question = Question::yes_for(0);
+    let error = rig.open_while(&question).unwrap_err();
+    assert_eq!(kind(error), CaptureErrorKind::Other);
+    assert_eq!(question.asks(), 1);
+    assert_eq!(rig.backend.starts(), 0);
+}
+
+#[test]
+fn an_open_given_up_after_its_reservation_starts_no_child() {
+    let rig = Rig::new();
+    let question = Question::yes_for(1);
+    let error = rig.open_while(&question).unwrap_err();
+    assert_eq!(kind(error), CaptureErrorKind::Other);
+    assert_eq!(question.asks(), 2);
+    assert_eq!(rig.backend.starts(), 0);
+    // The reservation was given back: the next open starts.
+    let (camera, _receivers) = rig.open();
+    rig.finish(camera);
+}
+
+#[test]
+fn a_real_refusal_is_still_process_not_started_when_the_question_says_yes() {
+    let rig = Rig::new();
+    let (camera, _receivers) = rig.open();
+    let question = Question::yes_for(u64::MAX);
+    let error = rig.open_while(&question).unwrap_err();
+    assert_eq!(kind(error), CaptureErrorKind::ProcessNotStarted);
+    assert_eq!(question.asks(), 1);
+    rig.finish(camera);
+}
+
+/// `Opened` is looked for before the question at every look: a no that
+/// comes with `Opened` does not give the open up, and nothing asks after.
+#[test]
+fn the_question_is_not_asked_after_the_child_opened() {
+    let rig = Rig::new();
+    rig.backend.script([Script::NeverOpens]);
+    let question = Question::yes_for(u64::MAX);
+    thread::scope(|scope| {
+        let opening = scope.spawn(|| rig.open_while(&question));
+        let child = rig.backend.child(0);
+        child.system.wait_opens(1);
+        child.host.wait_waits(1);
+        let asked = question.asks();
+        assert!(asked >= 3, "asked {asked}");
+        question.say_no();
+        assert_eq!(
+            child.send(&Record::Opened { size: size() }),
+            crate::process::seams::Put::Done
+        );
+        let (camera, _receivers) = opening.join().unwrap().unwrap();
+        assert_eq!(question.asks(), asked);
+        rig.finish(camera);
+    });
+}
+
+#[test]
+fn a_failed_open_leaves_an_ending_that_ends_when_its_child_exits() {
+    let rig = Rig::new();
+    rig.backend.script([Script::NeverOpens]);
+    thread::scope(|scope| {
+        let opening = scope.spawn(|| rig.open_with(WhenGone::NotFound).map(|_| ()));
+        let child = rig.backend.child(0);
+        child.process.ignore();
+        child.system.wait_opens(1);
+        child.host.wait_waits(1);
+        rig.clock.advance(READY);
+        let error = opening.join().unwrap().unwrap_err();
+        assert_eq!(kind(error), CaptureErrorKind::Timeout);
+    });
+    let start = Instant::now();
+    let mut ending = rig.capture.left_behind(start).expect("a child is left");
+    assert_eq!(ending.state(start), EndState::Ending);
+    rig.backend.child(0).release();
+    assert_eq!(ended(&mut *ending, start), How::Terminated);
+    rig.backend.join_children();
+}
+
+#[test]
+fn a_given_up_open_leaves_an_ending() {
+    let rig = Rig::new();
+    let question = Question::yes_for(u64::MAX);
+    assert!(given_up_while_awaiting(&rig, &question).is_err());
+    let start = Instant::now();
+    let mut ending = rig.capture.left_behind(start).expect("a child is left");
+    assert_eq!(ending.state(start), EndState::Ending);
+    rig.backend.child(0).release();
+    assert_eq!(ended(&mut *ending, start), How::Terminated);
+    rig.backend.join_children();
+}
+
+#[test]
+fn a_dropped_cameras_child_is_left_behind() {
+    let rig = Rig::new();
+    rig.backend.script([Script::Ignores]);
+    let (camera, _receivers) = rig.open();
+    let shared = Arc::clone(&camera.shared);
+    drop(camera);
+    wait_finished(&shared);
+    let start = Instant::now();
+    let mut ending = rig.capture.left_behind(start).expect("a child is left");
+    assert_eq!(ending.state(start), EndState::Ending);
+    rig.backend.child(0).release();
+    assert_eq!(ended(&mut *ending, start), How::Terminated);
+    rig.backend.join_children();
+}
+
+/// Driven through the gate itself: a reservation held when `left_behind`
+/// is asked, and the child it records afterwards (as a detached reader's
+/// reopen would), are both awaited by the ending.
+#[test]
+fn a_child_recorded_after_the_ask_is_awaited() {
+    let rig = Rig::new();
+    let reservation = rig.capture.gate.reserve().unwrap();
+    let start = Instant::now();
+    let mut ending = rig
+        .capture
+        .left_behind(start)
+        .expect("a start is in flight");
+    let process = crate::process::fake::FakeProcess::on(Some(&rig.clock));
+    process.ignore();
+    let watch = Watch::new(process.clone());
+    reservation.fill(9, Arc::clone(&watch));
+    assert_eq!(ending.state(start), EndState::Ending);
+    watch.terminate();
+    assert_eq!(ending.state(start), EndState::Ending);
+    process.release();
+    assert_eq!(ending.state(start), EndState::Ended(How::Terminated));
+}
+
+#[test]
+fn a_start_in_flight_is_not_ended() {
+    let rig = Rig::new();
+    rig.backend.hold_starts();
+    thread::scope(|scope| {
+        let opening = scope.spawn(|| rig.open_with(WhenGone::NotFound));
+        rig.backend.wait_starts(1);
+        let start = Instant::now();
+        let mut ending = rig
+            .capture
+            .left_behind(start)
+            .expect("a start is in flight");
+        assert_eq!(ending.state(start), EndState::Ending);
+        rig.backend.open_starts();
+        let (camera, _receivers) = opening.join().unwrap().unwrap();
+        // The open's child is alive now: still not ended.
+        assert_eq!(ending.state(start), EndState::Ending);
+        rig.finish(camera);
+        assert_eq!(ending.state(start), EndState::Ended(How::Terminated));
+    });
+}
+
+#[test]
+fn an_ending_left_behind_is_not_ended_at_the_final_bound_while_a_child_lives() {
+    let rig = Rig::new();
+    rig.backend.script([Script::Ignores]);
+    let (camera, _receivers) = rig.open();
+    drop(camera);
+    let start = Instant::now();
+    let mut ending = rig.capture.left_behind(start).expect("a child is left");
+    let just_before = start + END_FINAL_BOUND - Duration::from_nanos(1);
+    assert_eq!(ending.state(just_before), EndState::Ending);
+    assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::NotEnded);
+    assert_eq!(
+        ending.state(start + Duration::from_secs(60)),
+        EndState::NotEnded
+    );
+    rig.backend.child(0).release();
+    assert_eq!(
+        ended(&mut *ending, start + END_FINAL_BOUND),
+        How::Terminated
+    );
+    rig.backend.join_children();
+}
+
+#[test]
+fn nothing_is_left_behind_when_no_child_lives() {
+    let rig = Rig::new();
+    let now = Instant::now();
+    assert!(rig.capture.left_behind(now).is_none());
+    rig.backend.script([Script::FailsStart]);
+    assert!(rig.open_with(WhenGone::NotFound).is_err());
+    assert!(rig.capture.left_behind(now).is_none());
+    let (camera, _receivers) = rig.open();
+    rig.finish(camera);
+    assert!(rig.capture.left_behind(now).is_none());
+}
