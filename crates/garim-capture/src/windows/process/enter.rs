@@ -38,7 +38,7 @@ use super::spawn::{Hooks, ProcessWatch, READY_LOG_CODE, Token};
 use super::sys::{self, Kind, Owned};
 use crate::capture::Capture;
 use crate::process::child::{
-    ChildSide, EXIT_CHANNEL_ENDED, EXIT_PANICKED, EXIT_REFUSED, Exit, run_until,
+    ChildSide, EXIT_CHANNEL_ENDED, EXIT_PANICKED, EXIT_REFUSED, Ender, run_until,
 };
 use crate::process::hardening::{WINDOWS_ERROR_MODE, WINDOWS_FAULT_REPORTING_FLAGS};
 use crate::process::records::Record;
@@ -46,20 +46,30 @@ use crate::process::seams::{Exited, Sender};
 
 /// The capture mode on Windows, given the token's text and whether the
 /// process's own hardening succeeded. Does not return: every way out ends
-/// the process with its code.
+/// the process, through one [`Ender`], with the first code decided.
 pub(crate) fn enter(token: &OsStr, hardened: bool) -> ! {
-    sys::end_this_process(run(token, hardened, Hooks::NONE))
+    let ender = Ender::new(Arc::new(sys::end_this_process));
+    ender.end(run(token, hardened, Hooks::NONE, &ender))
 }
 
 /// The steps of [`enter`] up to its exit, with Media Foundation; returns
 /// the code.
-fn run(token: &OsStr, hardened: bool, hooks: Hooks) -> u8 {
-    run_with(&MediaFoundation, token, hardened, hooks)
+fn run(token: &OsStr, hardened: bool, hooks: Hooks, ender: &Ender) -> u8 {
+    run_with(&MediaFoundation, token, hardened, hooks, ender)
 }
 
 /// The steps of [`enter`] up to its exit, capturing from `system` (Media
 /// Foundation in the product, the fake system in the helper's roles).
-pub(super) fn run_with<S: Capture>(system: &S, token: &OsStr, hardened: bool, hooks: Hooks) -> u8 {
+/// Returns the code for the caller to end with through `ender`, which the
+/// host watch and the child's side share, so that a return after the
+/// watch has started still carries the first code decided.
+pub(super) fn run_with<S: Capture>(
+    system: &S,
+    token: &OsStr,
+    hardened: bool,
+    hooks: Hooks,
+    ender: &Ender,
+) -> u8 {
     if !hardened || !carries_hardening(sys::error_mode(), sys::fault_flags()) {
         return EXIT_REFUSED;
     }
@@ -85,7 +95,7 @@ pub(super) fn run_with<S: Capture>(system: &S, token: &OsStr, hardened: bool, ho
     if hooks.park_before_watch {
         ready_and_park(&mut sender);
     }
-    if watch_the_host(Arc::clone(&host)).is_err() {
+    if watch_the_host(Arc::clone(&host), ender.clone()).is_err() {
         return EXIT_REFUSED;
     }
     if hooks.hang_before_run {
@@ -102,14 +112,13 @@ pub(super) fn run_with<S: Capture>(system: &S, token: &OsStr, hardened: bool, ho
         Arc::new(to_child),
         None,
     );
-    let exit: Exit = Arc::new(sys::end_this_process);
     let side = ChildSide::new(
         region,
         Arc::new(Mutex::new(sender)),
         receiver,
         wake,
         FrameNotify::new(Arc::new(frame)),
-        exit,
+        ender.clone(),
     );
     run_until(system, side, hardened)
 }
@@ -207,13 +216,15 @@ fn ready_and_park(sender: &mut QueueSender) -> ! {
 }
 
 /// Starts the thread that ends this process with 1 when the host ends (3
-/// when its own body panics); it waits on the host and on nothing else.
-fn watch_the_host(host: Arc<ProcessWatch>) -> io::Result<()> {
+/// when its own body panics); it waits on the host and on nothing else. It
+/// ends through `ender`: if the cell already holds a code, the watch exits
+/// with that code.
+fn watch_the_host(host: Arc<ProcessWatch>, ender: Ender) -> io::Result<()> {
     thread::Builder::new()
         .name(String::from("garim-capture-host-watch"))
         .spawn::<_, ()>(move || {
             let waited = catch_unwind(AssertUnwindSafe(|| host.wait(Duration::MAX)));
-            sys::end_this_process(if waited.is_ok() {
+            ender.end(if waited.is_ok() {
                 EXIT_CHANNEL_ENDED
             } else {
                 EXIT_PANICKED

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// For check-bundle-test.sh: which of a bundle's localisations CoreFoundation
+// For check-bundle-contents-test.sh: which of a bundle's localisations CoreFoundation
 // picks for a few system languages, and the camera usage description that
 // localisation's InfoPlist.strings holds. The preferences are passed in, so
 // the result does not depend on this machine's languages, and no preference

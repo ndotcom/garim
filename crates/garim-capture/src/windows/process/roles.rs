@@ -37,7 +37,7 @@ use super::spawn::{Hooks, ProcessWatch, READY_LOG_CODE, TOKEN_ARGUMENT, Token, j
 use super::sys;
 use crate::capture::{Capture, CaptureRequest, WhenGone};
 use crate::convert::{ColourRange, Plane, SourcePicture, SourcePlanes};
-use crate::process::child::EXIT_REFUSED;
+use crate::process::child::{EXIT_REFUSED, Ender};
 use crate::process::fake::{FakeListing, FakeSystem};
 use crate::process::hardening::{WINDOWS_ERROR_MODE, WINDOWS_FAULT_REPORTING_FLAGS};
 use crate::process::host::ProcessCapture;
@@ -176,7 +176,8 @@ fn child(args: &[String], system: &FakeSystem, hooks: Hooks) -> ! {
     let Some(token) = token_text(args) else {
         sys::end_this_process(EXIT_REFUSED)
     };
-    sys::end_this_process(run_with(system, OsStr::new(token), hardened, hooks))
+    let ender = Ender::new(Arc::new(sys::end_this_process));
+    ender.end(run_with(system, OsStr::new(token), hardened, hooks, &ender))
 }
 
 /// A child that opens the fake camera and sends nothing.
@@ -215,8 +216,15 @@ pub fn child_unhardened(args: &[String], _out: &mut dyn Write) -> ExitCode {
     let Some(token) = token_text(args) else {
         sys::end_this_process(EXIT_REFUSED)
     };
-    let code = run_with(&FakeSystem::new(), OsStr::new(token), true, Hooks::NONE);
-    sys::end_this_process(code)
+    let ender = Ender::new(Arc::new(sys::end_this_process));
+    let code = run_with(
+        &FakeSystem::new(),
+        OsStr::new(token),
+        true,
+        Hooks::NONE,
+        &ender,
+    );
+    ender.end(code)
 }
 
 /// A child whose capture thread panics, caught as the in-process owner

@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::macos::pipe::{
     self, FrameNotify, PipeReceiver, PipeSender, PipeWake, channel, flags_of,
 };
-use crate::process::child::Exit;
+use crate::process::child::{Ender, Exit};
 use crate::process::records::{Decoded, Decoder, RECORD_BYTES, Record};
 use crate::process::seams::{Notify, PeerGone, Put, Receiver, Sender, Wake, Waker, Woke};
 
@@ -177,7 +177,7 @@ fn the_hosts_ends_are_non_blocking() {
 }
 
 fn notice_on(sender: PipeSender, exit: Exit) -> FrameNotify<PipeSender> {
-    FrameNotify::new(Arc::new(Mutex::new(sender)), exit)
+    FrameNotify::new(Arc::new(Mutex::new(sender)), Ender::new(exit))
 }
 
 /// An exit that records its code and unwinds, as a fake process's does.

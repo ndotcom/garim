@@ -1,0 +1,2 @@
+# The tables are read by lines; keep them LF on every OS.
+* text eol=lf

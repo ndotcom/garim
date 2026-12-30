@@ -1123,7 +1123,7 @@ main screen and brings a visible or minimised one forward.
   resizable in width.
 - The same rule holds on every screen: on macOS the top bar starts after
   the window buttons, on Windows and Linux it ends with the close button.
-- Fonts, colours and metrics are the same on every platform (Pretendard is
+- Fonts, colours and metrics are the same on every platform (Pretendard JP is
   bundled).
 - To settle when the window is built (needs an ADR with the window code):
   macOS decides its own corner radius, so 12 px may not be reachable there;

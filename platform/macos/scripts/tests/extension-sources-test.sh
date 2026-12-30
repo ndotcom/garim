@@ -571,7 +571,7 @@ check_start_post() {
     return "$failed"
 }
 
-# verdict <name> <wanted status> [pattern...]: as check-bundle-test.sh's;
+# verdict <name> <wanted status> [pattern...]: as check-bundle-fixture.sh's;
 # a pattern starting with "!" must not appear in the output.
 verdict() {
     local name=$1 want=$2 ok=1 p line

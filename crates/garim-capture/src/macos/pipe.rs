@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::macos::spawn::{CHILD_READS, CHILD_WRITES};
-use crate::process::child::{EXIT_CHANNEL_ENDED, Exit};
+use crate::process::child::{EXIT_CHANNEL_ENDED, Ender};
 use crate::process::records::Record;
 use crate::process::seams::{Notify, PeerGone, Put, Receiver, Sender, Wake, Waker, Woke};
 
@@ -413,13 +413,14 @@ impl Waker for PipeWaker {
 /// writer.
 pub(crate) struct FrameNotify<S> {
     sender: Arc<Mutex<S>>,
-    exit: Exit,
+    ender: Ender,
 }
 
 impl<S: Sender> FrameNotify<S> {
-    /// The notice over `sender`; `exit` ends the child when it cannot go.
-    pub(crate) fn new(sender: Arc<Mutex<S>>, exit: Exit) -> FrameNotify<S> {
-        FrameNotify { sender, exit }
+    /// The notice over `sender`; `ender` ends the child when it cannot go,
+    /// with the code already decided, or 1.
+    pub(crate) fn new(sender: Arc<Mutex<S>>, ender: Ender) -> FrameNotify<S> {
+        FrameNotify { sender, ender }
     }
 }
 
@@ -432,7 +433,7 @@ impl<S: Sender> Notify for FrameNotify<S> {
         // word set with no record on its way, so the child ends as it does
         // for every other record on a full channel.
         if put != Put::Done {
-            (self.exit)(EXIT_CHANNEL_ENDED)
+            self.ender.end(EXIT_CHANNEL_ENDED)
         }
     }
 }
