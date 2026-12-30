@@ -671,11 +671,12 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
 
     /// Tells the policy of the loss, then publishes it: a receiver that
     /// takes the error and waits again must find the stored kind in the
-    /// timeout hook, never a plain timeout. `acted` and `answered` go the
-    /// other way (after their error is out) because a policy may read the
-    /// publisher's counts there as the baseline that error belongs to, as
-    /// the Windows backend's `advance` (`windows/callback.rs`) reads
-    /// `counts.now()` right after its act's `fail(Timeout)`.
+    /// timeout hook, where the system stores one, never a plain timeout.
+    /// `acted` and `answered` go the other way (after their error is out)
+    /// because a policy may read the publisher's counts there as the
+    /// baseline that error belongs to, as the Windows backend's `advance`
+    /// (`windows/callback.rs`) reads `counts.now()` right after its act's
+    /// `fail(Timeout)`.
     fn publish_loss(&mut self, kind: CaptureErrorKind) {
         let now = self.now();
         self.shared.lock().policy.lost(kind, now);

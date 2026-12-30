@@ -215,7 +215,7 @@ struct Current {
 
 /// What the filler of a slot ([`Publisher::publish_with`]) decided.
 #[cfg_attr(
-    not(any(test, feature = "fake", windows)),
+    not(any(test, feature = "fake", target_os = "macos", windows)),
     expect(
         dead_code,
         reason = "only the capture process's host calls it, which no product path uses yet on this system (ADR-0032)"
@@ -231,7 +231,7 @@ pub(crate) enum Fill {
 
 /// How a [`Publisher::publish_with`] ended.
 #[cfg_attr(
-    not(any(test, feature = "fake", windows)),
+    not(any(test, feature = "fake", target_os = "macos", windows)),
     expect(
         dead_code,
         reason = "only the capture process's host calls it, which no product path uses yet on this system (ADR-0032)"
@@ -422,7 +422,7 @@ impl Publisher {
     /// only [`Publisher::fail`] and [`Publisher::new_generation`] start a
     /// new generation here. On the capture thread; allocates nothing.
     #[cfg_attr(
-        not(any(test, feature = "fake", windows)),
+        not(any(test, feature = "fake", target_os = "macos", windows)),
         expect(
             dead_code,
             reason = "only the capture process's host calls it, which no product path uses yet on this system (ADR-0032)"
@@ -458,7 +458,7 @@ impl Publisher {
     /// Makes the next frame start a new generation, as [`Publisher::fail`]
     /// does, with no error to the receivers and no count moved.
     #[cfg_attr(
-        not(any(test, feature = "fake", windows)),
+        not(any(test, feature = "fake", target_os = "macos", windows)),
         expect(
             dead_code,
             reason = "only the capture process's host calls it, which no product path uses yet on this system (ADR-0032)"
@@ -611,10 +611,16 @@ impl Publisher {
 pub struct Counts {
     published: Arc<AtomicU64>,
     #[cfg_attr(
-        not(any(windows, test, feature = "fake", feature = "helper")),
+        not(any(
+            windows,
+            target_os = "macos",
+            test,
+            feature = "fake",
+            feature = "helper"
+        )),
         expect(
             dead_code,
-            reason = "the Windows reopen rules and the fake policy read it"
+            reason = "the Windows and macOS reopen rules and the fake policy read it"
         )
     )]
     failed: Arc<AtomicU64>,
@@ -633,10 +639,16 @@ impl Counts {
 
     /// `(published, failed)`.
     #[cfg_attr(
-        not(any(windows, test, feature = "fake", feature = "helper")),
+        not(any(
+            windows,
+            target_os = "macos",
+            test,
+            feature = "fake",
+            feature = "helper"
+        )),
         expect(
             dead_code,
-            reason = "the Windows reopen rules and the fake policy read it"
+            reason = "the Windows and macOS reopen rules and the fake policy read it"
         )
     )]
     pub(crate) fn now(&self) -> (u64, u64) {
@@ -664,10 +676,16 @@ impl Counts {
     /// store could put back a newer mark `Publisher::fail` stored
     /// meanwhile (as `macos/delegate.rs` `mark_at`).
     #[cfg_attr(
-        not(any(windows, test, feature = "fake", feature = "helper")),
+        not(any(
+            windows,
+            target_os = "macos",
+            test,
+            feature = "fake",
+            feature = "helper"
+        )),
         expect(
             dead_code,
-            reason = "the Windows rules and the fake policy read it; a system's policy will"
+            reason = "the Windows and macOS reopen rules and the fake policy read it"
         )
     )]
     pub(crate) fn mark_not_delivering(&self) {
