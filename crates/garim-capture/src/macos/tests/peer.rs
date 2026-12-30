@@ -266,6 +266,27 @@ fn the_entry_checks_in_its_order() {
     assert!(order.is_sorted_by_key(|(_, at)| *at), "{order:?}");
 }
 
+/// The product's entry serves the child's camera system, whose cameras
+/// report an interruption to the host, never the host's own `AvFoundation`,
+/// whose cameras fail their receivers on one and end the child.
+#[test]
+fn the_product_entry_serves_the_child_system() {
+    let text = source(Path::new("enter.rs"));
+    let body: Vec<&str> = item_lines(&text, "pub(crate) fn enter_capture_process")
+        .into_iter()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    assert!(
+        body.iter()
+            .any(|line| line.contains("ChildAvFoundation::new")),
+        "{body:#?}"
+    );
+    assert!(
+        !body.iter().any(|line| names(line, "AvFoundation")),
+        "{body:#?}"
+    );
+}
+
 /// The entry reads the process's state only through the read-back of
 /// `hardened.rs`.
 #[test]
