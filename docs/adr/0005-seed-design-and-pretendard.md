@@ -197,14 +197,17 @@ text. Every text of the eleven shipped languages on the three systems
 files) was laid out and rasterised with both sets through the window's own
 text layout, at 1 and at 2 pixels per point: no glyph differs in place,
 advance or pixels (the atlas pixels of 5,274 distinct pairs of character
-and text token compared exactly),
+and text token compared exactly; a control compares different glyphs'
+crops and sees them differ, and every compared crop but 18 that are
+empty in both sets holds ink),
 and no text in size; the vertical metrics are identical in the three
 weights. Placeables carried sample values; text the user's system
 supplies was not part of it. In a NAME the user's system
 supplies (a camera's, an application's): Han characters, which were drawn
 as the missing-glyph box, are now drawn; and sixteen CJK bracket
-characters (《》「」『』【】 and the like) are full-width in JP, so a name
-that holds one is a little wider.
+characters (《》「」『』【】 and the like) are set in a full-width box in JP (the same drawing, measured for the
+corner bracket: its advance 4.77 → 13.1 at one text size), so a name that
+holds one is wider.
 
 Cost: the fonts are about 11.2 MB in every package, in place of "about
 4.7 MB" above (6.46 MB more in each binary). Making a fresh context, setting the
