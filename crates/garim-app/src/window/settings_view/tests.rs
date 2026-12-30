@@ -2299,9 +2299,11 @@ fn bands_in_turn(ctx: &egui::Context, cases: &[(Locale, Optional, egui::Theme)])
 }
 
 /// The tests above reuse one context per theme; what that context keeps
-/// from earlier passes must not change a later one.
+/// from earlier passes must not change a later one. Compared: every case of
+/// one theme laid out in forward against reverse order, and the fullest case
+/// of every language, in both themes, against a fresh context.
 #[test]
-fn a_reused_context_lays_every_case_out_as_in_the_other_order_and_as_a_fresh_one() {
+fn a_reused_context_lays_cases_out_as_in_the_other_order_and_the_fullest_as_a_fresh_one() {
     // What a reused context carries from one pass to the next is egui's
     // memory of sizes and scroll, which the words and the shown groups
     // change and the theme's colours do not: one theme covers the order.
@@ -2326,9 +2328,11 @@ fn a_reused_context_lays_every_case_out_as_in_the_other_order_and_as_a_fresh_one
 }
 
 /// The frame [`whole_settings`] lays the list out in is high enough: the
-/// copyright line, the list's last, ends a row's height above its bottom.
-/// A longer list would scroll, and a scroll bar fades in over passes,
-/// which a reused context would carry from one case into the next.
+/// copyright line, the list's last, ends at least a row's vertical padding
+/// above its bottom. The line's own row adds only its lower padding below
+/// it, so the list ends inside the frame. A longer list would scroll, and a
+/// scroll bar fades in over passes, which a reused context would carry from
+/// one case into the next.
 #[test]
 fn no_language_s_list_reaches_the_bottom_of_the_test_s_frame() {
     let contexts = contexts();
