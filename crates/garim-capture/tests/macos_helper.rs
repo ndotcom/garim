@@ -24,9 +24,9 @@ use garim_capture::helper_roles::{
     ASKED, CHECKER_ADMITTED, CHECKER_NO_SUCH_PEER, CHECKER_NO_SWAP, CHECKER_REFUSED,
     CHILD_ALREADY_GONE, CHILD_JOINED, CHILD_MAPPED_NOTHING, CHILD_NOT_ADMITTED, CHILD_REFUSED,
     CHILD_WRITTEN, END_BY_ITSELF, FDS_PREFIX, FRAMES_CROSSED, HOST_ADMITTED, HOST_NOBODY_CAME,
-    IDENTITY_PREFIX, OPEN_NOT_STARTED, OPEN_TIMED_OUT, OPENED, PATTERN_SEEN, PID_PREFIX,
-    READ_END_BLOCKING, READ_END_NOT_BLOCKING, RELAY_PREFIX, SECOND_TAKE_REFUSED, STARTED,
-    STATUS_EXITED_1, STATUS_EXITED_2, STATUS_EXITED_3, STATUS_KILLED, UNCHECKED_ANSWERED,
+    IDENTITY_PREFIX, INTERRUPTED_BUSY, OPEN_NOT_STARTED, OPEN_TIMED_OUT, OPENED, PATTERN_SEEN,
+    PID_PREFIX, READ_END_BLOCKING, READ_END_NOT_BLOCKING, RELAY_PREFIX, SECOND_TAKE_REFUSED,
+    STARTED, STATUS_EXITED_1, STATUS_EXITED_2, STATUS_EXITED_3, STATUS_KILLED, UNCHECKED_ANSWERED,
     VALUE_TAKEN, VALUE_UNREAD, still_there, wait_gone,
 };
 
@@ -267,6 +267,30 @@ fn a_child_process_opens_and_its_frames_cross() {
     assert!(has(&lines, FRAMES_CROSSED), "{lines:?}");
     let ends: Vec<&String> = lines.iter().filter(|l| l.starts_with("end: ")).collect();
     assert_eq!(ends, [END_BY_ITSELF; 3], "{lines:?}");
+}
+
+/// A child's interruption, reported on its camera thread inside the
+/// neutral loop's wait, crosses the pipe and is `Busy` in the host's
+/// mailbox; the child stays: it is not given up (which would end it with
+/// 4 or by the terminate) and ends with the channel's 1 only when the
+/// host ends the camera.
+#[test]
+fn a_childs_interruption_is_busy_in_the_hosts_mailbox_and_the_child_stays() {
+    let lines = run_words(
+        helper(),
+        "macos-process-host",
+        &[
+            helper_text(),
+            "host:interrupted",
+            "macos-capture-child",
+            "interrupted",
+        ],
+    );
+    assert!(has(&lines, OPENED), "{lines:?}");
+    assert!(has(&lines, INTERRUPTED_BUSY), "{lines:?}");
+    let ends: Vec<&String> = lines.iter().filter(|l| l.starts_with("end: ")).collect();
+    assert_eq!(ends, [END_BY_ITSELF; 3], "{lines:?}");
+    assert!(has(&lines, STATUS_EXITED_1), "{lines:?}");
 }
 
 #[test]
