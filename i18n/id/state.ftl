@@ -117,6 +117,8 @@ state-strip-not-covering-not-sent = Efek wajah diatur ke “Nonaktif”. Wajah t
 state-strip-stopped = Garim tidak sedang mengirim video
 # draft (detector given up): not yet confirmed by the maintainer
 state-strip-stopped-cannot-cover = Garim gagal menutupi wajah, jadi Garim telah mematikan kamera
+# draft (capture process): not yet confirmed by the maintainer
+state-strip-stopped-not-started = Garim gagal bersiap untuk membuka kamera. Coba lagi, atau keluar dari Garim lalu buka lagi
 # draft (M6): not yet confirmed by the maintainer
 state-strip-cannot-cover = Garim gagal mulai menutupi wajah, jadi gambar kosong sedang dikirim
 # draft (M6): not yet confirmed by the maintainer

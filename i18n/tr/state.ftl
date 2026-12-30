@@ -117,6 +117,8 @@ state-strip-not-covering-not-sent = Örtme biçimi “Yok”. Yüzler örtülmü
 state-strip-stopped = Garim video göndermiyor
 # draft (detector given up): not yet confirmed by the maintainer
 state-strip-stopped-cannot-cover = Yüzler örtülemedi, bu yüzden kamera kapatıldı
+# draft (capture process): not yet confirmed by the maintainer
+state-strip-stopped-not-started = Garim kamerayı açmaya hazırlanamadı. Yeniden deneyin ya da Garim’den çıkıp Garim’i yeniden açın
 # draft (M6): not yet confirmed by the maintainer
 state-strip-cannot-cover = Yüz örtme başlatılamadı, bu yüzden boş bir görüntü gönderiliyor
 # draft (M6): not yet confirmed by the maintainer

@@ -1949,6 +1949,40 @@ mod tests {
         }
     }
 
+    /// The stopped row's sentence after a start in which the capture
+    /// process could not start, as written in English and Korean; in every
+    /// language's file its draft mark stands directly above it and the
+    /// detector's sentence directly before that mark. The files are read by
+    /// `lines()`, which ends a line at LF and at CRLF alike, so a checkout
+    /// with either ending reads the same.
+    #[test]
+    fn the_not_started_strip_is_the_draft_given() {
+        const ID: &str = "state-strip-stopped-not-started";
+        const MARK: &str = "# draft (capture process): not yet confirmed by the maintainer";
+        assert!(STATE_IDS.contains(&ID));
+        assert_eq!(
+            Strings::new(Locale::En).label(ID),
+            "Garim couldn't get ready to open the camera. Try again, or quit Garim and open it again"
+        );
+        assert_eq!(
+            Strings::new(Locale::Ko).label(ID),
+            "가림이 카메라를 열 준비를 하지 못했어요. 다시 시도하거나, 가림을 종료한 뒤 다시 열어 주세요"
+        );
+        for locale in Locale::SHIPPED {
+            let lines: Vec<&str> = locale.files()[0].lines().collect();
+            let at = lines.iter().position(|line| scanned_id(line) == Some(ID));
+            let mark_at = at.and_then(|at| at.checked_sub(1));
+            assert_eq!(mark_at.map(|at| lines[at]), Some(MARK), "{locale:?}");
+            let before =
+                mark_at.and_then(|at| lines[..at].iter().rev().find_map(|line| scanned_id(line)));
+            assert_eq!(
+                before,
+                Some("state-strip-stopped-cannot-cover"),
+                "{locale:?}"
+            );
+        }
+    }
+
     /// As the sibling's: the sentence names the way by the labels the
     /// window shows, in both languages.
     #[test]
