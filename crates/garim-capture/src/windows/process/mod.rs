@@ -6,8 +6,8 @@
 //! process its token names and checks their kinds before it maps or waits
 //! on anything. The in-process backend (`MediaFoundation`) is what the
 //! child opens. The child's side is entered from `main`
-//! (`enter_capture_process`); no product path starts a child until the
-//! switch, so the host's side is used by the tests and the helper alone.
+//! (`enter_capture_process`); the host's side is [`WindowsCapture`], the
+//! product's capture, which starts a child for each camera it opens.
 //!
 //! Every `unsafe` of this backend is in `sys`.
 
@@ -25,6 +25,8 @@ mod sys;
 #[cfg(test)]
 mod tests;
 mod token;
+
+pub use backend::WindowsCapture;
 
 /// Becomes the capture process with `token` (the text after the argument's
 /// prefix) and never returns; every refusal ends the process with 2 (the

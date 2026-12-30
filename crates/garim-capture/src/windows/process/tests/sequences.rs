@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, StageError};
 
+use super::super::backend::READY_BOUND;
 use super::super::policy::WindowsPolicy;
 use crate::capture::{
     Capture, CaptureRequest, Device, DeviceId, END_FINAL_BOUND, EndState, Ends, Haste, ReopenCause,
@@ -34,7 +35,6 @@ use crate::process::records::ChildState;
 use crate::process::seams::{Clock, Exited};
 
 const LONG: Duration = Duration::from_secs(3600);
-const READY: Duration = Duration::from_secs(15);
 const WARM_UP: Duration = Duration::from_secs(4);
 
 fn size() -> FrameSize {
@@ -205,8 +205,12 @@ impl Rig {
             }),
         );
         let listing = FakeListing::new();
-        let capture =
-            ProcessCapture::new(backend.clone(), listing.clone(), clock.as_clock(), READY);
+        let capture = ProcessCapture::new(
+            backend.clone(),
+            listing.clone(),
+            clock.as_clock(),
+            READY_BOUND,
+        );
         Rig {
             clock,
             backend,

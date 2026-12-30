@@ -29,7 +29,7 @@ use garim_core::{
 };
 
 use super::super::capture_now;
-use super::backend::WindowsBackend;
+use super::backend::{READY_BOUND, WindowsBackend};
 use super::channel::{QueueReceiver, QueueSender};
 use super::enter::{run_with, take};
 use super::memory::{Direction, region_bytes};
@@ -510,7 +510,7 @@ pub fn host_stream(args: &[String], out: &mut dyn Write) -> ExitCode {
             backend(role, Hooks::NONE),
             FakeListing::new(),
             Arc::new(capture_now),
-            Duration::from_secs(15),
+            READY_BOUND,
         );
         let request = CaptureRequest {
             output_size: size,

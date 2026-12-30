@@ -633,7 +633,7 @@ impl<C: Capture, M> Source<C, M> {
     /// start then fails with stage `Output`, `Fatal`. Every wait the loop
     /// has scales with these limits: the pause after a capture error, the
     /// rebuild back-off of the detector and of the cover, and `stop`'s wait
-    /// for a hung detection (twice the capture timeout). An output limit
+    /// for a step that has not returned (twice the capture timeout). An output limit
     /// above the driver's freshness limit (333 ms, ADR-0011) lets a pair
     /// that old be sent as current, and the driver's own frame show before
     /// the host's neutral one: never for a source that feeds a real camera
