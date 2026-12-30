@@ -73,8 +73,8 @@ map format. Convert when generating code. Token names follow SEED's
 
 ## Open items
 
-- Pretendard JP covers Hangul, Latin, Cyrillic, kana and the Han
-  characters of Japanese (JIS X 0208). A glyph it lacks is drawn as a
+- Pretendard JP covers Hangul, Latin, Cyrillic, kana and the kanji
+  of JIS X 0208 levels 1 and 2. A glyph it lacks is drawn as a
   box until per-script fonts are chosen: eframe's `system_fonts`
   feature is off (ADR-0007), so there is no fall-back to a system font.
 - **SEED icons are not in the repository yet.** When they are copied in,

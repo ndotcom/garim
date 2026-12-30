@@ -178,8 +178,9 @@ Pretendard (release v1.3.9 for both; OFL-1.1; Reserved Font Name
 "Pretendard JP"), in the same three weights, shipped unmodified under
 upstream's file names with its `OFL.txt`. Why: Japanese (the maintainer's
 decision of 2026-12-28 to widen the languages). Pretendard has kana and no
-Han characters; Pretendard JP adds 7,723 code points, 7,490 of them Han
-(7,138 in U+4E00..U+9FFF), among them every kanji of JIS X 0208 levels 1
+Han characters; Pretendard JP adds 7,723 code points, 7,492 of them Han
+(7,138 in U+4E00..U+9FFF, the rest compatibility and extension
+ideographs), among them every kanji of JIS X 0208 levels 1
 and 2, and lacks none of Pretendard's.
 
 Considered: (1) a chain of the two faces: both files shipped (15.9 MB of
@@ -195,7 +196,8 @@ text. Every text of the eleven shipped languages on the three systems
 (16,830 texts, at each of the nine text tokens: 151,470 layouts per set of
 files) was laid out and rasterised with both sets through the window's own
 text layout, at 1 and at 2 pixels per point: no glyph differs in place,
-advance or pixels (5,274 distinct glyphs' atlas pixels compared exactly),
+advance or pixels (the atlas pixels of 5,274 distinct pairs of character
+and text token compared exactly),
 and no text in size; the vertical metrics are identical in the three
 weights. Placeables carried sample values; text the user's system
 supplies was not part of it. In a NAME the user's system
@@ -205,12 +207,13 @@ characters (《》「」『』【】 and the like) are full-width in JP, so a na
 that holds one is a little wider.
 
 Cost: the fonts are about 11.2 MB in every package, in place of "about
-4.7 MB" above (6.46 MB more in each binary). The first pass that lays out
-text after the fonts are set (release build, Apple M1, ten runs each,
-median): 0.35 ms with the old files, 0.44 ms with the new; that figure is
-three short lines: what grows as more glyphs are drawn (the atlas) is not
-in it. Resident memory and the packages' sizes, measured on release
-bundles: recorded in the pull request that carries this amendment. "Text
+4.7 MB" above (6.46 MB more in each binary). Making a fresh context, setting the
+fonts and the first pass that lays out text, timed together (release
+build, Apple M1, ten runs each, median): 0.35 ms with the old files,
+0.44 ms with the new; that figure is three short lines: what grows as more glyphs are drawn (the atlas) is not
+in it. Resident memory and the packages' sizes on release bundles were not
+measured when this was written; the pull request that carries this
+amendment says what was measured before it merged. "Text
 metrics match on every platform and in the wireframes" still holds. The
 licences screen and `THIRD_PARTY.md` name the face "Pretendard JP".
 (Entered by the coordinator; the choice of the face is the maintainer's of
