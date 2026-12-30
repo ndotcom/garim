@@ -1662,6 +1662,9 @@ fn stop_returns_while_the_detector_is_hung() {
     let returned = stopped.recv_timeout(Duration::from_secs(2));
     harness.detector.release();
     assert!(returned.is_ok(), "stop waited for the hung detector");
+    // A step that returns after the stop makes the thread leave its loop
+    // and drop its models.
+    harness.detector.wait_alive(0);
 }
 
 #[test]
