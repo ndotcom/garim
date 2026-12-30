@@ -5592,8 +5592,9 @@ mod tests {
 
     /// What in `values` (id, text) breaks Japanese's way of marking a label,
     /// `[ラベル]`: a full-width or corner mark, a full-width `＞`, a space
-    /// inside the brackets, a space between `]` and 、 or 。, or a bracket
-    /// whose outside is neither a space, 、, 。 nor the value's end.
+    /// inside the brackets, a space between `]` and 、 or 。 or between 、
+    /// or 。 and `[`, a bracket whose outside is neither a space, 、, 。 nor
+    /// the value's end, or a parenthesis [`wrong_parentheses`] finds.
     fn label_mark_problems(values: &[(String, String)]) -> Vec<String> {
         let mut problems = Vec::new();
         for (id, text) in values {
@@ -5602,7 +5603,7 @@ mod tests {
             let wrong_mark = chars
                 .iter()
                 .any(|c| matches!(c, '「' | '『' | '［' | '］' | '＞'));
-            let wrong_space = ["[ ", " ]", "] 、", "] 。"]
+            let wrong_space = ["[ ", " ]", "] 、", "] 。", "。 [", "、 ["]
                 .iter()
                 .any(|s| text.contains(s));
             let wrong_outside = chars.iter().enumerate().any(|(at, c)| match c {
@@ -5610,8 +5611,51 @@ mod tests {
                 ']' => !fine_outside(chars.get(at + 1)),
                 _ => false,
             });
-            if wrong_mark || wrong_space || wrong_outside {
+            // The maker's name is written the same in every language, with
+            // its parenthesis directly after the Korean name.
+            let wrong_parens = id != "about-author-name" && wrong_parentheses(&chars);
+            if wrong_mark || wrong_space || wrong_outside || wrong_parens {
                 problems.push(format!("{id}: {text}"));
+            }
+        }
+        problems
+    }
+
+    /// Whether a half-width parenthesis in `chars` breaks the outside-space
+    /// rule of the brackets: `(` after a space or at the start, `)` before
+    /// a space, 、, 。 or the end, and no space directly inside.
+    fn wrong_parentheses(chars: &[char]) -> bool {
+        chars.iter().enumerate().any(|(at, c)| {
+            let before = at.checked_sub(1).and_then(|before| chars.get(before));
+            let after = chars.get(at + 1);
+            match c {
+                '(' => before.is_some_and(|c| *c != ' ') || after == Some(&' '),
+                ')' => {
+                    after.is_some_and(|c| !matches!(c, ' ' | '、' | '。')) || before == Some(&' ')
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Each line of `files` (name, text), comments aside, with a no-break
+    /// space (U+00A0, U+202F) directly before `[` or `(` or directly after
+    /// `]` or `)`. Read from the file's lines because [`values_by_id`]
+    /// gives values [`spaced`], where such a space is a plain one.
+    fn no_break_spaces_beside_brackets(files: &[(&str, &str)]) -> Vec<String> {
+        let wrong = |pair: &[char]| {
+            matches!(
+                pair,
+                ['\u{00A0}' | '\u{202F}', '[' | '('] | [']' | ')', '\u{00A0}' | '\u{202F}']
+            )
+        };
+        let mut problems = Vec::new();
+        for (name, text) in files {
+            for line in text.lines().filter(|line| !line.starts_with('#')) {
+                let chars: Vec<char> = line.chars().collect();
+                if chars.windows(2).any(wrong) {
+                    problems.push(format!("{name}: {line}"));
+                }
             }
         }
         problems
@@ -5624,7 +5668,9 @@ mod tests {
     /// not a label would still meet
     /// `no_japanese_text_can_leave_an_opening_mark_at_a_rows_end`. The
     /// values are read formatted, so the variant keys (`[macos]`) are not
-    /// text. The check finds a planted corner bracket.
+    /// text. Half-width parentheses keep the same outside space, and the
+    /// space beside a bracket is never a no-break one, which the files'
+    /// lines are read for. The checks find planted wrong marks and spaces.
     #[test]
     fn japanese_marks_labels_with_half_width_brackets() {
         let marks = quotes(Locale::Ja);
@@ -5634,8 +5680,39 @@ mod tests {
         let planted = [
             ("good".to_owned(), "[設定] を開きます。".to_owned()),
             ("bad".to_owned(), "「設定」を開きます。".to_owned()),
+            ("stop-space".to_owned(), "完了します。 [設定] を".to_owned()),
+            ("tight-paren".to_owned(), "顔(マスク)を覆います".to_owned()),
+            (
+                "spaced-paren".to_owned(),
+                "顔 (マスク) を覆います。".to_owned(),
+            ),
+            (
+                "about-author-name".to_owned(),
+                "윤성훈(Sunghoon Yoon)".to_owned(),
+            ),
         ];
-        assert_eq!(label_mark_problems(&planted), ["bad: 「設定」を開きます。"]);
+        assert_eq!(
+            label_mark_problems(&planted),
+            [
+                "bad: 「設定」を開きます。",
+                "stop-space: 完了します。 [設定] を",
+                "tight-paren: 顔(マスク)を覆います",
+            ]
+        );
+        let raw = no_break_spaces_beside_brackets(&all_files_of(Locale::Ja));
+        assert!(raw.is_empty(), "{raw:#?}");
+        let planted = [
+            ("good", "a = 設定の [顔が見つからないとき]\n"),
+            ("nbsp", "a = 設定の\u{00A0}[顔が見つからないとき]\n"),
+            ("narrow", "b = (マスク)\u{202F}を\r\n"),
+        ];
+        assert_eq!(
+            no_break_spaces_beside_brackets(&planted),
+            [
+                "nbsp: a = 設定の\u{00A0}[顔が見つからないとき]",
+                "narrow: b = (マスク)\u{202F}を",
+            ]
+        );
     }
 
     /// The names of the files among `files` (name, text) that hold a
@@ -5661,8 +5738,9 @@ mod tests {
         assert_eq!(decomposed_or_half_width_kana(&fixture), ["bad"]);
     }
 
-    /// Whether `epaint` treats `c` as CJK, copied from its
-    /// `text/unicode.rs` (`is_cjk`: `is_cjk_ideograph` or `is_kana`).
+    /// Whether `epaint` treats `c` as CJK, copied by hand from epaint
+    /// 0.37.0's `text/unicode.rs` (`is_cjk`: `is_cjk_ideograph` or
+    /// `is_kana`); a later version may add ranges.
     fn is_cjk_for_epaint(c: char) -> bool {
         matches!(c,
             '\u{4E00}'..='\u{9FFF}'
@@ -5672,11 +5750,33 @@ mod tests {
             | '\u{30A0}'..='\u{30FF}')
     }
 
-    /// Each value of `values` (id, text) in which a full-width opening mark
+    /// Each value of `values` (id, text) in which a non-ASCII opening mark
     /// stands directly before a character `epaint` treats as CJK, with the
-    /// pair.
+    /// pair. The engine may end a row after any such mark; the half-width
+    /// `(` and `[` are not listed because it takes ASCII punctuation as a
+    /// break place only when nothing else fits.
     fn opening_marks_before_cjk(values: &[(String, String)]) -> Vec<String> {
-        let opening = |c: char| matches!(c, '（' | '「' | '『' | '［' | '〔' | '【' | '｛');
+        let opening = |c: char| {
+            matches!(
+                c,
+                '（' | '「'
+                    | '『'
+                    | '［'
+                    | '〔'
+                    | '【'
+                    | '｛'
+                    | '“'
+                    | '‘'
+                    | '〈'
+                    | '《'
+                    | '〖'
+                    | '〘'
+                    | '｟'
+                    | '«'
+                    | '＜'
+                    | '〝'
+            )
+        };
         let mut problems = Vec::new();
         for (id, text) in values {
             let chars: Vec<char> = text.chars().collect();
@@ -5707,9 +5807,22 @@ mod tests {
         let planted = [
             ("good".to_owned(), "顔 (マスク) を覆います。".to_owned()),
             ("bad".to_owned(), "顔（マスク）を覆います。".to_owned()),
+            ("quote".to_owned(), "開発元“ガリム”の".to_owned()),
+            ("angle".to_owned(), "〈設定".to_owned()),
+            ("double-angle".to_owned(), "《顔".to_owned()),
+            ("less".to_owned(), "＜マ".to_owned()),
         ];
         let found = opening_marks_before_cjk(&planted);
-        assert_eq!(found, ["bad: （マ in 顔（マスク）を覆います。"]);
+        assert_eq!(
+            found,
+            [
+                "bad: （マ in 顔（マスク）を覆います。",
+                "quote: “ガ in 開発元“ガリム”の",
+                "angle: 〈設 in 〈設定",
+                "double-angle: 《顔 in 《顔",
+                "less: ＜マ in ＜マ",
+            ]
+        );
     }
 
     /// The sentence the confirmation adds after its body where "show as
