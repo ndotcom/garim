@@ -136,7 +136,7 @@ about-update-outcome-unknown = アップデートは完了しませんでした�
 # draft (update on Windows): not yet confirmed by the maintainer
 about-update-notice = まもなく{ $version }をインストールします。
 # draft (update on Windows): not yet confirmed by the maintainer
-about-update-notice-skip = 今回はスキップ
+about-update-notice-skip = スキップ
 # The last window, shown when an update left no Garim at its path.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-last-title = Garimをもう一度インストールしてください
