@@ -592,7 +592,7 @@ pub fn capture_child(args: &[String], _out: &mut dyn Write) -> ExitCode {
         spawn::exit_now(ROLE_BROKE)
     }
     let panic_early = has("panic-early");
-    let checked = OnCameraThread {
+    let checked = move |_| OnCameraThread {
         inner: system,
         role,
     };

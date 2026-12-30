@@ -38,8 +38,8 @@ use crate::capture::Capture;
 use crate::capture_process::Hardening;
 use crate::macos::rendezvous::is_endpoint_name;
 use crate::macos::spawn::exit_now;
-use crate::macos::{AvFoundation, backend, hardened, pipe, serve_main_thread_until};
-use crate::process::child::{EXIT_PANICKED, EXIT_REFUSED};
+use crate::macos::{ChildAvFoundation, backend, hardened, pipe, serve_main_thread_until};
+use crate::process::child::{EXIT_PANICKED, EXIT_REFUSED, StateSink};
 
 /// The name of the camera thread.
 pub(crate) const CAMERA_THREAD: &str = "garim-capture-camera";
@@ -53,22 +53,26 @@ pub(crate) fn endpoint_name(token: &str) -> Option<CString> {
     CString::new(token).ok()
 }
 
-/// Becomes the capture process over the real system; never returns.
+/// Becomes the capture process over the real system, whose cameras report
+/// an interruption to the host; never returns.
 pub(crate) fn enter_capture_process(token: &str, hardening: Hardening) -> ! {
-    enter_with(AvFoundation, token, hardening, || ())
+    enter_with(ChildAvFoundation::new, token, hardening, || ())
 }
 
-/// Becomes the capture process over `system`, in the module's order;
-/// `on_camera_thread` runs first on the camera thread (the helper's roles
-/// use it). Never returns. To be called on the main thread.
-pub(crate) fn enter_with<S>(
-    system: S,
+/// Becomes the capture process over the system `make` builds from the
+/// child side's state sink (on the camera thread, so the system need not be
+/// `Send`), in the module's order; `on_camera_thread` runs first on the
+/// camera thread (the helper's roles use it). Never returns. To be called
+/// on the main thread.
+pub(crate) fn enter_with<S, M>(
+    make: M,
     token: &str,
     hardening: Hardening,
     on_camera_thread: impl FnOnce() + Send + 'static,
 ) -> !
 where
-    S: Capture + Send + 'static,
+    S: Capture,
+    M: FnOnce(StateSink) -> S + Send + 'static,
 {
     let Some(handler) = hardening
         .fatal_signal_handler
@@ -95,7 +99,7 @@ where
         .spawn(move || {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 on_camera_thread();
-                backend::serve(&system, ends, &name);
+                backend::serve(make, ends, &name);
             }));
             exit_now(EXIT_PANICKED)
         });

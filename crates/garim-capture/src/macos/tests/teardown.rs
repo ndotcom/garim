@@ -2,6 +2,8 @@
 //! Tear-down, observers, the delegate through the Objective-C runtime, the
 //! plane bound's edges and the matrix through the frame path.
 
+use objc2_av_foundation::AVCaptureSessionInterruptionEndedNotification;
+
 use super::log_count::count_warnings;
 use super::*;
 
@@ -250,6 +252,211 @@ fn interruption_notification_is_busy() {
             Some(StageError::capture(CaptureErrorKind::Busy))
         );
     }
+}
+
+// --- a camera opened in a capture child: its interruption is reported ------
+
+/// The states a report was given, in order.
+type Reported = Arc<Mutex<Vec<ChildState>>>;
+
+/// A report that keeps every state it is given.
+fn recording_report() -> (StateReport, Reported) {
+    let kept: Reported = Arc::default();
+    let into = Arc::clone(&kept);
+    let report: StateReport = Arc::new(move |what| into.lock().unwrap().push(what));
+    (report, kept)
+}
+
+fn reported(kept: &Reported) -> Vec<ChildState> {
+    kept.lock().unwrap().clone()
+}
+
+/// A child's camera: two receivers, a `Shared` with `report`, observing a
+/// fresh session and, when given, `device`.
+fn child_camera(
+    report: StateReport,
+    device: Option<&AnyObject>,
+) -> (
+    Retained<AVCaptureSession>,
+    Arc<Shared>,
+    Vec<FrameReceiver>,
+    SessionParts,
+) {
+    let session = new_session();
+    let (shared, receivers) = new_reporting_shared(size(64, 32), 2, Some(report));
+    let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
+    parts.observers = observe(&session, device, &shared);
+    (session, shared, receivers, parts)
+}
+
+fn post_interrupted(session: &AVCaptureSession) {
+    // SAFETY: AVFoundation's constant string.
+    post(
+        unsafe { AVCaptureSessionWasInterruptedNotification },
+        session,
+    );
+}
+
+fn post_interruption_ended(session: &AVCaptureSession) {
+    // SAFETY: AVFoundation's constant string.
+    post(
+        unsafe { AVCaptureSessionInterruptionEndedNotification },
+        session,
+    );
+}
+
+fn timeout() -> StageError {
+    StageError::capture(CaptureErrorKind::Timeout)
+}
+
+/// Every receiver's look finds nothing: no error was put in a mailbox.
+fn assert_no_receiver_failed(receivers: &mut [FrameReceiver]) {
+    for next in take_all(receivers) {
+        assert_eq!(next.err(), Some(timeout()));
+    }
+}
+
+/// Publishes one bar picture at `millis`.
+fn deliver(shared: &Shared, millis: u64) {
+    let picture = bars(Layout::Bgra, size(64, 32), ColourRange::Full);
+    let test = packed_buffer(&picture.picture(), *b"BGRA");
+    on_pixel_buffer(shared, &test.buffer, at(millis));
+}
+
+#[test]
+fn in_a_child_an_interruption_is_reported_and_no_receiver_fails() {
+    let (report, kept) = recording_report();
+    let (session, shared, mut receivers, _parts) = child_camera(report, None);
+    post_interrupted(&session);
+    assert_eq!(reported(&kept), [ChildState::InterruptedBegan]);
+    assert_no_receiver_failed(&mut receivers);
+    // The note a reopen in the host's process reads is still made.
+    assert!(shared.interrupted());
+}
+
+#[test]
+fn in_a_child_the_end_of_an_interruption_is_reported() {
+    let (report, kept) = recording_report();
+    let (session, shared, mut receivers, _parts) = child_camera(report, None);
+    post_interrupted(&session);
+    post_interruption_ended(&session);
+    assert_eq!(
+        reported(&kept),
+        [ChildState::InterruptedBegan, ChildState::InterruptedEnded]
+    );
+    assert_no_receiver_failed(&mut receivers);
+    assert!(!shared.interrupted());
+}
+
+#[test]
+fn in_a_child_two_interruptions_are_two_reports() {
+    let (report, kept) = recording_report();
+    let (session, _shared, mut receivers, _parts) = child_camera(report, None);
+    post_interrupted(&session);
+    post_interrupted(&session);
+    assert_eq!(
+        reported(&kept),
+        [ChildState::InterruptedBegan, ChildState::InterruptedBegan]
+    );
+    assert_no_receiver_failed(&mut receivers);
+}
+
+/// The mailbox keeps one frame, so the first is taken before the
+/// notification and the second after it: a child that started a generation
+/// of its own would give the second another one.
+#[test]
+fn in_a_child_a_frame_after_an_interruption_keeps_its_generation() {
+    let (report, _kept) = recording_report();
+    let (session, shared, mut receivers, _parts) = child_camera(report, None);
+    deliver(&shared, 1);
+    let before = receivers[0].next_frame(Duration::ZERO).unwrap().stamp();
+    post_interrupted(&session);
+    deliver(&shared, 2);
+    let after = receivers[0].next_frame(Duration::ZERO).unwrap().stamp();
+    assert_eq!(after.generation(), before.generation());
+    assert_eq!(after.sequence(), before.sequence() + 1);
+}
+
+/// The host's own process, the twin of the child's test above: the
+/// interruption fails the receivers and the next frame starts a new
+/// generation.
+#[test]
+fn in_the_host_a_frame_after_an_interruption_starts_a_generation() {
+    let session = new_session();
+    let (shared, mut receivers) = new_shared(size(64, 32), 1);
+    let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
+    parts.observers = observe(&session, None, &shared);
+    deliver(&shared, 1);
+    let before = receivers[0].next_frame(Duration::ZERO).unwrap().stamp();
+    post_interrupted(&session);
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).err(),
+        Some(StageError::capture(CaptureErrorKind::Busy))
+    );
+    deliver(&shared, 2);
+    let after = receivers[0].next_frame(Duration::ZERO).unwrap().stamp();
+    assert_ne!(after.generation(), before.generation());
+    assert_eq!(after.sequence(), 0);
+}
+
+#[test]
+fn in_a_child_a_frame_after_an_interruption_clears_the_note() {
+    let (report, _kept) = recording_report();
+    let (session, shared, _receivers, _parts) = child_camera(report, None);
+    post_interrupted(&session);
+    assert!(shared.interrupted());
+    deliver(&shared, 1);
+    assert!(!shared.interrupted());
+}
+
+/// The observers' guard catches the panic: nothing unwinds into the
+/// notification centre, and the receivers fail with `Other` (in a real
+/// child the neutral loop then ends it with 4).
+#[test]
+fn in_a_child_a_report_that_panics_fails_the_receivers_with_other() {
+    fn panicking(_: ChildState) {
+        panic!("planted in the report");
+    }
+    let report: StateReport = Arc::new(panicking);
+    let (session, _shared, mut receivers, _parts) = child_camera(report, None);
+    post_interrupted(&session);
+    for next in take_all(&mut receivers) {
+        assert_eq!(next.err(), Some(other()));
+    }
+}
+
+#[test]
+fn in_a_child_a_disconnect_still_fails_with_not_found() {
+    let device = NSObject::new();
+    let (report, kept) = recording_report();
+    let (_session, shared, mut receivers, _parts) = child_camera(report, Some(&device));
+    // SAFETY: AVFoundation's constant string.
+    post(
+        unsafe { AVCaptureDeviceWasDisconnectedNotification },
+        &device,
+    );
+    for next in take_all(&mut receivers) {
+        assert_eq!(
+            next.err(),
+            Some(StageError::capture(CaptureErrorKind::NotFound))
+        );
+    }
+    assert!(shared.disconnected.load(Ordering::Relaxed));
+    assert_eq!(reported(&kept), Vec::<ChildState>::new());
+}
+
+#[test]
+fn in_a_child_a_runtime_error_still_fails() {
+    let (report, kept) = recording_report();
+    let (session, _shared, mut receivers, _parts) = child_camera(report, None);
+    post_runtime_error(&session, -11808);
+    for next in take_all(&mut receivers) {
+        assert_eq!(
+            next.err(),
+            Some(StageError::capture(CaptureErrorKind::NotFound))
+        );
+    }
+    assert_eq!(reported(&kept), Vec::<ChildState>::new());
 }
 
 /// Task 1's conversion of `picture` with `matrix`, as rows.

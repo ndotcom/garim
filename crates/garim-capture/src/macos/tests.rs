@@ -47,7 +47,8 @@ use objc2_foundation::{
 
 use super::choose::{Scaled, kind_for_code};
 use super::delegate::{
-    LockedPixelBuffer, Shared, guarded, matrix_of, on_pixel_buffer, on_sample, test_seams,
+    LockedPixelBuffer, Shared, StateReport, guarded, matrix_of, on_pixel_buffer, on_sample,
+    test_seams,
 };
 use super::reopen::Found;
 use super::session::{
@@ -59,6 +60,7 @@ use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::fake::{FakeCapture, FakePicture, Layout, open_fake};
 use crate::handoff::{FrameReceiver, PooledFrame, hand_off, output_for};
 use crate::open_guard::OpenGuard;
+use crate::process::records::ChildState;
 use log_count::count_warnings;
 
 // --- the counting allocator: `rust.md`'s `unsafe` rule allows test code a
@@ -153,11 +155,23 @@ fn request(output: FrameSize) -> CaptureRequest {
     }
 }
 
-/// A `Shared` with `consumers` receivers of `output`-sized frames.
+/// A `Shared` with `consumers` receivers of `output`-sized frames, as the
+/// host's own process has it (no report).
 fn new_shared(output: FrameSize, consumers: u8) -> (Arc<Shared>, Vec<FrameReceiver>) {
+    new_reporting_shared(output, consumers, None)
+}
+
+/// [`new_shared`] with `report` as its report (`Some` as a camera opened in
+/// a capture child has it). No timeout hook, so an empty look is a plain
+/// timeout and never queries a device.
+fn new_reporting_shared(
+    output: FrameSize,
+    consumers: u8,
+    report: Option<StateReport>,
+) -> (Arc<Shared>, Vec<FrameReceiver>) {
     let (publisher, receivers) =
         hand_off(output, NonZeroU8::new(consumers).unwrap(), None).unwrap();
-    let shared = Shared::new(publisher, no_device);
+    let shared = Shared::new(publisher, no_device, report);
     (Arc::new(shared), receivers)
 }
 
@@ -368,7 +382,7 @@ fn timeout_hook_reports_not_found_for_a_missing_device() {
     // The product's lookup: an id of no device, asked for by the hook
     // (never the user's cause), so no other camera is looked up.
     let (shared, mut receivers) =
-        new_hand_off(size(64, 32), NonZeroU8::MIN, super::find_camera).unwrap();
+        new_hand_off(size(64, 32), NonZeroU8::MIN, super::find_camera, None).unwrap();
     shared.begin_session(NO_SUCH_DEVICE, 0);
     assert_eq!(
         receivers[0].next_frame(Duration::ZERO).err(),
@@ -992,7 +1006,7 @@ fn scaled_shared(consumers: u8) -> (Arc<Shared>, Vec<FrameReceiver>, Arc<AtomicU
     let (publisher, receivers) =
         hand_off(size(64, 36), NonZeroU8::new(consumers).unwrap(), None).unwrap();
     let published = publisher.published();
-    let shared = Shared::new(publisher, no_device);
+    let shared = Shared::new(publisher, no_device, None);
     shared.set_asked_size(Some(Scaled {
         deliver: size(64, 36),
         from: size(96, 54),
