@@ -25,7 +25,7 @@ mod owner;
     not(test),
     expect(
         dead_code,
-        reason = "the capture process (ADR-0032): no product path calls it until the switch"
+        reason = "the capture process (ADR-0032): its host's side is called by no product path until the switch"
     )
 )]
 pub(crate) mod process;

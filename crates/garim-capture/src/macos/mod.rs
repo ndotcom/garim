@@ -68,15 +68,18 @@
 
 mod access;
 mod arrival;
+mod backend;
 mod choose;
 mod delegate;
 #[cfg(feature = "helper")]
 pub mod helper_roles;
 mod mach;
 mod peer;
+mod pipe;
 mod rendezvous;
 mod reopen;
 mod session;
+mod spawn;
 #[cfg(test)]
 mod tests;
 
