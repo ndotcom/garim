@@ -14,6 +14,8 @@
 //! `AvFoundation::reopener` stops and starts the session again inside
 //! the same hand-off, on the camera's own serial queue (`reopen`).
 //! `AvFoundation::on_arrival` reports cameras that arrive (`arrival`).
+//! [`MacCapture`], the product's capture, opens each camera in a capture
+//! process (ADR-0032) and lists through `AvFoundation`.
 //!
 //! The device stays locked for configuration from before `activeFormat` is
 //! set until the camera is closed. A session with no preset that can be
@@ -71,6 +73,7 @@
 mod access;
 mod arrival;
 mod backend;
+mod capture;
 mod choose;
 mod delegate;
 mod enter;
@@ -114,6 +117,7 @@ use self::access::{OnAnswer, Waiters};
 use self::choose::{
     FrameDuration, Scaled, access_for_status, permission_for_status, plan_format, requested_code,
 };
+pub use self::capture::MacCapture;
 pub use self::delegate::capture_now;
 use self::delegate::{Shared, StateReport};
 pub(crate) use self::enter::enter_capture_process;

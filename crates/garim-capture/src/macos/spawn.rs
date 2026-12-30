@@ -574,10 +574,15 @@ fn spawn_with(exe: &CStr, args: &[&CStr], actions: &FileActions) -> io::Result<C
     argv.push(std::ptr::null_mut());
     let mut pid: pid_t = 0;
     // No attribute resets signals, so the child inherits the calling
-    // thread's mask and every ignored signal: harmless here, since no
-    // Garim code blocks a signal and the one it ignores is the runtime's
-    // SIGPIPE, which the child's runtime ignores too; handled signals
-    // (`harden`'s fatal ones) return to their defaults at the exec.
+    // thread's mask and every ignored signal. The mask is harmless only
+    // while the threads that spawn (`garim-keeper` for a first open,
+    // `garim-capture-ring` for a reopen) descend from the main thread
+    // through std threads, none of which blocks a signal; a thread that
+    // does would start a child that finds one of the nine fatal signals
+    // blocked, refuses with 2, and fails the start. The one signal ignored
+    // is the runtime's SIGPIPE, which the child's runtime ignores too;
+    // handled signals (`harden`'s fatal ones) return to their defaults at
+    // the exec.
     // SAFETY: `_NSGetEnviron` returns the process's environment pointer,
     // valid while no thread changes the environment; `argv` is a
     // null-terminated array of C strings that outlive the call; the

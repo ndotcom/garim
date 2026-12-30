@@ -98,18 +98,18 @@ fn pipe_ends(read_nonblock: bool, write_nonblock: bool) -> io::Result<(OwnedFd, 
 }
 
 /// The sending half: the write end of one pipe.
-pub(crate) struct PipeSender {
+pub struct PipeSender {
     fd: OwnedFd,
 }
 
 /// The reading half: the read end of one pipe, shared with its wake.
-pub(crate) struct PipeReceiver {
+pub struct PipeReceiver {
     fd: Arc<OwnedFd>,
 }
 
 /// Waits on the read end of one pipe and on a self-pipe of this process
 /// that the waker writes.
-pub(crate) struct PipeWake {
+pub struct PipeWake {
     watched: Arc<OwnedFd>,
     /// The self-pipe's read end.
     asks: OwnedFd,
