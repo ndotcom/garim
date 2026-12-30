@@ -6,8 +6,9 @@
 //! [`Slot::put`] hands it over with its frame and returns another: the
 //! displaced pair's, else one from the shelf. The output thread holds at
 //! most one pair and shelves its plan before it takes the next, so when the
-//! slot was empty the shelf holds at least one plan. Nothing allocates
-//! after [`Slot::new`].
+//! slot was empty the shelf holds at least one plan. After [`Slot::close`]
+//! nothing is held: the frame is released and the pair's own plan comes
+//! back, `displaced: false`. Nothing allocates after [`Slot::new`].
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Condvar, Mutex};
@@ -42,7 +43,8 @@ pub(super) struct Pair {
 pub(super) struct Returned {
     pub(super) plan: CoverPlan,
     /// Whether a pair was dropped instead of sent: the waiting one it
-    /// replaced, or this one when no plan was spare.
+    /// replaced, or this one when no plan was spare. A put refused because
+    /// the loop was asked to stop is not a dropped pair and reports `false`.
     pub(super) displaced: bool,
 }
 
@@ -60,6 +62,8 @@ struct State {
     /// log every other frame. Once for the slot's life, as the kernel's
     /// `printk_once` and glog's `LOG_FIRST_N` do.
     shortage_logged: bool,
+    /// Set by `close`, never cleared: the loop has been asked to stop.
+    closed: bool,
 }
 
 impl Slot {
@@ -71,6 +75,7 @@ impl Slot {
                 pair: None,
                 shelf: [Some(first), Some(second), None],
                 shortage_logged: false,
+                closed: false,
             }),
             ready: Condvar::new(),
         };
@@ -85,7 +90,9 @@ impl Slot {
     /// neither (which the count of plans rules out) the pair is not put and
     /// its own plan comes back, so the output holds its last frame to the
     /// bound and then goes neutral by its limit, rather than the loop
-    /// allocating or stopping. Frames are released after the lock. Every
+    /// allocating or stopping. After [`Slot::close`] nothing is held: the
+    /// frame is released and the pair's own plan comes back, `displaced:
+    /// false`. Frames are released after the lock. Every
     /// plan returned holds no mask pose: a pose lives only in the plan of
     /// a pair still to be drawn.
     pub(super) fn put(&self, pair: Pair) -> Returned {
@@ -96,6 +103,15 @@ impl Slot {
 
     fn put_pair(&self, pair: Pair) -> Returned {
         let mut state = lock(&self.state);
+        // First: a put refused for the stop is neither a displaced pair nor
+        // a lost plan. The pair's frame is released after the lock.
+        if state.closed {
+            drop(state);
+            return Returned {
+                plan: pair.plan,
+                displaced: false,
+            };
+        }
         if let Some(old) = state.pair.take() {
             state.pair = Some(pair);
             drop(state);
@@ -147,9 +163,20 @@ impl Slot {
         }
     }
 
-    /// Wakes a waiting `take` so it sees the stop flag.
-    pub(super) fn wake(&self) {
-        drop(lock(&self.state));
+    /// Gives up the waiting pair and holds none from here on: the pair's
+    /// plan returns to the shelf without its mask poses, its frame is
+    /// released after the lock. Wakes a waiting `take` so it sees the stop
+    /// flag. Idempotent.
+    pub(super) fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        let pair = state.pair.take();
+        drop(state);
+        // A place is free: the inference thread always holds one of the
+        // three plans and the waiting pair held another.
+        if let Some(pair) = pair {
+            self.shelve(pair.plan);
+        }
         self.ready.notify_all();
     }
 }
@@ -172,6 +199,9 @@ mod tests {
         Take,
         /// The output thread shelves the plan it holds.
         Shelve,
+        /// The loop is asked to stop: after it a put returns the putter's
+        /// own plan and a take gives nothing.
+        Close,
     }
 
     fn plans_in(slot: &HandOff) -> usize {
@@ -182,13 +212,15 @@ mod tests {
     /// Every sequence of up to eight steps, run as the two threads run
     /// them: the three plans made at start stay accounted for, with the
     /// inference thread, the output thread, in the slot or on the shelf.
+    /// It does not catch a `close` that does nothing;
+    /// `a_closed_slot_gives_up_its_pair_and_holds_no_later_one` does.
     #[test]
     fn every_sequence_of_puts_takes_and_shelves_keeps_three_plans() {
-        let steps = [Step::Put, Step::Take, Step::Shelve];
+        let steps = [Step::Put, Step::Take, Step::Shelve, Step::Close];
         for length in 1..=8u32 {
-            for code in 0..3usize.pow(length) {
+            for code in 0..4usize.pow(length) {
                 let sequence: Vec<Step> = (0..length)
-                    .map(|i| steps[code / 3usize.pow(i) % 3])
+                    .map(|i| steps[code / 4usize.pow(i) % 4])
                     .collect();
                 run(&sequence);
             }
@@ -200,6 +232,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut inference = CoverPlan::new();
         let mut output: Option<CoverPlan> = None;
+        let mut closed = false;
         for step in sequence {
             match step {
                 Step::Put => {
@@ -215,12 +248,17 @@ mod tests {
                 }
                 Step::Take if output.is_none() => {
                     output = slot.take(Duration::ZERO, &stop).map(|pair| pair.plan);
+                    assert!(!closed || output.is_none(), "after {sequence:?}");
                 }
                 Step::Take => {}
                 Step::Shelve => {
                     if let Some(plan) = output.take() {
                         slot.shelve(plan);
                     }
+                }
+                Step::Close => {
+                    slot.close();
+                    closed = true;
                 }
             }
             let held = 1 + usize::from(output.is_some());
@@ -289,6 +327,47 @@ mod tests {
         assert!(returned.displaced, "premise: no spare, handed back");
         assert!(lock(&slot.state).pair.is_none(), "premise: not put");
         assert!(!holds_a_pose(&returned.plan));
+    }
+
+    #[test]
+    fn a_closed_slot_gives_up_its_pair_and_holds_no_later_one() {
+        let slot = HandOff::new([CoverPlan::new(), CoverPlan::new()]);
+        let stop = AtomicBool::new(false);
+        assert!(!slot.put(pair(posed())).displaced, "premise: a spare");
+        slot.close();
+        {
+            let state = lock(&slot.state);
+            assert!(state.pair.is_none());
+            // Two spares at `new`, one handed out by the put, one returned
+            // by the close.
+            assert_eq!(state.shelf.iter().flatten().count(), 2);
+            assert!(!state.shelf.iter().flatten().any(holds_a_pose));
+        }
+        assert!(slot.take(Duration::ZERO, &stop).is_none());
+        assert!(!slot.put(pair(posed())).displaced);
+        assert!(slot.take(Duration::ZERO, &stop).is_none());
+        // A closed put that took a spare and dropped the pair's plan would
+        // leave one.
+        assert_eq!(lock(&slot.state).shelf.iter().flatten().count(), 2);
+    }
+
+    /// A put refused because the loop was asked to stop is not a lost plan.
+    #[test]
+    fn a_closed_slot_logs_no_shortage() {
+        let slot = HandOff::new([CoverPlan::new(), CoverPlan::new()]);
+        let stop = AtomicBool::new(false);
+        // Two pairs taken and held, nothing shelved: the shelf is empty.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            slot.put(pair(CoverPlan::new()));
+            held.push(slot.take(Duration::ZERO, &stop).unwrap());
+        }
+        assert_eq!(lock(&slot.state).shelf.iter().flatten().count(), 0);
+        slot.close();
+        let text = crate::test_log::captured(|| {
+            slot.put(pair(CoverPlan::new()));
+        });
+        assert!(!text.contains("no spare cover plan"), "{text}");
     }
 
     #[test]
