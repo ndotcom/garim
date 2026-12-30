@@ -1683,6 +1683,9 @@ const EVERYTHING: Optional = Optional {
     covering: Covering::On,
 };
 
+/// The height [`whole_settings`] lays the list out in.
+const WHOLE_SETTINGS_HIGH: f32 = 2000.0;
+
 /// One pass of the whole Settings body in `locale` showing `optional`,
 /// with 영상을 끄기 stored, tall enough that nothing
 /// scrolls; its tree and its strings.
@@ -1713,7 +1716,7 @@ fn whole_settings(
         language,
         ..covering()
     };
-    let tree = frame_high(ctx, (2000.0, true), events, |ui| {
+    let tree = frame_high(ctx, (WHOLE_SETTINGS_HIGH, true), events, |ui| {
         let section = optional.camera.map(|(_, note)| CameraSection {
             items: &items,
             note,
@@ -2199,9 +2202,11 @@ fn a_held_enter_on_an_info_row_opens_once() {
 
 #[test]
 fn a_divider_stands_between_groups_and_never_first_or_last() {
-    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+    let contexts = contexts();
+    for theme in THEMES {
         for locale in Locale::SHIPPED {
-            let (tree, strings) = whole_settings(&in_theme(theme), locale, EVERYTHING, Vec::new());
+            let ctx = context_of(&contexts, theme);
+            let (tree, strings) = whole_settings(ctx, locale, EVERYTHING, Vec::new());
             assert_dividers(&tree, &strings, EVERYTHING, theme);
             // Nothing above the first line but the first group, and the
             // last stands above the information rows, the list's last.
@@ -2214,8 +2219,25 @@ fn a_divider_stands_between_groups_and_never_first_or_last() {
     }
 }
 
-#[test]
-fn the_divider_count_follows_the_shown_groups() {
+const THEMES: [egui::Theme; 2] = [egui::Theme::Light, egui::Theme::Dark];
+
+/// One context per theme, for tests that lay out many cases with no
+/// events: a fresh context loads the fonts, which costs far more than a
+/// layout.
+fn contexts() -> [egui::Context; 2] {
+    THEMES.map(in_theme)
+}
+
+/// The context of [`contexts`] in `theme`.
+fn context_of(contexts: &[egui::Context; 2], theme: egui::Theme) -> &egui::Context {
+    match theme {
+        egui::Theme::Light => &contexts[0],
+        egui::Theme::Dark => &contexts[1],
+    }
+}
+
+/// Every combination of language, shown groups and theme.
+fn cases() -> Vec<(Locale, Optional, egui::Theme)> {
     let cameras = [
         None,
         Some((true, false)),
@@ -2224,6 +2246,7 @@ fn the_divider_count_follows_the_shown_groups() {
         Some((false, true)),
         Some((false, false)),
     ];
+    let mut cases = Vec::new();
     for locale in Locale::SHIPPED {
         for camera in cameras {
             for auto_update in [true, false] {
@@ -2239,13 +2262,100 @@ fn the_divider_count_follows_the_shown_groups() {
                         auto_update,
                         covering,
                     };
-                    for theme in [egui::Theme::Light, egui::Theme::Dark] {
-                        let ctx = in_theme(theme);
-                        let (tree, strings) = whole_settings(&ctx, locale, optional, Vec::new());
-                        assert_dividers(&tree, &strings, optional, theme);
-                    }
+                    cases.extend(THEMES.map(|theme| (locale, optional, theme)));
                 }
             }
+        }
+    }
+    cases
+}
+
+#[test]
+fn the_divider_count_follows_the_shown_groups() {
+    let contexts = contexts();
+    for (locale, optional, theme) in cases() {
+        let ctx = context_of(&contexts, theme);
+        let (tree, strings) = whole_settings(ctx, locale, optional, Vec::new());
+        assert_dividers(&tree, &strings, optional, theme);
+    }
+}
+
+/// The groups shown at their fullest: covering off adds the face-lost
+/// note to everything else.
+const FULLEST: Optional = Optional {
+    covering: Covering::Off,
+    ..EVERYTHING
+};
+
+/// The bands of each case, laid out one after another in `ctx`.
+fn bands_in_turn(ctx: &egui::Context, cases: &[(Locale, Optional, egui::Theme)]) -> Vec<Vec<Rect>> {
+    cases
+        .iter()
+        .map(|&(locale, optional, theme)| {
+            let (tree, _) = whole_settings(ctx, locale, optional, Vec::new());
+            dividers(&tree, theme)
+        })
+        .collect()
+}
+
+/// The tests above reuse one context per theme; what that context keeps
+/// from earlier passes must not change a later one. Compared: every case of
+/// one theme laid out in forward against reverse order, and the fullest case
+/// of every language, in both themes, against a fresh context.
+#[test]
+fn a_reused_context_lays_cases_out_as_in_the_other_order_and_the_fullest_as_a_fresh_one() {
+    // What a reused context carries from one pass to the next is egui's
+    // memory of sizes and scroll, which the words and the shown groups
+    // change and the theme's colours do not: one theme covers the order.
+    let contexts = contexts();
+    let theme = THEMES[0];
+    let cases: Vec<_> = cases().into_iter().filter(|case| case.2 == theme).collect();
+    let forward = bands_in_turn(context_of(&contexts, theme), &cases);
+    let reversed: Vec<_> = cases.iter().rev().copied().collect();
+    let mut backward = bands_in_turn(&in_theme(theme), &reversed);
+    backward.reverse();
+    for ((case, one), other) in cases.iter().zip(&forward).zip(&backward) {
+        assert_eq!(one, other, "{case:?}");
+    }
+    for theme in THEMES {
+        for locale in Locale::SHIPPED {
+            let case = [(locale, FULLEST, theme)];
+            let fresh = bands_in_turn(&in_theme(theme), &case);
+            let reused = bands_in_turn(context_of(&contexts, theme), &case);
+            assert_eq!(fresh, reused, "{locale:?} {theme:?}");
+        }
+    }
+}
+
+/// The frame [`whole_settings`] lays the list out in is high enough: the
+/// copyright line, the list's last, ends at least a row's vertical padding
+/// above its bottom. The line's own row adds only its lower padding below
+/// it, so the list ends inside the frame. A longer list would scroll, and a
+/// scroll bar fades in over passes, which a reused context would carry from
+/// one case into the next.
+#[test]
+fn no_language_s_list_reaches_the_bottom_of_the_test_s_frame() {
+    let contexts = contexts();
+    let bound = WHOLE_SETTINGS_HIGH - info_view::ROW.sum().y;
+    for theme in THEMES {
+        for locale in Locale::SHIPPED {
+            let ctx = context_of(&contexts, theme);
+            let (tree, strings) = whole_settings(ctx, locale, FULLEST, Vec::new());
+            let text = strings.label(info_view::COPYRIGHT_ID);
+            let lines: Vec<Rect> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.role() == Role::Label && node.value() == Some(text.as_str()))
+                .map(bounds)
+                .collect();
+            let [line] = lines[..] else {
+                panic!("{locale:?} {theme:?}: {} copyright lines", lines.len());
+            };
+            let end = line.bottom();
+            assert!(
+                end <= bound,
+                "{locale:?} {theme:?}: ends at {end}, over {bound}"
+            );
         }
     }
 }
@@ -2323,12 +2433,13 @@ fn a_divider_is_no_node_and_takes_no_focus() {
 
 #[test]
 fn no_divider_stands_inside_a_group() {
-    let cases = [egui::Theme::Light, egui::Theme::Dark]
+    let contexts = contexts();
+    let cases = THEMES
         .into_iter()
         .flat_map(|theme| Locale::SHIPPED.map(|locale| (theme, locale)));
     for (theme, locale) in cases {
-        let ctx = in_theme(theme);
-        let (tree, strings) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
+        let ctx = context_of(&contexts, theme);
+        let (tree, strings) = whole_settings(ctx, locale, EVERYTHING, Vec::new());
         let lines = dividers(&tree, theme);
         assert_eq!(lines.len(), blocks(EVERYTHING).len(), "{locale:?}");
         // Header to rows, row to row, rows to notes.
