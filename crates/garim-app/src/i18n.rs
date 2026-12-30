@@ -5102,7 +5102,7 @@ mod tests {
         "顔を検出します。",
         "顔が見つかりません",
         "試験監督",
-        "試験・試験監督用のソフトウェア",
+        "試験や試験監督用のソフトウェア",
         "遵守",
         "保守",
         "留守",
@@ -5823,6 +5823,155 @@ mod tests {
                 "less: ＜マ in ＜マ",
             ]
         );
+    }
+
+    /// epaint 0.37.0's list of characters that may not begin a row, copied
+    /// whole from its `text/unicode.rs` (`is_cjk_break_allowed`); a later
+    /// version may change it.
+    const EPAINT_NO_ROW_START: &str = ")]｝〕〉》」』】〙〗〟'\"｠»ヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻‐゠–〜?!‼⁇⁈⁉・、:;,。.！％），．：；？］”’…";
+
+    /// The members of that list the engine's rule does not hold for and that
+    /// stay a stated limit: the prolonged sound mark and the small kana.
+    const ROW_START_LIMIT: &str = "ーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖ";
+
+    /// Listed characters inside the engine's CJK ranges, without the stated
+    /// limit: a row can begin with one, so no Japanese value may hold one.
+    fn row_start_marks_the_engine_misses() -> Vec<char> {
+        EPAINT_NO_ROW_START
+            .chars()
+            .filter(|c| is_cjk_for_epaint(*c) && !ROW_START_LIMIT.contains(*c))
+            .collect()
+    }
+
+    /// The values of `values` (id, text) that hold one of `marks`, as
+    /// "id: value", each once (the values are formatted once per system).
+    fn values_holding(values: &[(String, String)], marks: &[char]) -> Vec<String> {
+        let found: BTreeSet<String> = values
+            .iter()
+            .filter(|(_, text)| text.contains(marks))
+            .map(|(id, text)| format!("{id}: {text}"))
+            .collect();
+        found.into_iter().collect()
+    }
+
+    /// No Japanese value holds `・ ゠ ヽ ヾ`. They are on epaint's list of
+    /// characters that may not begin a row, but they lie inside its CJK
+    /// ranges, and there the place before them is refused as a CJK break and
+    /// then taken by the rule that a break is allowed before any CJK
+    /// character (epaint 0.37.0's `RowBreakCandidates::add`; egui issue
+    /// #8826), so a row can begin with one. Until the engine's rule works,
+    /// Japanese values may not hold them, not even in an official name; such
+    /// a name, if ever needed, is the translator's to decide. The set is
+    /// derived from the copied list and pinned, so a change of the copy or of
+    /// the stated limit is seen. Not asserted: ー and the small kana, which
+    /// the same defect lets begin a row and which cannot be written away (a
+    /// stated limit); the half-width `･` (U+FF65), which is not on the list
+    /// and which `the_japanese_files_are_precomposed_and_hold_no_half_width_kana`
+    /// forbids. The check finds planted `・` and `ヽ`.
+    #[test]
+    fn no_japanese_value_holds_a_mark_the_engine_may_begin_a_row_with() {
+        let marks = row_start_marks_the_engine_misses();
+        let set: BTreeSet<char> = marks.iter().copied().collect();
+        assert_eq!(set, BTreeSet::from(['゠', '・', 'ヽ', 'ヾ']));
+        let planted = [
+            ("a".to_owned(), "試験・監督".to_owned()),
+            ("b".to_owned(), "人ヽ".to_owned()),
+            ("c".to_owned(), "コンピューター".to_owned()),
+        ];
+        assert_eq!(
+            values_holding(&planted, &marks),
+            ["a: 試験・監督", "b: 人ヽ"]
+        );
+        let found = values_holding(&japanese_values(), &marks);
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    /// `text` laid out at `width` in the body text's font, as the window's
+    /// labels are; `ctx` has had one pass, so its fonts exist.
+    fn body_layout(ctx: &egui::Context, text: &str, width: f32) -> std::sync::Arc<egui::Galley> {
+        let font = crate::theme::fonts::font_id(&crate::theme::tokens::T5_REGULAR);
+        let mut job = egui::text::LayoutJob::single_section(
+            text.to_owned(),
+            egui::TextFormat::simple(font, egui::Color32::BLACK),
+        );
+        job.wrap.max_width = width;
+        job.wrap.break_anywhere = false;
+        ctx.fonts_mut(|fonts| fonts.layout_job(job))
+    }
+
+    /// The rows `text` is laid out in at `width`, in the body text's font.
+    fn rows_at(ctx: &egui::Context, text: &str, width: f32) -> Vec<String> {
+        body_layout(ctx, text, width)
+            .rows
+            .iter()
+            .map(|row| row.text())
+            .collect()
+    }
+
+    /// epaint keeps a listed mark that lies outside its CJK ranges off a
+    /// row's start after a CJK character: for each such mark the Japanese
+    /// values hold (derived from the copied list and pinned: `、 。 ？ ！ …`
+    /// and `] ) : .`), `漢字<mark>` six times (enough to wrap at eight em,
+    /// few enough to keep the test short) is laid out at every width from
+    /// a floor up to eight em, and no row after the first begins with the
+    /// mark. The floor is the widest `字` plus mark, plus a tenth of the
+    /// font size: below it a row holds only `字` and the engine's last
+    /// resort begins the next row with the mark, which is right. The step
+    /// is one point, well under half an em, because a half-width mark
+    /// ends a row only in a band about one em wide.
+    /// Premises: some width wraps, and at some width a row before the last
+    /// ends with the mark. When a text brings a new such mark (`々` in
+    /// 様々), the pin fails: add the mark to the pinned list, nothing else.
+    /// Not asserted: a mark after a space, a hyphen or ASCII punctuation,
+    /// where the engine lets a row begin with it by design (`…ます)、`);
+    /// opening marks, which
+    /// `no_japanese_text_can_leave_an_opening_mark_at_a_rows_end` keeps;
+    /// ー and the small kana, a stated limit (see
+    /// `no_japanese_value_holds_a_mark_the_engine_may_begin_a_row_with`).
+    #[test]
+    fn no_row_begins_with_a_no_start_mark_outside_the_cjk_ranges_after_a_cjk_character() {
+        let values = japanese_values();
+        let marks: Vec<char> = EPAINT_NO_ROW_START
+            .chars()
+            .filter(|c| !is_cjk_for_epaint(*c))
+            .filter(|c| values.iter().any(|(_, text)| text.contains(*c)))
+            .collect();
+        let set: BTreeSet<char> = marks.iter().copied().collect();
+        let pinned = BTreeSet::from(['、', '。', '？', '！', '…', ']', ')', ':', '.']);
+        assert_eq!(set, pinned);
+        let ctx = crate::window::test_support::themed();
+        // One pass makes the fonts; its textures are not needed.
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        let size = crate::theme::tokens::T5_REGULAR.size;
+        let mut starts = Vec::new();
+        let mut premises_missing = Vec::new();
+        for mark in marks {
+            let probe = format!("漢字{mark}").repeat(6);
+            let whole = body_layout(&ctx, &probe, f32::INFINITY);
+            let glyphs = &whole.rows[0].glyphs;
+            let pair = glyphs
+                .windows(2)
+                .filter(|pair| pair[0].chr == '字' && pair[1].chr == mark)
+                .map(|pair| pair[1].max_x() - pair[0].pos.x)
+                .fold(0.0_f32, f32::max);
+            let (mut wrapped, mut ended) = (false, false);
+            let mut width = pair + size / 10.0;
+            while width <= 8.0 * size {
+                let rows = rows_at(&ctx, &probe, width);
+                if rows.iter().skip(1).any(|row| row.starts_with(mark)) {
+                    starts.push(format!("{mark} at {width}: {rows:?}"));
+                }
+                wrapped |= rows.len() > 1;
+                ended |= rows[..rows.len() - 1].iter().any(|row| row.ends_with(mark));
+                width += 1.0;
+            }
+            if !(wrapped && ended) {
+                premises_missing.push(format!("{mark}: wrapped {wrapped}, ended {ended}"));
+            }
+        }
+        assert!(starts.is_empty(), "{starts:#?}");
+        assert!(premises_missing.is_empty(), "{premises_missing:#?}");
     }
 
     /// The sentence the confirmation adds after its body where "show as
