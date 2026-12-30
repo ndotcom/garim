@@ -175,16 +175,17 @@ an end is awaited the row is the badge "카메라를 닫는 중 / Closing the
 camera" with no strip and no picture, and "준비 중 / Getting ready" follows
 only when a start really begins; when the end is overdue the row is the
 badge "카메라를 놓지 못함 / Camera not released" with the sentence of row
-3a as its strip, no button and no picture. The same row is shown after a
-start that failed or was given up while a capture process it left has not
-exited: "Closing the camera", with no strip, no button and no picture,
-also where the start failed: the failed start's own row and its "Try
+3a as its strip, no button and no picture. The closing row is also shown
+after a start that failed or was given up while a capture process it left
+has not exited, with no strip, no button and no picture, also where the
+start failed: the failed start's own row and its "Try
 again" follow only when that process has exited, and no start is made
 before. When that process does not exit, the row is "Camera not released"
 with the sentence of row 3a and no button: "Try again" is not offered,
 because no start can be made until Garim is quit. After a start that was
-given up (the window was hidden or the screen locked while it started,
-with no application reading Garim Camera) nothing else is shown: no start
+given up (for instance: the window was hidden or the screen locked while
+it started, with no application reading Garim Camera; a quit gives a start
+up too) nothing else is shown: no start
 error is kept, and the next time the window is shown the start is made
 again. With the capture process, "Closing the camera" is shown for at
 least one of the keeper's turns after a start whose capture process had
