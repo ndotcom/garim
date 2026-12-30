@@ -24,6 +24,7 @@ mod spawn;
 mod sys;
 #[cfg(test)]
 mod tests;
+mod token;
 
 /// Becomes the capture process with `token` (the text after the argument's
 /// prefix) and never returns; every refusal ends the process with 2 (the
