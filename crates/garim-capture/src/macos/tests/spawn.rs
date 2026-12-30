@@ -208,6 +208,9 @@ fn sources_at_low_numbers_are_moved_before_the_spawn() {
 struct Scripted {
     probe_says_exited: AtomicBool,
     reapers_fail: bool,
+    /// The reap returns at once, so that a wait for it ends as soon as
+    /// the reap thread can take the lock.
+    reap_at_once: bool,
     reapers: AtomicU64,
     kills: AtomicU64,
     released: Mutex<bool>,
@@ -321,6 +324,9 @@ impl ProcessOps for Scripted {
     }
 
     fn reap(&self, _pid: i32) -> Option<i32> {
+        if self.reap_at_once {
+            return None;
+        }
         let released = self.released.lock().unwrap();
         drop(self.release.wait_while(released, |r| !*r).unwrap());
         None
@@ -378,25 +384,30 @@ fn a_reap_thread_that_cannot_be_made_leaves_the_child_running() {
     assert_eq!(ops.reapers.load(Ordering::SeqCst), 0);
 }
 
-/// The exit event's wait and then the reap's (a reap that never returns)
-/// share one timeout. Ordered clock reads only: `t0` before the wait
-/// begins, the event's entry inside the seam, the allowing instant after
-/// it, `t1` after the wait returned. The reap's wait is handed no more
-/// than what was left once the event had used its part, and no less than
-/// what was left when everything was over.
+/// The exit event's wait and then the reap's share one timeout. Ordered
+/// clock reads only: `t0` before the wait begins, the event's entry
+/// inside the seam, the allowing instant after it, `t1` after the wait
+/// returned. The reap returns at once (its thread then waits only for the
+/// state lock, which the condition wait lets go), so `t1 - t0` is about
+/// what the event used: the reap's wait is handed no more than what was
+/// left once the event had used its part, and no less than what was left
+/// when everything was over.
 #[test]
 fn a_wait_is_given_no_more_than_its_timeout_in_all() {
-    let ops = Arc::new(Scripted::with_event(EventScript {
-        gated: true,
-        ..EventScript::default()
-    }));
+    let ops = Arc::new(Scripted {
+        reap_at_once: true,
+        ..Scripted::with_event(EventScript {
+            gated: true,
+            ..EventScript::default()
+        })
+    });
     let child = Arc::new(ChildProcess::with_ops(SCRIPTED_PID, ops.clone()));
     let timeout = Duration::from_millis(200);
     let waiting = Arc::clone(&child);
     let t0 = Instant::now();
     let waiter = thread::spawn(move || waiting.wait(timeout));
     let allowed_at = ops.allow_the_event();
-    assert!(!waiter.join().unwrap());
+    assert!(waiter.join().unwrap());
     let t1 = Instant::now();
     let (first, entered_at) = ops.event.waits.lock().unwrap()[0];
     let second = child.reap_waits()[0];
@@ -407,8 +418,18 @@ fn a_wait_is_given_no_more_than_its_timeout_in_all() {
         "{used:?} {second:?}"
     );
     assert!(second >= timeout.saturating_sub(t1 - t0), "{second:?}");
-    ops.release();
     ops.join();
+}
+
+/// A wait whose first non-blocking reap finds the child gone registers
+/// for no exit event: the pid is free from that reap on.
+#[test]
+fn a_wait_whose_probe_reaps_registers_nothing() {
+    let ops = Arc::new(Scripted::default());
+    ops.probe_says_exited.store(true, Ordering::SeqCst);
+    let child = ChildProcess::with_ops(SCRIPTED_PID, ops.clone());
+    assert!(child.wait(LONG));
+    assert_eq!(ops.event.registrations.load(Ordering::SeqCst), 0);
 }
 
 /// After its reap the pid may name another process: a wait that finds

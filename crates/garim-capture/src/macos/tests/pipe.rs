@@ -251,6 +251,7 @@ fn the_wake_is_a_wake_of_the_receivers_pipe() {
 /// This test binary is not the helper started in a role: the helpers'
 /// take refuses and leaves descriptors 3 and 4, which this test holds as
 /// a pipe's ends (as a job server's could be), open and its own.
+/// It assumes one test per process (nextest), as `place_at` does.
 #[test]
 fn the_helpers_take_refuses_outside_the_helper_binary() {
     let held: Vec<std::fs::File> = (0..2)

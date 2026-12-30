@@ -85,7 +85,8 @@ pub(crate) enum Event {
     Exited,
     /// The timeout passed.
     TimedOut,
-    /// No event could be waited for (no kqueue).
+    /// No event could be waited for (no kqueue), or the wait reported an
+    /// event error other than "no such process".
     Unavailable,
 }
 
@@ -209,7 +210,10 @@ impl ChildProcess {
     }
 
     /// After the exit event: the state judged again under the lock, and
-    /// the reap waited for at most `left()`.
+    /// the reap waited for at most `left()`. When the reap thread cannot be
+    /// made it answers with the non-blocking probe, so right after the
+    /// exit event it can say false although time is left (only when a
+    /// thread cannot be created).
     fn after_exit_event(&self, left: impl Fn() -> Duration) -> bool {
         let mut life = lock(&self.inner.life);
         if *life == Life::Running && !self.inner.start_reaper(&mut life) {
