@@ -573,9 +573,9 @@ pub fn still_there(pid: i32) -> bool {
 ///
 /// The camera is wrapped so that an open off the camera thread fails. One
 /// thread exists before the entry takes its ends, `helper-pictures`, which
-/// waits on a condition and opens nothing (none under `interrupted`). A failure of the role itself
-/// before the entry ends it with [`ROLE_BROKE`]. Ends by `exit_now`, never
-/// by returning.
+/// waits on a condition and opens nothing (none under `interrupted`). A
+/// failure of the role itself before the entry ends it with
+/// [`ROLE_BROKE`]. Ends by `exit_now`, never by returning.
 pub fn capture_child(args: &[String], _out: &mut dyn Write) -> ExitCode {
     let role = thread::current().id();
     let Some((last, words)) = args.split_last() else {
@@ -847,14 +847,14 @@ fn host_args(args: &[String]) -> Result<HostArgs, Failed> {
 /// state at the end's instant, past the ask bound and past the final
 /// bound. `host:hold` opens on a thread and waits for its input to close;
 /// `host:stop-after-start` calls the backend's start alone and waits the
-/// same; `host:ask-after-start` also sends the request to open. `host:impatient` meets with no patience.
-/// `host:joined` passes the endpoint's name as the product does, in one
-/// argument after `capture_process::ARGUMENT`, and gives the child the
-/// word `joined`. `host:interrupted` (for a child given the word
-/// `interrupted`) takes, in place of the frames, the first thing that is
-/// not a timeout, which must be `Busy` ([`INTERRUPTED_BUSY`], else
-/// [`INTERRUPTION_WRONG`]), and after the three end lines prints the
-/// child's status. It prints the child's
+/// same; `host:ask-after-start` also sends the request to open.
+/// `host:impatient` meets with no patience. `host:joined` passes the
+/// endpoint's name as the product does, in one argument after
+/// `capture_process::ARGUMENT`, and gives the child the word `joined`.
+/// `host:interrupted` (for a child given the word `interrupted`) takes, in
+/// place of the frames, the first thing that is not a timeout, which must
+/// be `Busy` ([`INTERRUPTED_BUSY`], else [`INTERRUPTION_WRONG`]), and after
+/// the three end lines prints the child's status. It prints the child's
 /// pid, and where the open failed, the child's status.
 pub fn process_host(args: &[String], out: &mut dyn Write) -> ExitCode {
     let outcome = host_process(args, out);

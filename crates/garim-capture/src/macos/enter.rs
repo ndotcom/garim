@@ -14,18 +14,19 @@
 //! child side; and the main thread's run loop, which AVFoundation's
 //! notifications need.
 //!
-//! The first exit code: before the camera thread, refusals, and 3 for a
-//! panic in a step there (a panic during that panic aborts, and the
-//! fatal-signal handler of the hardening ends the process with its status,
+//! The first exit code: before the camera thread, refusals (a failed
+//! spawn of that thread is one), and 3 for a panic in one of the first
+//! steps (a panic during that panic aborts; where the hardening's
+//! fatal-signal handler is installed it ends the process with its status,
 //! 70); on the camera thread before the neutral loop, `serve`'s 1 and 2,
 //! and 3 for a panic there; from the neutral loop on, the loop's own cell
 //! decides, with these exceptions. A panic that unwinds out of `serve`
 //! after the cell was marked (a panic in the drops at the loop's end) ends
-//! the process with 3 whatever stood. A panic in the main thread's own loop code ends it with
-//! 3 whatever stood. A panic inside a run-loop or AVFoundation callback
-//! cannot unwind through the system's C frames: it aborts, and the
-//! fatal-signal handler of the hardening ends the process with its status
-//! (70).
+//! the process with 3 whatever stood. A panic in the main thread's own
+//! loop code ends it with 3 whatever stood. A panic inside a run-loop or
+//! AVFoundation callback cannot unwind through the system's C frames: it
+//! aborts, and the fatal-signal handler of the hardening ends the process
+//! with its status (70).
 //!
 //! A refusal prints nothing. A panic prints the runtime's standard panic
 //! line to standard error before the exit (a child its host started has

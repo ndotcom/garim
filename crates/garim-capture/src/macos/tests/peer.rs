@@ -263,9 +263,10 @@ fn in_order(body: &[&str], item: &str, needles: [&str; 3]) {
 /// next step touches: inside the first steps the hardening is read before
 /// the token and the token before the inherited descriptors; the entry
 /// runs those steps first, under the catch, then the camera thread, then
-/// the run loop, and makes none of the checks itself. The first steps
-/// make no thread (the take needs that none of the mode exists yet), and
-/// the entry is their one caller.
+/// the run loop, and makes none of the checks itself; it ends with the
+/// code the caught steps give (so a panic there ends with 3, not with a
+/// refusal's 2). The first steps make no thread (the take needs that
+/// none of the mode exists yet), and the entry is their one caller.
 #[test]
 fn the_entry_checks_in_its_order() {
     const CHECKS: [&str; 3] = ["process_is_hardened(", "endpoint_name(", "from_inherited("];
@@ -285,6 +286,12 @@ fn the_entry_checks_in_its_order() {
         "serve_main_thread_until(",
     ];
     in_order(&entry, "enter_with", entry_order);
+    assert!(
+        entry
+            .iter()
+            .any(|line| line.contains("Err(code) => exit_now(code)")),
+        "the caught code is not handed on: {entry:#?}"
+    );
     for check in CHECKS {
         assert!(
             !entry.iter().any(|line| line.contains(check)),
