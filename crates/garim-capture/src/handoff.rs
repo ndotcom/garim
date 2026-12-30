@@ -74,12 +74,22 @@ impl Mailbox {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Replaces whatever waits with `item` and wakes the receiver. The
-    /// replaced handle drops after the lock is released.
+    /// Replaces whatever waits with `item` and wakes the receiver; once the
+    /// mailbox is closed `item` is dropped instead, so nothing put after
+    /// the close is handed out (a [`Closer`] can close it while the
+    /// publisher still puts). The handle let go drops after the lock is
+    /// released, so its pool slot is free again.
     fn put(&self, item: Result<PooledFrame, StageError>) {
-        let replaced = self.lock().item.replace(item);
+        let rejected = {
+            let mut state = self.lock();
+            if state.closed {
+                Some(item)
+            } else {
+                state.item.replace(item)
+            }
+        };
         self.ready.notify_one();
-        drop(replaced);
+        drop(rejected);
     }
 
     #[cfg_attr(
@@ -524,6 +534,74 @@ impl Drop for Publisher {
             mailbox.close();
         }
         tracing::debug!(dropped = self.dropped, "capture closed");
+    }
+}
+
+/// Closes a publisher's mailboxes from another thread, as the publisher's
+/// drop does, while the publisher itself lives on: for a camera whose
+/// publisher belongs to a thread that ends later (the capture process's
+/// reader), so that its end closes the receivers before it returns.
+///
+/// After [`Closer::close`] returned, every [`FrameReceiver::next_frame`]
+/// call that begins gets `capture(Other)`, a frame waiting in the mailbox
+/// included; whatever the publisher puts later is dropped. A frame taken
+/// before is the taker's.
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "fake",
+        target_os = "macos",
+        target_os = "linux",
+        windows
+    )),
+    expect(
+        dead_code,
+        reason = "only the capture process's host closes through it (ADR-0032)"
+    )
+)]
+pub(crate) struct Closer(Box<[Arc<Mailbox>]>);
+
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "fake",
+        target_os = "macos",
+        target_os = "linux",
+        windows
+    )),
+    expect(
+        dead_code,
+        reason = "only the capture process's host closes through it (ADR-0032)"
+    )
+)]
+impl Closer {
+    /// Marks every mailbox closed and lets go of what waits in it; may be
+    /// called again, and before or after the publisher's drop.
+    pub(crate) fn close(&self) {
+        for mailbox in &self.0 {
+            mailbox.close();
+        }
+    }
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "fake",
+        target_os = "macos",
+        target_os = "linux",
+        windows
+    )),
+    expect(
+        dead_code,
+        reason = "only the capture process's host closes through it (ADR-0032)"
+    )
+)]
+impl Publisher {
+    /// A [`Closer`] of this publisher's mailboxes; allocates, so it is
+    /// taken once, at open.
+    pub(crate) fn closer(&self) -> Closer {
+        Closer(self.mailboxes.iter().map(Arc::clone).collect())
     }
 }
 

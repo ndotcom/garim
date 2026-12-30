@@ -550,6 +550,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-not-covering-not-sent",
     "state-strip-stopped",
     "state-strip-stopped-cannot-cover",
+    "state-strip-stopped-not-started",
     "state-strip-cannot-cover",
     "state-strip-other-feeder",
     "state-strip-not-feeding",
@@ -674,8 +675,8 @@ pub struct Facts {
     /// `garim_camera_app`.
     pub normal_camera_app: Option<AppName>,
     /// What the last failed start says about itself, when it is one of the
-    /// cases that have a row of their own; `None` for every other failed
-    /// start and for a loop that ended by itself.
+    /// cases the window has words for; `None` for every other failed start
+    /// and for a loop that ended by itself.
     pub start_failure: Option<StartFailure>,
     /// The last loop ended by itself with an error of the detector's stage:
     /// the keeper stopped it because its detector was given up (or its
@@ -1012,6 +1013,10 @@ pub enum StartFailure {
     CameraFormat,
     /// Face detection could not start, so the camera was not opened.
     Detector,
+    /// The capture process could not be started or asked to open the
+    /// camera (ADR-0032): the camera was not opened. It has no row of its
+    /// own: the stopped row says so in its strip.
+    CaptureProcess,
 }
 
 /// A row of the state table.
@@ -1588,8 +1593,9 @@ fn live_row(facts: &Facts, reader_may_hold: bool) -> Row {
 }
 
 /// Rules 5 to 8 of [`window_row`]: the row a failed start names, with no
-/// live loop. Their order among themselves does not matter: one start has
-/// one failure.
+/// live loop, or the stopped row that the next rule gives such a start
+/// anyway. Their order among themselves does not matter: one start has one
+/// failure.
 fn failed_start_row(facts: &Facts) -> Option<Row> {
     if !facts.start_failed || facts.liveness == Liveness::Live {
         return None;
@@ -1600,6 +1606,9 @@ fn failed_start_row(facts: &Facts) -> Option<Row> {
         StartFailure::CameraUnavailable => Row::CameraCannotOpen,
         StartFailure::CameraFormat => Row::CameraFormatUnusable,
         StartFailure::Detector => Row::CoverNotStarted,
+        // The row the next rule gives a failed start; only its strip
+        // differs, chosen by `stopped_strip`.
+        StartFailure::CaptureProcess => Row::Stopped,
     })
 }
 
@@ -1763,6 +1772,28 @@ fn tone_for(row: Row) -> Tone {
     }
 }
 
+/// A start failed and no loop runs: the condition under which
+/// [`action_for`] offers 다시 시도. [`stopped_strip`] reads it too, because
+/// the capture process's sentence says "Try again" and must never stand
+/// without that button.
+fn failed_with_no_loop(facts: &Facts) -> bool {
+    facts.start_failed && facts.liveness != Liveness::Live
+}
+
+/// The stopped row's strip. The detector's sentence comes first; the
+/// capture process's stands only where [`failed_with_no_loop`] holds.
+fn stopped_strip(facts: &Facts) -> &'static str {
+    if facts.stopped_on_detector {
+        "state-strip-stopped-cannot-cover"
+    } else if failed_with_no_loop(facts)
+        && facts.start_failure == Some(StartFailure::CaptureProcess)
+    {
+        "state-strip-stopped-not-started"
+    } else {
+        "state-strip-stopped"
+    }
+}
+
 fn picture_for(row: Row, facts: &Facts) -> Picture {
     let plain = |id| Some(Message::plain(id));
     match row {
@@ -1776,11 +1807,7 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
             strip: plain("state-strip-as-is-last-sent"),
         },
         Row::Stopped => Picture::Nothing {
-            strip: plain(if facts.stopped_on_detector {
-                "state-strip-stopped-cannot-cover"
-            } else {
-                "state-strip-stopped"
-            }),
+            strip: plain(stopped_strip(facts)),
         },
         Row::Starting => Picture::Nothing { strip: None },
         // No frame is captured while the system asks, so no picture.
@@ -1974,7 +2001,6 @@ fn update_sentence(facts: &Facts, no_reader: bool) -> Option<Message> {
 /// thing to answer. [`Row::CameraNotReleased`] has none either: the keeper
 /// is inside the camera's end and could not act on a press.
 fn action_for(row: Row, facts: &Facts, camera_group: bool) -> Option<Action> {
-    let failed_with_no_loop = facts.start_failed && facts.liveness != Liveness::Live;
     let live = facts.liveness == Liveness::Live && !facts.start_failed;
     match row {
         Row::CameraPermissionOff => Some(Action::OpenCameraSettings),
@@ -1985,7 +2011,7 @@ fn action_for(row: Row, facts: &Facts, camera_group: bool) -> Option<Action> {
         | Row::Stopped
         | Row::BareFaceLastSent
         | Row::NotCoveringLastSent
-            if failed_with_no_loop =>
+            if failed_with_no_loop(facts) =>
         {
             Some(Action::TryAgain)
         }
@@ -2945,17 +2971,19 @@ mod tests {
         }
     }
 
-    const FAILURES: [StartFailure; 4] = [
+    const FAILURES: [StartFailure; 5] = [
         StartFailure::NoCamera,
         StartFailure::CameraUnavailable,
         StartFailure::CameraFormat,
         StartFailure::Detector,
+        StartFailure::CaptureProcess,
     ];
 
-    /// Facts that reach each recovery row, on `base`'s names: the four
-    /// failed starts, a live loop on an unavailable camera and on one that
-    /// gives no usable picture, and the chosen camera not found, after a
-    /// failed start and under a live loop.
+    /// Facts that reach each recovery row, on `base`'s names: the five
+    /// failed starts (the capture process's on the stopped row), a live
+    /// loop on an unavailable camera and on one that gives no usable
+    /// picture, and the chosen camera not found, after a failed start and
+    /// under a live loop.
     fn recovery_facts(base: &Facts) -> Vec<Facts> {
         let names = |facts: Facts| names_of(base, facts);
         let mut all: Vec<Facts> = FAILURES.map(failed_start).into_iter().map(names).collect();
@@ -3239,6 +3267,96 @@ mod tests {
         };
         let named = nothing(Some("state-strip-stopped-cannot-cover"));
         assert_ne!(view(&failed_start).picture, named);
+    }
+
+    /// Only the strip changes: the row, its badge, tone and 다시 시도 are a
+    /// failed start's that has no row of its own.
+    #[test]
+    fn the_stopped_row_says_when_garim_could_not_get_ready_to_open_the_camera() {
+        let plain_failure = Facts {
+            start_failed: true,
+            ..no_loop(&facts())
+        };
+        let expected = StateView {
+            picture: nothing(Some("state-strip-stopped-not-started")),
+            ..view(&plain_failure)
+        };
+        assert_eq!(view(&failed_start(StartFailure::CaptureProcess)), expected);
+        assert_eq!(expected.row, Row::Stopped);
+        assert_eq!(expected.action, Some(Action::TryAgain));
+    }
+
+    /// The sentence says "Try again", so it stands only where the button
+    /// does: a failed start with no live loop.
+    #[test]
+    fn the_not_started_strip_never_stands_without_its_button() {
+        let live = Facts {
+            liveness: Liveness::Live,
+            start_failed: true,
+            start_failure: Some(StartFailure::CaptureProcess),
+            ..facts()
+        };
+        let not_failed = Facts {
+            liveness: Liveness::Stopped,
+            start_failed: false,
+            start_failure: Some(StartFailure::CaptureProcess),
+            ..facts()
+        };
+        for input in [live, not_failed] {
+            let shown = view(&input);
+            assert_eq!(shown.row, Row::Stopped, "{input:?}");
+            assert_eq!(
+                shown.picture,
+                nothing(Some("state-strip-stopped")),
+                "{input:?}"
+            );
+            assert_eq!(shown.action, None, "{input:?}");
+        }
+    }
+
+    /// A loop that stopped is not live either: the sentence and its button
+    /// stand together there too, not only before any loop was started.
+    #[test]
+    fn the_not_started_strip_stands_on_a_stopped_loop_after_a_failed_start() {
+        let stopped = Facts {
+            liveness: Liveness::Stopped,
+            ..failed_start(StartFailure::CaptureProcess)
+        };
+        let shown = view(&stopped);
+        assert_eq!(shown.row, Row::Stopped);
+        let named = nothing(Some("state-strip-stopped-not-started"));
+        assert_eq!(shown.picture, named);
+        assert_eq!(shown.action, Some(Action::TryAgain));
+    }
+
+    /// The keeper's facts cannot set both; facts made by hand that do keep
+    /// the detector's sentence.
+    #[test]
+    fn the_detector_s_strip_wins_over_the_not_started_one() {
+        let both = Facts {
+            stopped_on_detector: true,
+            ..failed_start(StartFailure::CaptureProcess)
+        };
+        let shown = view(&both);
+        assert_eq!(shown.row, Row::Stopped);
+        let named = nothing(Some("state-strip-stopped-cannot-cover"));
+        assert_eq!(shown.picture, named);
+    }
+
+    /// What the app may still be showing matters more than why the start
+    /// failed: the bare last frame's row and sentence stand, with 다시 시도.
+    #[test]
+    fn a_bare_last_frame_outranks_the_not_started_strip() {
+        let input = Facts {
+            published: Some(AS_IS),
+            ..failed_start(StartFailure::CaptureProcess)
+        };
+        assert_eq!(input.readers, Readers::Reading);
+        let shown = view(&input);
+        assert_eq!(shown.row, Row::BareFaceLastSent);
+        let warning = nothing(Some("state-strip-as-is-last-sent"));
+        assert_eq!(shown.picture, warning);
+        assert_eq!(shown.action, Some(Action::TryAgain));
     }
 
     #[test]
@@ -6022,7 +6140,7 @@ mod tests {
         }
     }
 
-    /// The recovery facts are four failed starts with no loop, two live
+    /// The recovery facts are five failed starts with no loop, two live
     /// loops on an unavailable camera (busy, and no usable picture), none
     /// of which can reopen, and the chosen camera not found with
     /// and without a loop: 다시 시도 is offered on the failed starts except
@@ -7035,11 +7153,12 @@ mod tests {
             Some(FAILURES[1]),
             Some(FAILURES[2]),
             Some(FAILURES[3]),
+            Some(FAILURES[4]),
         ];
         // (`camera_unavailable`, `camera_silent`): the second only with the
         // first, as `window::pass::facts` sets them.
         let camera = [(false, false), (true, false), (true, true)];
-        let count = 3 * 5 * 5 * 5 * 3 * 4 * 3 * 2 * 2 * 5 * 3 * 4 * 2 * 2;
+        let count = 3 * 5 * 5 * 5 * 3 * 4 * 3 * 2 * 2 * 6 * 3 * 4 * 2 * 2;
         (0..count).map(move |mut i| {
             let session = pick(&sessions, &mut i);
             let (can_reopen, reopening) = pick(&REOPEN_FACTS, &mut i);
@@ -7147,6 +7266,7 @@ mod tests {
             StartFailure::CameraUnavailable => Row::CameraCannotOpen,
             StartFailure::CameraFormat => Row::CameraFormatUnusable,
             StartFailure::Detector => Row::CoverNotStarted,
+            StartFailure::CaptureProcess => Row::Stopped,
         }
     }
 
@@ -7217,9 +7337,17 @@ mod tests {
                 assert_eq!(row, start_row(failure, f.chosen_camera_not_found), "{f:?}");
             }
             assert_running_camera_row_is_reached(&f, row);
+            // The sweep never sets `stopped_on_detector`, so this is exact.
+            let not_started = row == Row::Stopped
+                && f.start_failed
+                && f.liveness != Liveness::Live
+                && f.start_failure == Some(StartFailure::CaptureProcess);
+            let strip = shown.strip().map(Message::id);
+            let named = strip == Some("state-strip-stopped-not-started");
+            assert_eq!(named, not_started, "{f:?}");
             count += 1;
         }
-        assert_eq!(count, 3 * 4 * 2 * 540_000);
+        assert_eq!(count, 3 * 4 * 2 * 648_000);
     }
 
     /// The strip of a camera that gives no usable picture shows exactly on
@@ -9083,6 +9211,7 @@ mod tests {
             | Locale::Pl
             | Locale::Tr
             | Locale::Id
+            | Locale::Ja
             | Locale::Pseudo => "MB",
         };
         let megabytes = format!("{}{unit}", crate::own_cover::MAX_BYTES / (1024 * 1024));

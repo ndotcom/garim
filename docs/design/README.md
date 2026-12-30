@@ -42,7 +42,7 @@ map format. Convert when generating code. Token names follow SEED's
   means "face covered" and nothing
   else. Other filled buttons use `bg-neutral-solid` (#2a3038). Six mask
   colours are tokens of their own. Dark values are SEED's.
-- **Type**: Pretendard (SIL OFL 1.1), weights 400/500/700, SEED sizes
+- **Type**: Pretendard JP (SIL OFL 1.1), weights 400/500/700, SEED sizes
   22/30, 18/24, 16/22, 14/19, 13/18, 12/16. Korean never breaks inside a
   word (`word-break: keep-all`).
 - **State**: shown as a solid badge on the preview, not in the top bar; the
@@ -73,7 +73,8 @@ map format. Convert when generating code. Token names follow SEED's
 
 ## Open items
 
-- Pretendard covers Hangul and Latin. A glyph it lacks is drawn as a
+- Pretendard JP covers Hangul, Latin, Cyrillic, kana and the kanji
+  of JIS X 0208 levels 1 and 2. A glyph it lacks is drawn as a
   box until per-script fonts are chosen: eframe's `system_fonts`
   feature is off (ADR-0007), so there is no fall-back to a system font.
 - **SEED icons are not in the repository yet.** When they are copied in,

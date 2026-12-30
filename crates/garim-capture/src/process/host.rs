@@ -37,7 +37,7 @@ use crate::capture::{
     Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, END_ASK_BOUND,
     END_FINAL_BOUND, EndState, Ending, Ends, Haste, How, OnArrival, Reopener,
 };
-use crate::handoff::{Counts, FrameReceiver, hand_off};
+use crate::handoff::{Closer, Counts, FrameReceiver, hand_off};
 
 /// The slice of every wait on the reader thread: how late an end, or an
 /// ask with no waker, is seen at worst.
@@ -172,6 +172,7 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
         let hook = policy.timeout_hook(Arc::clone(&self.clock));
         let (publisher, receivers) = hand_off(request.output_size, request.consumers, Some(hook))?;
         policy.attach(Counts::of(&publisher));
+        let closer = publisher.closer();
         let asking = (request.output_size, request.fps);
         let begun = begin_child(&*self.backend, &self.clock, reservation, id, asking.0)
             .map_err(|_| not_started())?;
@@ -218,6 +219,7 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
             id,
             size: asking.0,
             thread: None,
+            closer,
         };
         Ok((camera, reader, receivers))
     }
@@ -234,6 +236,8 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
         let backend = &*self.backend;
         let clock = &self.clock;
         let mut other = |record: Record| match record {
+            // Nothing is published, an interruption's `Busy` included: no
+            // stream exists yet, so no receiver holds anything to drop.
             Record::State { what } => {
                 policy.state(what, clock());
             }
@@ -386,7 +390,9 @@ pub struct ProcessCounters {
 /// An open camera whose device is held by a child process. Dropping it
 /// does what an end in haste does and does not wait: the camera closes,
 /// its child is asked and terminated, and its reader thread returns by
-/// itself.
+/// itself. After its end returned, or its drop, every `next_frame` call of
+/// its receivers that begins gets `capture(Other)`, as with an in-process
+/// camera.
 pub struct ProcessCamera<B: Backend> {
     shared: Arc<Shared<B>>,
     gate: Arc<Gate>,
@@ -395,6 +401,16 @@ pub struct ProcessCamera<B: Backend> {
     /// `None` once [`Ends::end`] took it (and for a camera whose reader
     /// runs on its test's thread).
     thread: Option<JoinHandle<()>>,
+    /// The receivers' mailboxes, closed by the end and the drop on the
+    /// caller's thread, as an in-process camera's end closes them by
+    /// dropping its publisher: the reader thread, which owns this
+    /// publisher, sees the close only at the top of its next turn and may
+    /// still hand a frame over. After [`Ends::end`] returned, or the camera
+    /// was dropped, every `next_frame` call that begins gets
+    /// `capture(Other)`; a frame taken before is out of scope. A camera
+    /// whose reader runs on its test's thread and is dropped without an
+    /// end closes nothing.
+    closer: Closer,
 }
 
 impl<B: Backend> ProcessCamera<B> {
@@ -438,6 +454,9 @@ impl<B: Backend> Ends for ProcessCamera<B> {
     fn end(mut self: Box<Self>, haste: Haste, now: Instant) -> Box<dyn Ending> {
         let thread = self.thread.take();
         drop(self.shared.close());
+        // Here as well as in `Drop`: with `thread` taken, the drop returns
+        // at once.
+        self.closer.close();
         self.shared.poke();
         Box::new(ProcessEnding {
             shared: Arc::clone(&self.shared),
@@ -460,6 +479,7 @@ impl<B: Backend> Drop for ProcessCamera<B> {
             return;
         }
         drop(self.shared.close());
+        self.closer.close();
         self.shared.poke();
         for watch in self.alive() {
             watch.terminate();

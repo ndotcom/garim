@@ -117,6 +117,8 @@ state-strip-not-covering-not-sent = Эффект для лица — «Нет».
 state-strip-stopped = Garim не отправляет видео
 # draft (detector given up): not yet confirmed by the maintainer
 state-strip-stopped-cannot-cover = Не удалось прикрыть лица, поэтому камера выключена
+# draft (capture process): not yet confirmed by the maintainer
+state-strip-stopped-not-started = Garim не удалось подготовиться к открытию камеры. Повторите попытку или завершите Garim и откройте его снова
 # draft (M6): not yet confirmed by the maintainer
 state-strip-cannot-cover = Не удалось начать прикрывать лица, поэтому отправляется пустое изображение
 # draft (M6): not yet confirmed by the maintainer

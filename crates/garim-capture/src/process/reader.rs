@@ -24,7 +24,7 @@ use super::child::LOG_DROPPED;
 use super::gate::{Gate, Reservation, StartedGuard, Watch};
 use super::host::{Asking, Shared, TURN};
 use super::policy::{Answer, LookUp, NoDevice};
-use super::records::{Decoded, Decoder, Record, device_chunks};
+use super::records::{ChildState, Decoded, Decoder, Record, device_chunks};
 use super::ring::{CopyOutcome, Peek, Reader, init};
 use super::seams::{Backend, Clock, Put, Receiver, Region, Sender, Started, Wake, Waker, Woke};
 use crate::capture::{Capture, DeviceId, END_FINAL_BOUND};
@@ -575,6 +575,9 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
     fn handle(&mut self, record: Record) -> bool {
         let now = self.now();
         match record {
+            Record::State {
+                what: what @ ChildState::InterruptedBegan,
+            } => return self.interrupted(what, now),
             Record::State { what } => {
                 // An `Act` is seen by the next turn's `wants_reopen`.
                 self.shared.lock().policy.state(what, now);
@@ -593,6 +596,29 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
                 return false;
             }
         }
+        true
+    }
+
+    /// The child's camera was interrupted while streaming: as in process
+    /// (`macos/session.rs`), every receiver gets `Busy` at once and the
+    /// next frame starts a new generation, so nothing made before the
+    /// interruption is carried onto frames after it. It is no loss (the
+    /// child lives and owes no reopen), so the policy is told `state`, not
+    /// `lost`. A frame already in the ring is handed on first, in the old
+    /// generation, so the count the policy sees includes it (unless every
+    /// slot is held: then it is dropped and not counted); a frame torn
+    /// now or written after the record goes out after `Busy`, in the new
+    /// generation: the same race as in process, where the notification and
+    /// the capture callback share one publisher. The policy is told before
+    /// the error is out, as for a loss (`publish_loss`). False when the
+    /// look at the ring lost the child: that loss stands alone.
+    fn interrupted(&mut self, what: ChildState, now: CaptureTime) -> bool {
+        self.take();
+        if self.live.is_none() {
+            return false;
+        }
+        self.shared.lock().policy.state(what, now);
+        self.publisher.fail(capture_error(CaptureErrorKind::Busy));
         true
     }
 
@@ -623,7 +649,22 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
 
     /// The stream fails with `kind`, the policy is told, and the child is
     /// given up. Nothing restarts by itself.
+    ///
+    /// While the camera closes it is none of that: the end's ask (its
+    /// sender's drop, made after `closing` was set under the lock) ends the
+    /// child's channel, so an end seen in a turn that began before the
+    /// close is the end that was asked. The child is let go as `close`
+    /// lets it go, not terminated (the ending terminates at its bounds),
+    /// and nothing is published or told to the policy; the callers see
+    /// `live` gone, as after a loss, and the next turn closes. This covers
+    /// a child that has opened: inside a reopen's wait the give-up paths
+    /// of `answer_next` and `failed_next` still terminate, on purpose (a
+    /// child that never opened is ended, not asked).
     fn lose(&mut self, kind: CaptureErrorKind) {
+        if self.closing() {
+            self.live = None;
+            return;
+        }
         self.publish_loss(kind);
         self.give_up();
     }
@@ -839,6 +880,9 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
             (&self.shared, &mut self.limiter, &*self.backend, &self.clock);
         let closing = || shared.lock().closing;
         let mut other = |record: Record| match record {
+            // Nothing is published, an interruption's `Busy` included: the
+            // new child streams nothing yet, and its first frame starts a
+            // new generation anyway.
             Record::State { what } => {
                 let now = clock();
                 shared.lock().policy.state(what, now);
@@ -884,9 +928,11 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
         }
     }
 
-    /// The new child's first loss, published once.
+    /// The new child's first loss, published once; given up also while
+    /// closing (see `lose`).
     fn failed_next(&mut self, kind: CaptureErrorKind) {
-        self.lose(kind);
+        self.publish_loss(kind);
+        self.give_up();
         self.answer(Answer::Failed);
     }
 }

@@ -184,7 +184,7 @@ licences-onnx-runtime = ONNX Runtime
 # draft (licences screen): not yet confirmed by the maintainer
 licences-onnx-runtime-licence = MIT, con los avisos de las partes que incluye
 # A name.
-licences-pretendard = Pretendard
+licences-pretendard = Pretendard JP
 # A name.
 licences-noto-emoji = Noto Emoji
 # A name.

@@ -2,9 +2,9 @@
 //! The capture process's backend on macOS (ADR-0032): the host's start of
 //! a child over two pipes, a Mach memory entry and the rendezvous, and
 //! the child's side from its two inherited descriptors to the neutral
-//! loop. The system calls are `pipe`'s, `spawn`'s and `mach`'s; the one
-//! block here that needs the caller's promise is the child's take of its
-//! inherited descriptors.
+//! loop. The system calls are `pipe`'s, `spawn`'s and `mach`'s; the
+//! child's checks and its take of its inherited descriptors are the
+//! entry's (`enter`), which hands [`serve`] the ends it took.
 //!
 //! The host writes the ring's header into the memory before the child
 //! exists. The child's 16-byte spawn value goes raw on the host's pipe
@@ -23,7 +23,7 @@
     not(any(test, feature = "helper")),
     expect(
         dead_code,
-        reason = "called by the capture mode, which a later change adds"
+        reason = "the host's side, unused until the product's capture starts children (ADR-0032)"
     )
 )]
 
@@ -41,7 +41,9 @@ use crate::macos::peer::OwnIdentity;
 use crate::macos::pipe::{self, FrameNotify, PipeReceiver, PipeSender, PipeWake};
 use crate::macos::rendezvous::{Endpoint, Patience, SpawnValue, join};
 use crate::macos::spawn::{SpawnPlan, exit_now, spawn};
-use crate::process::child::{ChildSide, EXIT_CHANNEL_ENDED, EXIT_REFUSED, Ender, Exit, run_until};
+use crate::process::child::{
+    ChildSide, EXIT_CHANNEL_ENDED, EXIT_REFUSED, Ender, Exit, StateSink, run_until,
+};
 use crate::process::policy::ReopenPolicy;
 use crate::process::ring::words_for;
 use crate::process::seams::{
@@ -109,25 +111,33 @@ pub(crate) type PolicyMaker =
 /// Starts capture children of one executable.
 pub(crate) struct MacBackend {
     exe: CString,
-    /// The child's arguments before the endpoint's name.
+    /// The child's arguments before the one that carries the endpoint's
+    /// name.
     leading: Vec<CString>,
+    /// What that argument holds before the name.
+    prefix: String,
     policy: PolicyMaker,
     patience: Patience,
 }
 
 impl MacBackend {
-    /// Children of `exe` with `leading` and then the endpoint's name as
-    /// arguments, met with `patience` (the product's is
-    /// [`START_PATIENCE`]), whose cameras' reopen policies `policy` makes.
+    /// Children of `exe` with the arguments [`child_arguments`] makes of
+    /// `leading`, `prefix` and the endpoint's name (the product passes no
+    /// leading argument and `capture_process::ARGUMENT`), met with
+    /// `patience` (the product's is [`START_PATIENCE`]), whose cameras'
+    /// reopen policies `policy` makes. A `prefix` with a NUL fails every
+    /// start before anything is spawned.
     pub(crate) fn new(
         exe: CString,
         leading: Vec<CString>,
+        prefix: &str,
         policy: PolicyMaker,
         patience: Patience,
     ) -> MacBackend {
         MacBackend {
             exe,
             leading,
+            prefix: prefix.to_owned(),
             policy,
             patience,
         }
@@ -172,9 +182,10 @@ impl Backend for MacBackend {
         let value = SpawnValue::fresh().map_err(|_| StartError)?;
         let (mut sender, child_read) = pipe::to_child().map_err(|_| StartError)?;
         let (child_write, receiver, wake) = pipe::from_child().map_err(|_| StartError)?;
+        let arguments =
+            child_arguments(&self.leading, &self.prefix, endpoint.name()).ok_or(StartError)?;
         let child = {
-            let mut args: Vec<&CStr> = self.leading.iter().map(CString::as_c_str).collect();
-            args.push(endpoint.name());
+            let args: Vec<&CStr> = arguments.iter().map(CString::as_c_str).collect();
             let plan = SpawnPlan {
                 exe: &self.exe,
                 args: &args,
@@ -209,6 +220,20 @@ impl Backend for MacBackend {
     fn log_line(&self, _code: u16) -> Option<&'static str> {
         None
     }
+}
+
+/// The child's arguments after its executable: the leading ones, then ONE
+/// argument, `prefix` directly followed by `name`. `None` when `prefix`
+/// holds a NUL.
+pub(crate) fn child_arguments(
+    leading: &[CString],
+    prefix: &str,
+    name: &CStr,
+) -> Option<Vec<CString>> {
+    let mut joined = prefix.as_bytes().to_vec();
+    joined.extend_from_slice(name.to_bytes());
+    let last = CString::new(joined).ok()?;
+    Some(leading.iter().cloned().chain([last]).collect())
 }
 
 /// Reads exactly the 16 bytes of the spawn value, at most
@@ -248,24 +273,21 @@ fn joined_region(name: &CStr, value: &SpawnValue) -> Option<MacRegion> {
     entry.map().ok().map(MacRegion::whole)
 }
 
-/// The child: from its two inherited descriptors to the neutral loop and
-/// `exit_now`; never returns. Exits 2 when not hardened (before any
-/// descriptor is read), when it was handed no pipes (a start by a program
-/// that is not Garim's host), past the value's bound, or when the
-/// rendezvous or the mapping fails; 1 when its host is gone before the
-/// value came. Then the neutral loop's own codes. Runs on the thread its
+/// The child: from the ends its entry took to the neutral loop and
+/// `exit_now`; never returns. Its entry has checked the hardening and the
+/// token and taken the inherited ends, so the loop runs as hardened.
+/// Exits 1 when its host is gone before the value came; 2 past the
+/// value's bound, or when the rendezvous or the mapping fails. Then the
+/// neutral loop's own codes. `make` builds the camera's system from the
+/// child side's state sink, on this thread, just before the neutral loop;
+/// nothing of the system is called before it. Runs on the thread its
 /// caller chooses.
-pub(crate) fn serve<S: Capture>(system: &S, hardened: bool, name: &CStr) -> ! {
-    if !hardened {
-        exit_now(EXIT_REFUSED)
-    }
-    // SAFETY: `serve` is the capture child's entry and this is its first
-    // use of descriptors 3 and 4, which its starter handed it; nothing
-    // else in the process owns them.
-    let inherited = unsafe { pipe::from_inherited() };
-    let Ok((sender, mut receiver, mut wake)) = inherited else {
-        exit_now(EXIT_REFUSED)
-    };
+pub(crate) fn serve<S: Capture>(
+    make: impl FnOnce(StateSink) -> S,
+    ends: (PipeSender, PipeReceiver, PipeWake),
+    name: &CStr,
+) -> ! {
+    let (sender, mut receiver, mut wake) = ends;
     let value = match read_spawn_value(&mut receiver, &mut wake) {
         Ok(value) => value,
         Err(code) => exit_now(code),
@@ -278,5 +300,6 @@ pub(crate) fn serve<S: Capture>(system: &S, hardened: bool, name: &CStr) -> ! {
     let ender = Ender::new(exit);
     let notify = FrameNotify::new(Arc::clone(&sender), ender.clone());
     let side = ChildSide::new(Arc::new(region), sender, receiver, wake, notify, ender);
-    exit_now(run_until(system, side, hardened))
+    let system = make(side.states());
+    exit_now(run_until(&system, side, true))
 }

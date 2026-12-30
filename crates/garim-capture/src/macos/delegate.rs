@@ -36,10 +36,16 @@ use super::choose::{Scaled, layout_for_code};
 use super::reopen::{Acted, Find, reopening};
 use crate::convert::{ColourRange, Layout, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::handoff::Publisher;
+use crate::process::records::ChildState;
 
 fn other() -> StageError {
     StageError::capture(CaptureErrorKind::Other)
 }
+
+/// Where a camera opened in a capture child reports its state to the host
+/// (ADR-0032): a closure, so that this backend's tests can record it; the
+/// child's system ties it to the child side's state sink.
+pub(crate) type StateReport = Arc<dyn Fn(ChildState) + Send + Sync>;
 
 /// No interruption is remembered.
 const NOT_INTERRUPTED: u64 = u64::MAX;
@@ -112,10 +118,15 @@ pub(crate) struct Shared {
     /// How a device is looked up: by the timeout hook (same id only) and
     /// by a reopen. The tests' finds nothing or records.
     pub(crate) find: Find,
+    /// `Some` for a camera opened in a capture child: an interruption and
+    /// its end are reported through it and the receivers are not failed
+    /// (the child's loop would end the child on an error; the host decides
+    /// what an interruption means). `None` in the host's own process.
+    report: Option<StateReport>,
 }
 
 impl Shared {
-    pub(crate) fn new(publisher: Publisher, find: Find) -> Shared {
+    pub(crate) fn new(publisher: Publisher, find: Find, report: Option<StateReport>) -> Shared {
         Shared {
             published: publisher.published(),
             failed: publisher.failed(),
@@ -135,6 +146,7 @@ impl Shared {
             device: Mutex::new((String::new(), 0)),
             last_query: AtomicU64::new(0),
             find,
+            report,
         }
     }
 
@@ -242,6 +254,27 @@ impl Shared {
 
     pub(crate) fn note_interruption_ended(&self) {
         self.interrupted_at.store(NOT_INTERRUPTED, SeqCst);
+    }
+
+    /// The session was interrupted: noted, then reported (a child) or the
+    /// receivers failed with `Busy` (the host's process). The session
+    /// restarts by itself (`AVCaptureSession.h`); in the host's process the
+    /// next frame starts a new generation after the `Busy`, in a child the
+    /// host's publisher does.
+    pub(crate) fn interruption_began(&self) {
+        self.note_interrupted();
+        match &self.report {
+            Some(report) => report(ChildState::InterruptedBegan),
+            None => self.fail(StageError::capture(CaptureErrorKind::Busy)),
+        }
+    }
+
+    /// The interruption ended: the note cleared, and reported in a child.
+    pub(crate) fn interruption_ended(&self) {
+        self.note_interruption_ended();
+        if let Some(report) = &self.report {
+            report(ChildState::InterruptedEnded);
+        }
     }
 
     /// The current session's number.

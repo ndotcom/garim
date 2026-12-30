@@ -95,3 +95,50 @@ fn capture_start_leaves_the_configuration_directory_empty() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(left.is_empty(), "{left:?}");
 }
+
+/// The built binary, started as a capture process with a well-formed token
+/// and a pipe's read end at descriptor 3 and a write end at 4 (a shell puts
+/// its piped standard input and output there), whose writing end this test
+/// closes at once: the child ends at the end of the pipe where the 16
+/// bytes of its spawn value should be. Exit 1 and not 2 proves that the
+/// hardening's read-back, the token's form and the take of the two ends all
+/// passed, since each of them refuses with 2 before the pipe is read. It
+/// prints nothing and leaves the configuration directory empty.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_capture_start_with_pipes_and_no_value_passes_its_checks_and_ends_at_the_pipes_end() {
+    let home = std::env::temp_dir().join(format!(
+        "garim-{}-capture-start-with-pipes",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir(&home).unwrap();
+    let mut command = Command::new("/bin/sh");
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .args(["-c", r#"exec "$1" "$2" 3<&0 4>&1"#, "sh"])
+        .arg(env!("CARGO_BIN_EXE_garim-app"))
+        .arg("--capture-process=me.netwalk.garim.capture.00000000000000000000000000000000")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    drop(child.stdin.take());
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
+    let left: Vec<_> = std::fs::read_dir(&home)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(left.is_empty(), "{left:?}");
+}

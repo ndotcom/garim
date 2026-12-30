@@ -463,6 +463,245 @@ fn state_and_log_records_reach_the_policy_and_the_limiter() {
     rig.finish(camera);
 }
 
+/// Opens with two receivers.
+fn open_two(rig: &Rig) -> (Camera, Vec<FrameReceiver>) {
+    let mut asked = request(WhenGone::NotFound);
+    asked.consumers = NonZeroU8::new(2).unwrap();
+    rig.capture.open(&FakeSystem::device(), asked).unwrap()
+}
+
+/// Child 0's frame, written into its ring now and taken by `receivers`:
+/// its generation, once the publisher has counted it.
+fn a_frame_looked_at(rig: &Rig, receivers: &mut [FrameReceiver]) -> garim_core::CaptureGeneration {
+    rig.clock.advance(Duration::from_millis(1));
+    write_frame(&rig.backend.child(0), 0, rig.clock.now(), true);
+    let generation = next(receivers).unwrap();
+    assert_eq!(
+        receivers[1].next_frame(LONG).unwrap().frame().generation(),
+        generation
+    );
+    let book = rig.backend.book();
+    let mut looks = 0_u32;
+    while !book.delivering() {
+        looks += 1;
+        assert!(looks < 10_000_000, "the handed frame was never counted");
+        thread::yield_now();
+    }
+    generation
+}
+
+/// Waits until the publisher has put out `count` errors; fails when it
+/// does not within a bounded number of looks.
+fn until_failed(rig: &Rig, count: u64) {
+    let book = rig.backend.book();
+    let mut looks = 0_u32;
+    while book.counts_now().1 < count {
+        looks += 1;
+        assert!(looks < 10_000_000, "the error was never published");
+        thread::yield_now();
+    }
+}
+
+/// Both receivers' next look, without waiting.
+fn looks(receivers: &mut [FrameReceiver]) -> Vec<Option<CaptureErrorKind>> {
+    receivers
+        .iter_mut()
+        .map(|receiver| receiver.next_frame(Duration::ZERO).err().map(kind))
+        .collect()
+}
+
+/// As in process (`macos/session.rs`), an interruption fails every
+/// mailbox at once and the next frame starts a new generation; it is no
+/// loss: the policy stores no kind, so a later silence is a plain timeout.
+#[test]
+fn an_interruption_reported_by_the_child_is_busy_in_every_mailbox_and_a_new_generation() {
+    let rig = Rig::new();
+    let (camera, mut receivers) = open_two(&rig);
+    let first = a_frame_looked_at(&rig, &mut receivers);
+    let book = rig.backend.book();
+    let before = book.counts_now().1;
+    rig.backend
+        .child(0)
+        .states()
+        .unwrap()
+        .report(ChildState::InterruptedBegan);
+    book.wait_count(&Call::State(ChildState::InterruptedBegan), 1);
+    until_failed(&rig, before + 1);
+    let busy = Some(CaptureErrorKind::Busy);
+    assert_eq!(looks(&mut receivers), [busy, busy]);
+    assert!(
+        !book
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Lost(_)))
+    );
+    assert_ne!(silence(&mut receivers), CaptureErrorKind::Busy);
+    let second = a_frame_looked_at(&rig, &mut receivers);
+    assert_ne!(first, second);
+    rig.finish(camera);
+}
+
+/// The policy hears of the interruption before the receivers do, as a
+/// loss is told (`publish_loss`). Kept beside the frame-in-the-ring row,
+/// which asserts the same count: this one pins the order with no frame
+/// involved.
+#[test]
+fn an_interruption_tells_the_policy_before_the_error_is_published() {
+    let rig = Rig::new();
+    let (camera, mut receivers) = open_two(&rig);
+    a_frame_looked_at(&rig, &mut receivers);
+    let book = rig.backend.book();
+    let before = book.counts_now().1;
+    rig.backend
+        .child(0)
+        .states()
+        .unwrap()
+        .report(ChildState::InterruptedBegan);
+    until_failed(&rig, before + 1);
+    assert_eq!(
+        book.failed_at(&Call::State(ChildState::InterruptedBegan)),
+        Some(before)
+    );
+    rig.finish(camera);
+}
+
+/// A frame already in the ring when the state's record is read goes out
+/// first, in the old generation, and the policy sees it counted.
+#[test]
+fn a_frame_in_the_ring_at_an_interruption_is_counted_before_the_policy_is_told() {
+    let rig = Rig::new();
+    let (camera, mut receivers) = open_two(&rig);
+    let first = a_frame_looked_at(&rig, &mut receivers);
+    let book = rig.backend.book();
+    let (published, failed) = book.counts_now();
+    let child = rig.backend.child(0);
+    // Frame N with no signal: only the state's record wakes the reader,
+    // so one turn finds both.
+    rig.clock.advance(Duration::from_millis(1));
+    write_frame(&child, 0, rig.clock.now(), false);
+    child.states().unwrap().report(ChildState::InterruptedBegan);
+    until_failed(&rig, failed + 1);
+    let state = Call::State(ChildState::InterruptedBegan);
+    assert_eq!(book.published_at(&state), Some(published + 1));
+    assert_eq!(book.failed_at(&state), Some(failed));
+    let busy = Some(CaptureErrorKind::Busy);
+    assert_eq!(looks(&mut receivers), [busy, busy]);
+    let second = a_frame_looked_at(&rig, &mut receivers);
+    assert_ne!(first, second);
+    rig.finish(camera);
+}
+
+/// A malformed ring found at the interruption loses the child: the loss
+/// alone is published, and the state does not reach the policy.
+#[test]
+fn a_malformed_ring_at_an_interruption_is_a_loss_not_busy() {
+    let rig = Rig::new();
+    let (camera, mut receivers) = open_two(&rig);
+    a_frame_looked_at(&rig, &mut receivers);
+    let book = rig.backend.book();
+    let failed = book.counts_now().1;
+    let child = rig.backend.child(0);
+    // A time before the last frame's, with no signal.
+    let earlier = CaptureTime::from_duration(Duration::from_secs(1));
+    write_frame(&child, 0, earlier, false);
+    child.states().unwrap().report(ChildState::InterruptedBegan);
+    book.wait_count(&Call::Lost(CaptureErrorKind::Other), 1);
+    until_failed(&rig, failed + 1);
+    let other = Some(CaptureErrorKind::Other);
+    assert_eq!(looks(&mut receivers), [other, other]);
+    assert!(
+        !book
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::State(_)))
+    );
+    assert_eq!(book.counts_now().1, failed + 1);
+    assert_eq!(child.process.wait_code(), FAKE_TERMINATED);
+    rig.finish(camera);
+}
+
+/// Only an interruption's beginning is published. An `InterruptedBegan`
+/// reported last shows, by the errors out at its `state`, that none of the
+/// others put one out.
+#[test]
+fn other_states_publish_nothing() {
+    let rig = Rig::new();
+    let (camera, mut receivers) = open_two(&rig);
+    a_frame_looked_at(&rig, &mut receivers);
+    let book = rig.backend.book();
+    let failed = book.counts_now().1;
+    let others = [
+        ChildState::DeliveringStalled,
+        ChildState::InterruptedEnded,
+        ChildState::Disconnected,
+        ChildState::RuntimeError,
+    ];
+    let states = rig.backend.child(0).states().unwrap();
+    for what in others.into_iter().chain([ChildState::InterruptedBegan]) {
+        states.report(what);
+    }
+    book.wait_count(&Call::State(ChildState::InterruptedBegan), 1);
+    for what in others {
+        assert_eq!(book.failed_at(&Call::State(what)), Some(failed), "{what:?}");
+    }
+    assert_eq!(
+        book.failed_at(&Call::State(ChildState::InterruptedBegan)),
+        Some(failed)
+    );
+    rig.finish(camera);
+}
+
+/// A child that reports a state before it says `Opened` (no stream yet).
+fn state_during_the_open_wait(rig: &Rig, n: usize) {
+    let child = rig.backend.child(n);
+    child.system.wait_opens(1);
+    child.host.wait_waits(1);
+    child.states().unwrap().report(ChildState::InterruptedBegan);
+    rig.backend
+        .book()
+        .wait_count(&Call::State(ChildState::InterruptedBegan), 1);
+    assert_eq!(
+        child.send(&Record::Opened { size: size() }),
+        crate::process::seams::Put::Done
+    );
+}
+
+/// While the host waits for `Opened` there is no stream to interrupt: the
+/// state reaches the policy and nothing is published, at the first open
+/// and at a reopen's.
+#[test]
+fn a_state_before_opened_publishes_nothing() {
+    // The first open.
+    let rig = Rig::new();
+    rig.backend.script([Script::NeverOpens]);
+    thread::scope(|scope| {
+        let opening = scope.spawn(|| open_two(&rig));
+        state_during_the_open_wait(&rig, 0);
+        let (camera, mut receivers) = opening.join().unwrap();
+        let timeout = Some(CaptureErrorKind::Timeout);
+        assert_eq!(looks(&mut receivers), [timeout, timeout]);
+        assert_eq!(rig.backend.book().counts_now().1, 0);
+        rig.finish(camera);
+    });
+    // A reopen's.
+    let rig = Rig::new();
+    rig.backend.script([Script::Opens, Script::NeverOpens]);
+    let (camera, mut receivers) = open_two(&rig);
+    let book = rig.backend.book();
+    rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
+    state_during_the_open_wait(&rig, 1);
+    book.wait_count(&Call::Answered(Answer::Opened), 1);
+    let acted = book.failed_at(&Call::Acted).unwrap();
+    assert_eq!(
+        book.failed_at(&Call::State(ChildState::InterruptedBegan)),
+        Some(acted)
+    );
+    assert_eq!(book.counts_now().1, acted);
+    let timeout = Some(CaptureErrorKind::Timeout);
+    assert_eq!(looks(&mut receivers), [timeout, timeout]);
+    rig.finish(camera);
+}
+
 /// 40 log records and a state record arrive at once: one wake is given,
 /// the first 32 are taken, and the rest are taken on the next turn with
 /// no further wake (a reader that waits again between them is given a
@@ -1054,6 +1293,284 @@ fn an_end_just_after_a_reopens_child_opened_is_ended_by_itself() {
     assert_eq!(ended(&mut *ending, start), How::ByItself);
     assert_eq!(rig.backend.child(1).process.terminated(), 0);
     rig.backend.join_children();
+}
+
+/// An end whose ask (its sender's drop) has ended the child before the
+/// reader thread is poked: the reader sees the channel's end while the
+/// camera closes, which is the end that was asked, not a loss. The reader
+/// is held at its first wait while the end's first half runs and the child
+/// exits; it then wakes on the channel's end alone.
+#[test]
+fn an_end_whose_childs_exit_is_seen_before_the_poke_is_ended_by_itself() {
+    let rig = Rig::new();
+    let (entered, held) = std::sync::mpsc::channel();
+    let (go, release) = std::sync::mpsc::channel::<()>();
+    let mut once = true;
+    rig.backend.on_next_wake_entry(Box::new(move || {
+        if once && thread::current().name() == Some("garim-capture-ring") {
+            once = false;
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    }));
+    let (camera, _receivers) = rig.open();
+    let shared = Arc::clone(&camera.shared);
+    held.recv().unwrap();
+    let book = rig.backend.book();
+    let failed = book.counts_now().1;
+    // The end's first half, without its poke: the child ends by itself.
+    drop(shared.close());
+    rig.backend.child(0).process.wait_code();
+    go.send(()).unwrap();
+    wait_finished(&shared);
+    assert_eq!(book.counts_now().1, failed, "an error was published");
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
+    assert_eq!(ended(&mut *ending, start), How::ByItself);
+    assert_eq!(rig.backend.child(0).process.terminated(), 0);
+    assert!(
+        !book
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Lost(_)))
+    );
+    rig.backend.join_children();
+}
+
+/// The reader thread held at its first read of the clock after `arm`:
+/// `held` hears when it is there, and it goes on when `go` is sent (or
+/// dropped).
+struct HeldRead {
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    held: std::sync::mpsc::Receiver<()>,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+impl HeldRead {
+    fn on(rig: &Rig) -> HeldRead {
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered, held) = std::sync::mpsc::channel();
+        let (go, release) = std::sync::mpsc::channel::<()>();
+        let (release, armed_here) = (Mutex::new(release), Arc::clone(&armed));
+        rig.clock.tick_on_read(Arc::new(move || {
+            let on_the_reader = thread::current().name() == Some("garim-capture-ring");
+            if on_the_reader && armed_here.swap(false, Ordering::SeqCst) {
+                let _ = entered.send(());
+                let _ = release
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .recv();
+            }
+        }));
+        HeldRead { armed, held, go }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn wait_held(&self) {
+        spin_until("the reader held at its clock read", || {
+            self.held.try_recv().is_ok()
+        });
+    }
+
+    fn release(&self) {
+        self.go.send(()).unwrap();
+    }
+}
+
+/// Counts the reader thread's entries into the next child's waits.
+fn reader_waits(rig: &Rig) -> Arc<AtomicU64> {
+    let entered = Arc::new(AtomicU64::new(0));
+    let counting = Arc::clone(&entered);
+    rig.backend.on_next_wake_entry(Box::new(move || {
+        if thread::current().name() == Some("garim-capture-ring") {
+            counting.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    entered
+}
+
+/// Yields until `done`; a wait that outlasts a generous count of yields
+/// fails the test with `what` instead of hanging it.
+fn spin_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..50_000_000_u64 {
+        if done() {
+            return;
+        }
+        thread::yield_now();
+    }
+    panic!("waited too long for {what}");
+}
+
+fn until_at_least(count: &AtomicU64, n: u64) {
+    spin_until("the reader's waits", || count.load(Ordering::SeqCst) >= n);
+}
+
+/// Writes child 0's `n`-th frame (the ones before it again, as a fresh
+/// writer must) with the frame signal on each publication: the ring
+/// signals only the first publication since the host last looked.
+fn signal_frame(rig: &Rig, n: u64) {
+    let child = rig.backend.child(0);
+    let words = child.region.words();
+    let mut writer = Writer::new(words, size(), start_value(words).unwrap()).unwrap();
+    let picture = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let frame = picture.frame(garim_core::CaptureGeneration::next(), 0, rig.clock.now());
+    let mut signal = child.notify.clone();
+    for _ in 0..n {
+        assert!(writer.publish(&frame, 1, || signal.frame()));
+    }
+}
+
+/// Writes the `n`-th frame once the reader thread waits (its `n`-th
+/// wait), the reader held at the clock read of its look at the ring.
+fn hold_the_reader_before_a_hand_over(rig: &Rig, held: &HeldRead, waits: &AtomicU64, n: u64) {
+    until_at_least(waits, n);
+    held.arm();
+    signal_frame(rig, n);
+    held.wait_held();
+}
+
+/// Waits until the publisher has handed over `count` frames.
+fn until_published(rig: &Rig, count: u64) {
+    let book = rig.backend.book();
+    spin_until("the publisher's hand-overs", || {
+        book.counts_now().0 >= count
+    });
+}
+
+/// What a receiver is told now; a frame there fails the test.
+fn told_now(receivers: &mut [FrameReceiver]) -> CaptureErrorKind {
+    kind(receivers[0].next_frame(Duration::ZERO).unwrap_err())
+}
+
+/// A frame the reader hands over after `end` returned (it was inside its
+/// look at the ring as the end came) is never handed out: the end closed
+/// the receivers' mailboxes itself. The reader's turns run on a thread of
+/// the test's, which keeps the reader (and its publisher, whose drop would
+/// close the mailboxes too) until the test has looked.
+#[test]
+fn no_frame_is_handed_out_after_end_returned() {
+    let rig = Rig::new();
+    let waits = reader_waits(&rig);
+    let held = HeldRead::on(&rig);
+    let (camera, mut reader, mut receivers) = rig
+        .capture
+        .open_unstarted(&FakeSystem::device(), request(WhenGone::NotFound))
+        .unwrap();
+    let book = rig.backend.book();
+    let turns = thread::Builder::new()
+        .name(String::from("garim-capture-ring"))
+        .spawn(move || {
+            for _ in 0..100_000 {
+                if book.counts_now().0 != 0 {
+                    return reader;
+                }
+                reader.turn();
+            }
+            panic!("waited too long for the reader's first hand-over");
+        })
+        .unwrap();
+    hold_the_reader_before_a_hand_over(&rig, &held, &waits, 1);
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
+    held.release();
+    let reader = turns.join().unwrap();
+    assert_eq!(told_now(&mut receivers), CaptureErrorKind::Other);
+    drop(reader);
+    finish_ending(&rig, &mut *ending, start);
+}
+
+/// A frame waiting in a mailbox as the camera is dropped (the reader held
+/// inside its turn) is not handed out after the drop, nor the frame the
+/// reader hands over late.
+#[test]
+fn a_dropped_cameras_receivers_get_no_frame_after_the_drop() {
+    let rig = Rig::new();
+    let waits = reader_waits(&rig);
+    let held = HeldRead::on(&rig);
+    let (camera, mut receivers) = rig.open();
+    let shared = Arc::clone(&camera.shared);
+    until_at_least(&waits, 1);
+    signal_frame(&rig, 1);
+    until_published(&rig, 1);
+    hold_the_reader_before_a_hand_over(&rig, &held, &waits, 2);
+    drop(camera);
+    assert_eq!(told_now(&mut receivers), CaptureErrorKind::Other);
+    held.release();
+    until_published(&rig, 2);
+    assert_eq!(told_now(&mut receivers), CaptureErrorKind::Other);
+    wait_finished(&shared);
+    rig.backend.join_children();
+}
+
+/// A frame that waits in a mailbox as the end comes is not handed out
+/// after the end returned, while the reader is still inside its turn and
+/// after its late hand-over.
+#[test]
+fn a_frame_waiting_at_the_end_is_not_handed_out() {
+    let rig = Rig::new();
+    let waits = reader_waits(&rig);
+    let held = HeldRead::on(&rig);
+    let (camera, mut receivers) = rig.open();
+    until_at_least(&waits, 1);
+    signal_frame(&rig, 1);
+    until_published(&rig, 1);
+    hold_the_reader_before_a_hand_over(&rig, &held, &waits, 2);
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
+    assert_eq!(told_now(&mut receivers), CaptureErrorKind::Other);
+    held.release();
+    until_published(&rig, 2);
+    assert_eq!(told_now(&mut receivers), CaptureErrorKind::Other);
+    finish_ending(&rig, &mut *ending, start);
+}
+
+/// A receiver blocked in a long wait as the end comes is woken by the end
+/// itself with `capture(Other)`, not left to its timeout nor to the
+/// reader's later drop of its publisher. The tests here
+/// cannot see the mailbox's waiter count, so the receiver's thread signals
+/// just before its call and the test yields a while after; the join is
+/// bounded, so a missing wake fails the test instead of hanging it.
+#[test]
+fn a_receiver_blocked_at_the_end_returns_other_at_once() {
+    let rig = Rig::new();
+    // The reader is held at its first wait until the join, so its
+    // publisher, whose drop would wake the receiver too, outlives it.
+    let (entered, held) = std::sync::mpsc::channel();
+    let (go, release) = std::sync::mpsc::channel::<()>();
+    let mut once = true;
+    rig.backend.on_next_wake_entry(Box::new(move || {
+        if once && thread::current().name() == Some("garim-capture-ring") {
+            once = false;
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    }));
+    let (camera, mut receivers) = rig.open();
+    spin_until("the reader held at its first wait", || {
+        held.try_recv().is_ok()
+    });
+    let mut receiver = receivers.remove(0);
+    let (calling, called) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let _ = calling.send(());
+        receiver
+            .next_frame(Duration::from_secs(86_400))
+            .map(|_| ())
+            .map_err(kind)
+    });
+    spin_until("the receiver's call", || called.try_recv().is_ok());
+    for _ in 0..100_000 {
+        thread::yield_now();
+    }
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
+    spin_until("the receiver's wake", || waiter.is_finished());
+    assert_eq!(waiter.join().unwrap(), Err(CaptureErrorKind::Other));
+    go.send(()).unwrap();
+    finish_ending(&rig, &mut *ending, start);
 }
 
 /// The places of a reopen the fakes can hold that `an_end_at_each_step…`

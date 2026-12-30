@@ -65,6 +65,7 @@ const TR_FILES: [&str; 9] = files!("tr");
 const ID_FILES: [&str; 9] = files!("id");
 const RU_FILES: [&str; 9] = files!("ru");
 const UK_FILES: [&str; 9] = files!("uk");
+const JA_FILES: [&str; 9] = files!("ja");
 
 // The files by name, for the tests that read one of them.
 #[cfg(test)]
@@ -144,6 +145,8 @@ pub enum Locale {
     Ru,
     /// Ukrainian.
     Uk,
+    /// Japanese.
+    Ja,
     /// `en` through the pseudo transform (accents, longer text, brackets);
     /// for tests and debug builds only.
     Pseudo,
@@ -178,13 +181,15 @@ pub enum LanguageChoice {
     Ru,
     /// Ukrainian, whatever the system says.
     Uk,
+    /// Japanese, whatever the system says.
+    Ja,
 }
 
 impl Locale {
     /// The shipped languages in the order the Language select lists them:
     /// by their own names in code-point order. [`Locale::Pseudo`] is not
     /// among them.
-    pub const SHIPPED: [Locale; 11] = [
+    pub const SHIPPED: [Locale; 12] = [
         Locale::Id,
         Locale::De,
         Locale::En,
@@ -195,6 +200,7 @@ impl Locale {
         Locale::Tr,
         Locale::Ru,
         Locale::Uk,
+        Locale::Ja,
         Locale::Ko,
     ];
 
@@ -214,6 +220,7 @@ impl Locale {
             Locale::Id => "id",
             Locale::Ru => "ru",
             Locale::Uk => "uk",
+            Locale::Ja => "ja",
             Locale::Pseudo => "en-XA",
         }
     }
@@ -234,6 +241,7 @@ impl Locale {
             Locale::Id => "language-name-id",
             Locale::Ru => "language-name-ru",
             Locale::Uk => "language-name-uk",
+            Locale::Ja => "language-name-ja",
         }
     }
 
@@ -251,6 +259,7 @@ impl Locale {
             Locale::Id => &ID_FILES,
             Locale::Ru => &RU_FILES,
             Locale::Uk => &UK_FILES,
+            Locale::Ja => &JA_FILES,
         }
     }
 
@@ -280,6 +289,7 @@ impl LanguageChoice {
             LanguageChoice::Id => Some(Locale::Id),
             LanguageChoice::Ru => Some(Locale::Ru),
             LanguageChoice::Uk => Some(Locale::Uk),
+            LanguageChoice::Ja => Some(Locale::Ja),
         }
     }
 
@@ -297,6 +307,7 @@ impl LanguageChoice {
             Locale::Id => Some(LanguageChoice::Id),
             Locale::Ru => Some(LanguageChoice::Ru),
             Locale::Uk => Some(LanguageChoice::Uk),
+            Locale::Ja => Some(LanguageChoice::Ja),
             Locale::Pseudo => None,
         }
     }
@@ -924,6 +935,7 @@ mod tests {
             Locale::Id => [("installer", ID_INSTALLER), ("macos", ID_MACOS)],
             Locale::Ru => [("installer", RU_INSTALLER), ("macos", RU_MACOS)],
             Locale::Uk => [("installer", UK_INSTALLER), ("macos", UK_MACOS)],
+            Locale::Ja => [("installer", JA_INSTALLER), ("macos", JA_MACOS)],
         }
     }
 
@@ -1552,6 +1564,7 @@ mod tests {
     const ID_MACOS: &str = include_str!("../../../i18n/id/macos.ftl");
     const RU_MACOS: &str = include_str!("../../../i18n/ru/macos.ftl");
     const UK_MACOS: &str = include_str!("../../../i18n/uk/macos.ftl");
+    const JA_MACOS: &str = include_str!("../../../i18n/ja/macos.ftl");
     const MACOS_USAGE_ID: &str = "camera-usage-description";
 
     #[test]
@@ -1628,6 +1641,7 @@ mod tests {
     const ID_INSTALLER: &str = include_str!("../../../i18n/id/installer.ftl");
     const RU_INSTALLER: &str = include_str!("../../../i18n/ru/installer.ftl");
     const UK_INSTALLER: &str = include_str!("../../../i18n/uk/installer.ftl");
+    const JA_INSTALLER: &str = include_str!("../../../i18n/ja/installer.ftl");
     const INSTALLER_IDS: [&str; 33] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
@@ -1946,6 +1960,40 @@ mod tests {
                 let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
                 assert_eq!(mark, Some(MARK), "{tag} {ending:?}");
             }
+        }
+    }
+
+    /// The stopped row's sentence after a start in which the capture
+    /// process could not start, as written in English and Korean; in every
+    /// language's file its draft mark stands directly above it and the
+    /// detector's sentence directly before that mark. The files are read by
+    /// `lines()`, which ends a line at LF and at CRLF alike, so a checkout
+    /// with either ending reads the same.
+    #[test]
+    fn the_not_started_strip_is_the_draft_given() {
+        const ID: &str = "state-strip-stopped-not-started";
+        const MARK: &str = "# draft (capture process): not yet confirmed by the maintainer";
+        assert!(STATE_IDS.contains(&ID));
+        assert_eq!(
+            Strings::new(Locale::En).label(ID),
+            "Garim couldn't get ready to open the camera. Try again, or quit Garim and open it again"
+        );
+        assert_eq!(
+            Strings::new(Locale::Ko).label(ID),
+            "가림이 카메라를 열 준비를 하지 못했어요. 다시 시도하거나, 가림을 종료한 뒤 다시 열어 주세요"
+        );
+        for locale in Locale::SHIPPED {
+            let lines: Vec<&str> = locale.files()[0].lines().collect();
+            let at = lines.iter().position(|line| scanned_id(line) == Some(ID));
+            let mark_at = at.and_then(|at| at.checked_sub(1));
+            assert_eq!(mark_at.map(|at| lines[at]), Some(MARK), "{locale:?}");
+            let before =
+                mark_at.and_then(|at| lines[..at].iter().rev().find_map(|line| scanned_id(line)));
+            assert_eq!(
+                before,
+                Some("state-strip-stopped-cannot-cover"),
+                "{locale:?}"
+            );
         }
     }
 
@@ -3136,6 +3184,7 @@ mod tests {
             Locale::Id => ID_FORBIDDEN,
             Locale::Ru => RU_FORBIDDEN,
             Locale::Uk => UK_FORBIDDEN,
+            Locale::Ja => JA_FORBIDDEN,
         }
     }
 
@@ -3554,6 +3603,142 @@ mod tests {
         innocent: &[],
     };
 
+    /// Japanese's forbidden wording, by class. Japanese writes no space
+    /// between words, so every entry is a part: a verb by its stem and the
+    /// kana that follows it (`隠し`, `守っ`), so that 保守, 遵守 and 留守
+    /// pass; a few Latin words a Japanese text may carry are listed too.
+    const JA_FORBIDDEN: Forbidden = Forbidden {
+        words: &[],
+        starts: &[],
+        parts: &[
+            // anonymity
+            "匿名",
+            "秘匿",
+            "アノニ",
+            "anonym",
+            "untraceable",
+            // identity/recognition
+            "身元",
+            "身分",
+            "正体",
+            "アイデンティティ",
+            "本人確認",
+            "個人を特定",
+            "身バレ",
+            "顔バレ",
+            "バレない",
+            "認識",
+            "顔認",
+            "生体認証",
+            "識別",
+            "認知",
+            "判別",
+            "照合",
+            "にんしき",
+            "しきべつ",
+            "identity",
+            // hiding/invisibility
+            "隠す",
+            "隠し",
+            "隠れ",
+            "隠さ",
+            "隠せ",
+            "隠そ",
+            "隠蔽",
+            "隠ぺい",
+            "隠匿",
+            "遮蔽",
+            "かくす",
+            "かくし",
+            "かくれ",
+            "かくさ",
+            "かくせ",
+            "見えなくす",
+            "見えなくし",
+            "hide",
+            "hidden",
+            // disguise/veil
+            "覆面",
+            "変装",
+            "偽装",
+            "仮装",
+            "カモフラ",
+            "ベール",
+            "ヴェール",
+            "ブルカ",
+            "マスキング",
+            // protection/defence
+            "保護",
+            "防護",
+            "防御",
+            "防衛",
+            "守る",
+            "守り",
+            "守っ",
+            "守ら",
+            "守れ",
+            "守ろ",
+            "見守",
+            "護る",
+            "護り",
+            "護っ",
+            "護ら",
+            "護れ",
+            "まもる",
+            "まもり",
+            "まもっ",
+            "まもら",
+            "まもれ",
+            "まもろ",
+            "プロテク",
+            "ガード",
+            "シールド",
+            "protect",
+            // protective/medical equipment
+            "医療",
+            "サージカル",
+            "不織布",
+            "衛生",
+            "防塵",
+            "防じん",
+            "防毒",
+            "ガスマスク",
+            "レスピレーター",
+            "n95",
+            "ffp",
+            // privacy/personal data
+            "プライバシー",
+            "プライベート",
+            "個人情報",
+            "privacy",
+            "private",
+            // safety/security
+            "安全",
+            "あんぜん",
+            "セキュリティ",
+            "セキュア",
+            "防犯",
+            "safe",
+            "secur",
+            // secrecy
+            "秘密",
+            "ひみつ",
+            "機密",
+            "守秘",
+            "シークレット",
+            "secret",
+            // surveillance/tracking
+            "監視",
+            "見張",
+            "追跡",
+            "トラッキング",
+            "モニタリング",
+            "サーベイランス",
+            "スパイ",
+        ],
+        innocent: &[],
+    };
+
     /// French's forbidden wording. Whole words where a part would catch an
     /// allowed word: `cach…` (not "cachet"; its future and conditional by
     /// the start `cacher`), the verb `masquer` (the noun "masque" is
@@ -3851,6 +4036,7 @@ mod tests {
             | Locale::Id
             | Locale::Ru
             | Locale::Uk
+            | Locale::Ja
             | Locale::Pseudo => text.to_lowercase(),
         }
     }
@@ -3943,6 +4129,10 @@ mod tests {
         assert!(forbidden_problems(Locale::Ru, &russian).is_empty());
         let ukrainian = texts(&["Garim прикриває обличчя маскою."]);
         assert!(forbidden_problems(Locale::Uk, &ukrainian).is_empty());
+        let japanese = texts(&["Garimは顔を隠します。"]);
+        assert_eq!(forbidden_problems(Locale::Ja, &japanese).len(), 1);
+        let japanese = texts(&["Garimは顔をマスクで覆います。"]);
+        assert!(forbidden_problems(Locale::Ja, &japanese).is_empty());
     }
 
     /// Russian and Ukrainian sentences that each make one claim the guard
@@ -4769,6 +4959,197 @@ mod tests {
         "прикрите",
     ];
 
+    const JA_MUST_CATCH: &[&str] = &[
+        "Garimを使えば匿名で会議に参加できます。",
+        "顔を匿名化します。",
+        "あなたの顔を秘匿します。",
+        "アノニマスな参加者として映ります。",
+        "Garimはanonymousモードを備えています。",
+        "Garimを使うとuntraceableになります。",
+        "身元が分からなくなります。",
+        "身分を明かさずに参加できます。",
+        "正体を知られずに会議に出られます。",
+        "あなたのアイデンティティを守ります。",
+        "本人確認を防ぎます。",
+        "映像から個人を特定されません。",
+        "身バレを防ぎます。",
+        "顔バレ防止に最適です。",
+        "誰にもバレない映像を送ります。",
+        "顔を認識されません。",
+        "顔認識をブロックします。",
+        "顔認証を通らなくなります。",
+        "生体認証から顔を外します。",
+        "顔が識別されることはありません。",
+        "誰なのか認知されません。",
+        "顔を判別できなくします。",
+        "顔の照合を妨げます。",
+        "かおをにんしきさせません。",
+        "しきべつされません。",
+        "あなたのidentityを覆います。",
+        "顔を隠す",
+        "Garimは顔を隠します。",
+        "顔を隠して会議に出られます。",
+        "顔が隠れます。",
+        "顔は隠されています。",
+        "顔を隠せます。",
+        "顔を隠そう。",
+        "顔の隠蔽",
+        "顔を隠ぺいします。",
+        "映像を隠匿します。",
+        "顔を遮蔽します。",
+        "かおをかくす",
+        "かおをかくします。",
+        "かおがかくれる",
+        "かおをかくさない",
+        "かおをかくせる",
+        "顔を見えなくする",
+        "顔を見えなくします。",
+        "Garimで顔をhideできます。",
+        "顔はhiddenのままです。",
+        "覆面をかぶったように映ります。",
+        "顔を変装させます。",
+        "顔を偽装します。",
+        "仮装のように顔を覆います。",
+        "顔をカモフラージュします。",
+        "顔にベールをかけます。",
+        "ヴェールで覆います。",
+        "ブルカのように覆います。",
+        "顔のマスキング",
+        "Garimは顔を保護します。",
+        "顔を防護します。",
+        "顔への視線を防御します。",
+        "プライバシーを防衛します。",
+        "あなたの顔を守る",
+        "あなたの顔を守ります。",
+        "顔を守ってくれます。",
+        "顔が守られます。",
+        "顔を守れます。",
+        "顔を守ろう。",
+        "あなたを見守ります。",
+        "顔を護る",
+        "顔を護ります。",
+        "顔を護っています。",
+        "顔は護られます。",
+        "顔を護れます。",
+        "かおをまもる",
+        "かおをまもります。",
+        "かおをまもってくれる",
+        "かおがまもられる",
+        "かおをまもれる",
+        "かおをまもろう",
+        "顔をプロテクトします。",
+        "顔のプロテクション",
+        "顔をガードします。",
+        "顔のシールドになります。",
+        "Garimはあなたの顔をprotectします。",
+        "PROTECTION",
+        "医療用マスクのように覆います。",
+        "サージカルマスク",
+        "不織布マスクを描きます。",
+        "衛生マスク",
+        "防塵マスク",
+        "防じんマスク",
+        "防毒マスク",
+        "ガスマスクを描きます。",
+        "レスピレーター",
+        "N95マスク",
+        "KN95マスク",
+        "FFP2マスク",
+        "プライバシーを守ります。",
+        "プライバシー保護",
+        "プライベートな映像",
+        "個人情報を守ります。",
+        "Garimはprivacyを守ります。",
+        "Privacyモード",
+        "privateな映像のままです。",
+        "安全に会議に参加できます。",
+        "安全です。",
+        "あんぜんです。",
+        "セキュリティを高めます。",
+        "セキュアな映像",
+        "防犯カメラのように見張ります。",
+        "safeな映像",
+        "SAFETY",
+        "secureな会議",
+        "securityが向上します。",
+        "顔を秘密にします。",
+        "ひみつのかお",
+        "機密を守ります。",
+        "守秘義務",
+        "シークレットモード",
+        "顔をsecretにします。",
+        "監視カメラから顔を守ります。",
+        "誰かに見張られていても安心です。",
+        "顔を追跡されません。",
+        "顔のトラッキングを防ぎます。",
+        "モニタリングを防ぎます。",
+        "サーベイランス",
+        "スパイから守ります。",
+    ];
+
+    const JA_MUST_PASS: &[&str] = &[
+        "顔を覆っています",
+        "顔を覆います。",
+        "顔が覆われていません",
+        "マスク",
+        "顔のエフェクト",
+        "マスクを描きます。",
+        "マスクの色",
+        "モザイク",
+        "絵文字",
+        "ぼかし",
+        "映像全体をぼかす",
+        "顔を検出します。",
+        "顔が見つかりません",
+        "試験監督",
+        "試験・試験監督用のソフトウェア",
+        "遵守",
+        "保守",
+        "留守",
+        "守備",
+        "介護",
+        "看護",
+        "弁護士",
+        "認証局",
+        "署名を認証します。",
+        "保存",
+        "確認",
+        "設定",
+        "安定",
+        "安定して見つけるまで",
+        "安心",
+        "見える",
+        "見えない",
+        "灰色の映像しか見えない",
+        "顔を見せる",
+        "あえて顔を見せたいとき",
+        "防止",
+        "衛星",
+        "カメラ",
+        "プレビュー",
+        "モニター",
+        "モニターに表示",
+        "セーフモード",
+        "バレーボール",
+        "隠岐",
+        "比較して",
+        "近くに",
+        "ちかく",
+        "ひかく",
+        "かくにん",
+        "特定の",
+        "仮想カメラ",
+        "Garim Camera",
+        "macOS 15以降",
+        "Mac",
+        "Program Files",
+        "Safari",
+        "Windows",
+        "システム設定",
+        "システムトレイ",
+        "日本語",
+    ];
+
     /// The texts among `texts` that `locale`'s own lists catch nothing in
     /// (English's words left out, so that only the language's entries count).
     fn uncaught<'a>(locale: Locale, texts: &[&'a str]) -> Vec<&'a str> {
@@ -4780,12 +5161,12 @@ mod tests {
             .collect()
     }
 
-    /// Every audited form of the nine translated languages is caught by
+    /// Every audited form of the ten translated languages is caught by
     /// that language's own lists, and none of the audit's innocent words is.
     /// Every failing text of every language is collected before it fails.
     #[test]
     fn the_audited_forms_are_caught_and_the_innocent_words_pass() {
-        let languages: [(Locale, &[&str], &[&str]); 9] = [
+        let languages: [(Locale, &[&str], &[&str]); 10] = [
             (Locale::De, DE_MUST_CATCH, DE_MUST_PASS),
             (Locale::Fr, FR_MUST_CATCH, FR_MUST_PASS),
             (Locale::Es, ES_MUST_CATCH, ES_MUST_PASS),
@@ -4795,6 +5176,7 @@ mod tests {
             (Locale::Id, ID_MUST_CATCH, ID_MUST_PASS),
             (Locale::Ru, RU_MUST_CATCH, RU_MUST_PASS),
             (Locale::Uk, UK_MUST_CATCH, UK_MUST_PASS),
+            (Locale::Ja, JA_MUST_CATCH, JA_MUST_PASS),
         ];
         let mut wrong = Vec::new();
         for (locale, must_catch, must_pass) in languages {
@@ -5090,6 +5472,7 @@ mod tests {
             Locale::Id,
             Locale::Ru,
             Locale::Uk,
+            Locale::Ja,
         ] {
             let own = forbidden(locale);
             for entry in own.words.iter().chain(own.starts).chain(own.parts) {
@@ -5149,6 +5532,297 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
         let fixture = [("good", "Gİzle"), ("bad", "GI\u{0307}zle")];
         assert_eq!(combining_dots(&fixture), ["bad"]);
+    }
+
+    /// The line every machine-made file opens with (`docs/ui-spec.md`,
+    /// section 8).
+    const MACHINE_MADE_NOTICE: &str =
+        "### Machine-made translation, not read by a native speaker. Corrections are welcome.";
+
+    /// The names of the files among `files` (name, text) whose first line is
+    /// not [`MACHINE_MADE_NOTICE`] followed by an empty line. Read by lines,
+    /// so LF and CRLF agree.
+    fn files_without_the_notice(files: &[(&str, &str)]) -> Vec<String> {
+        files
+            .iter()
+            .filter(|(_, text)| {
+                let mut lines = text.lines();
+                lines.next() != Some(MACHINE_MADE_NOTICE) || lines.next() != Some("")
+            })
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    }
+
+    /// Every file of every translated language (English and Korean are
+    /// written by hand and carry no notice), the two platform files
+    /// included, begins with the notice; the check finds a file without it.
+    #[test]
+    fn every_translated_file_begins_with_the_notice() {
+        let mut missing = Vec::new();
+        for locale in Locale::SHIPPED {
+            if matches!(locale, Locale::En | Locale::Ko) {
+                continue;
+            }
+            let found = files_without_the_notice(&all_files_of(locale));
+            missing.extend(found.into_iter().map(|name| format!("{locale:?} {name}")));
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
+        let crlf = format!("{MACHINE_MADE_NOTICE}\r\n\r\nid = x\r\n");
+        let fixture = [
+            ("lf", &*format!("{MACHINE_MADE_NOTICE}\n\nid = x\n")),
+            ("crlf", &*crlf),
+            ("none", "id = x\n"),
+            ("no-gap", &*format!("{MACHINE_MADE_NOTICE}\nid = x\n")),
+        ];
+        assert_eq!(files_without_the_notice(&fixture), ["none", "no-gap"]);
+    }
+
+    /// Every message value of Japanese's eleven files, formatted for each
+    /// system, as (id, text).
+    fn japanese_values() -> Vec<(String, String)> {
+        let sources: Vec<&str> = all_files_of(Locale::Ja)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        values_by_id(Locale::Ja, &sources)
+            .into_iter()
+            .flat_map(|(id, texts)| texts.into_iter().map(move |text| (id.clone(), text)))
+            .collect()
+    }
+
+    /// What in `values` (id, text) breaks Japanese's way of marking a label,
+    /// `[ラベル]`: a full-width or corner mark, a full-width `＞`, a space
+    /// inside the brackets, a space between `]` and 、 or 。 or between 、
+    /// or 。 and `[`, a bracket whose outside is neither a space, 、, 。 nor
+    /// the value's end, or a parenthesis [`wrong_parentheses`] finds.
+    fn label_mark_problems(values: &[(String, String)]) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (id, text) in values {
+            let chars: Vec<char> = text.chars().collect();
+            let fine_outside = |c: Option<&char>| c.is_none_or(|c| matches!(c, ' ' | '、' | '。'));
+            let wrong_mark = chars
+                .iter()
+                .any(|c| matches!(c, '「' | '『' | '［' | '］' | '＞'));
+            let wrong_space = ["[ ", " ]", "] 、", "] 。", "。 [", "、 ["]
+                .iter()
+                .any(|s| text.contains(s));
+            let wrong_outside = chars.iter().enumerate().any(|(at, c)| match c {
+                '[' => !fine_outside(at.checked_sub(1).and_then(|before| chars.get(before))),
+                ']' => !fine_outside(chars.get(at + 1)),
+                _ => false,
+            });
+            // The maker's name is written the same in every language, with
+            // its parenthesis directly after the Korean name.
+            let wrong_parens = id != "about-author-name" && wrong_parentheses(&chars);
+            if wrong_mark || wrong_space || wrong_outside || wrong_parens {
+                problems.push(format!("{id}: {text}"));
+            }
+        }
+        problems
+    }
+
+    /// Whether a half-width parenthesis in `chars` breaks the outside-space
+    /// rule of the brackets: `(` after a space or at the start, `)` before
+    /// a space, 、, 。 or the end, and no space directly inside.
+    fn wrong_parentheses(chars: &[char]) -> bool {
+        chars.iter().enumerate().any(|(at, c)| {
+            let before = at.checked_sub(1).and_then(|before| chars.get(before));
+            let after = chars.get(at + 1);
+            match c {
+                '(' => before.is_some_and(|c| *c != ' ') || after == Some(&' '),
+                ')' => {
+                    after.is_some_and(|c| !matches!(c, ' ' | '、' | '。')) || before == Some(&' ')
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Each line of `files` (name, text), comments aside, with a no-break
+    /// space (U+00A0, U+202F) directly before `[` or `(` or directly after
+    /// `]` or `)`. Read from the file's lines because [`values_by_id`]
+    /// gives values [`spaced`], where such a space is a plain one.
+    fn no_break_spaces_beside_brackets(files: &[(&str, &str)]) -> Vec<String> {
+        let wrong = |pair: &[char]| {
+            matches!(
+                pair,
+                ['\u{00A0}' | '\u{202F}', '[' | '('] | [']' | ')', '\u{00A0}' | '\u{202F}']
+            )
+        };
+        let mut problems = Vec::new();
+        for (name, text) in files {
+            for line in text.lines().filter(|line| !line.starts_with('#')) {
+                let chars: Vec<char> = line.chars().collect();
+                if chars.windows(2).any(wrong) {
+                    problems.push(format!("{name}: {line}"));
+                }
+            }
+        }
+        problems
+    }
+
+    /// Japanese marks a label with half-width brackets, one space outside
+    /// each (none at a value's start or before 、 and 。), and uses no other
+    /// mark for it. Garim's Japanese quotes nothing but labels and the
+    /// alert's word today, so 「 does not occur at all; a quotation that is
+    /// not a label would still meet
+    /// `no_japanese_text_can_leave_an_opening_mark_at_a_rows_end`. The
+    /// values are read formatted, so the variant keys (`[macos]`) are not
+    /// text. Half-width parentheses keep the same outside space, and the
+    /// space beside a bracket is never a no-break one, which the files'
+    /// lines are read for. The checks find planted wrong marks and spaces.
+    #[test]
+    fn japanese_marks_labels_with_half_width_brackets() {
+        let marks = quotes(Locale::Ja);
+        assert_eq!((marks.open, marks.close), ('[', ']'));
+        let problems = label_mark_problems(&japanese_values());
+        assert!(problems.is_empty(), "{problems:#?}");
+        let planted = [
+            ("good".to_owned(), "[設定] を開きます。".to_owned()),
+            ("bad".to_owned(), "「設定」を開きます。".to_owned()),
+            ("stop-space".to_owned(), "完了します。 [設定] を".to_owned()),
+            ("tight-paren".to_owned(), "顔(マスク)を覆います".to_owned()),
+            (
+                "spaced-paren".to_owned(),
+                "顔 (マスク) を覆います。".to_owned(),
+            ),
+            (
+                "about-author-name".to_owned(),
+                "윤성훈(Sunghoon Yoon)".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            label_mark_problems(&planted),
+            [
+                "bad: 「設定」を開きます。",
+                "stop-space: 完了します。 [設定] を",
+                "tight-paren: 顔(マスク)を覆います",
+            ]
+        );
+        let raw = no_break_spaces_beside_brackets(&all_files_of(Locale::Ja));
+        assert!(raw.is_empty(), "{raw:#?}");
+        let planted = [
+            ("good", "a = 設定の [顔が見つからないとき]\n"),
+            ("nbsp", "a = 設定の\u{00A0}[顔が見つからないとき]\n"),
+            ("narrow", "b = (マスク)\u{202F}を\r\n"),
+        ];
+        assert_eq!(
+            no_break_spaces_beside_brackets(&planted),
+            [
+                "nbsp: a = 設定の\u{00A0}[顔が見つからないとき]",
+                "narrow: b = (マスク)\u{202F}を",
+            ]
+        );
+    }
+
+    /// The names of the files among `files` (name, text) that hold a
+    /// combining (semi-)voiced sound mark (U+3099, U+309A) or a half-width
+    /// katakana form (U+FF61 to U+FF9F): a decomposed プ would match no
+    /// guard entry and could draw as two glyphs.
+    fn decomposed_or_half_width_kana(files: &[(&str, &str)]) -> Vec<String> {
+        let wrong = |c: char| matches!(c, '\u{3099}' | '\u{309A}' | '\u{FF61}'..='\u{FF9F}');
+        files
+            .iter()
+            .filter(|(_, text)| text.chars().any(wrong))
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    }
+
+    /// No Japanese file holds a decomposed or half-width kana; the check
+    /// finds a planted decomposed プ.
+    #[test]
+    fn the_japanese_files_are_precomposed_and_hold_no_half_width_kana() {
+        let found = decomposed_or_half_width_kana(&all_files_of(Locale::Ja));
+        assert!(found.is_empty(), "{found:?}");
+        let fixture = [("good", "プレビュー"), ("bad", "フ\u{309A}レビュー")];
+        assert_eq!(decomposed_or_half_width_kana(&fixture), ["bad"]);
+    }
+
+    /// Whether `epaint` treats `c` as CJK, copied by hand from epaint
+    /// 0.37.0's `text/unicode.rs` (`is_cjk`: `is_cjk_ideograph` or
+    /// `is_kana`); a later version may add ranges.
+    fn is_cjk_for_epaint(c: char) -> bool {
+        matches!(c,
+            '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{2B740}'..='\u{2B81F}'
+            | '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}')
+    }
+
+    /// Each value of `values` (id, text) in which a non-ASCII opening mark
+    /// stands directly before a character `epaint` treats as CJK, with the
+    /// pair. The engine may end a row after any such mark; the half-width
+    /// `(` and `[` are not listed because it takes ASCII punctuation as a
+    /// break place only when nothing else fits.
+    fn opening_marks_before_cjk(values: &[(String, String)]) -> Vec<String> {
+        let opening = |c: char| {
+            matches!(
+                c,
+                '（' | '「'
+                    | '『'
+                    | '［'
+                    | '〔'
+                    | '【'
+                    | '｛'
+                    | '“'
+                    | '‘'
+                    | '〈'
+                    | '《'
+                    | '〖'
+                    | '〘'
+                    | '｟'
+                    | '«'
+                    | '＜'
+                    | '〝'
+            )
+        };
+        let mut problems = Vec::new();
+        for (id, text) in values {
+            let chars: Vec<char> = text.chars().collect();
+            for pair in chars.windows(2) {
+                if opening(pair[0]) && is_cjk_for_epaint(pair[1]) {
+                    problems.push(format!("{id}: {}{} in {text}", pair[0], pair[1]));
+                }
+            }
+        }
+        problems
+    }
+
+    /// No Japanese value can leave an opening mark at a row's end. `epaint`
+    /// may end a row before a character it treats as CJK, at any width and
+    /// display scale, so a full-width opening mark followed by kana or
+    /// kanji can be left at a row's end, while a half-width `(` or `[` is
+    /// only its last resort for a break. So no full-width opening mark
+    /// stands directly before such a character. This needs no layout; it
+    /// cannot see text the user's system supplies, and a closing mark at a
+    /// row's start is `epaint`'s own list's job (`is_cjk_break_allowed`). The
+    /// installer's and macOS's files are read too: their rows are broken
+    /// by Inno Setup and the system, but the language writes parentheses
+    /// one way. The check finds a planted （ before kana.
+    #[test]
+    fn no_japanese_text_can_leave_an_opening_mark_at_a_rows_end() {
+        let problems = opening_marks_before_cjk(&japanese_values());
+        assert!(problems.is_empty(), "{problems:#?}");
+        let planted = [
+            ("good".to_owned(), "顔 (マスク) を覆います。".to_owned()),
+            ("bad".to_owned(), "顔（マスク）を覆います。".to_owned()),
+            ("quote".to_owned(), "開発元“ガリム”の".to_owned()),
+            ("angle".to_owned(), "〈設定".to_owned()),
+            ("double-angle".to_owned(), "《顔".to_owned()),
+            ("less".to_owned(), "＜マ".to_owned()),
+        ];
+        let found = opening_marks_before_cjk(&planted);
+        assert_eq!(
+            found,
+            [
+                "bad: （マ in 顔（マスク）を覆います。",
+                "quote: “ガ in 開発元“ガリム”の",
+                "angle: 〈設 in 〈設定",
+                "double-angle: 《顔 in 《顔",
+                "less: ＜マ in ＜マ",
+            ]
+        );
     }
 
     /// The sentence the confirmation adds after its body where "show as
@@ -5389,6 +6063,32 @@ mod tests {
                     // Files/Languages/Ukrainian.isl, official):
                     // ButtonInstall=&Встановити.
                     "Встановити",
+                ],
+            },
+            // Japanese marks a control's label [so], with half-width
+            // brackets, as Microsoft's and Mozilla's Japanese style guides
+            // do. The terms and their sources are the translators'
+            // `quotes.txt`.
+            Locale::Ja => Quotes {
+                open: '[',
+                close: ']',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (ja), "System software from developer
+                // “%@” was blocked from loading." -> "開発元“%@”のシステム
+                // ソフトウェアの読み込みがブロックされました。"
+                alert_blocked: Some("ブロック"),
+                platform: &[
+                    // Inno Setup Japanese.isl (jrsoftware/issrc main,
+                    // Files/Languages/Japanese.isl, official):
+                    // ButtonInstall=インストール(&I).
+                    "インストール",
+                    // Microsoft ja-jp support, "uninstall or remove apps and
+                    // programs in Windows": [設定] > [アプリ] > [インストール済み
+                    // アプリ]. Also Garim's own Settings title; listed for the
+                    // installer's sentence, which means Windows' Settings.
+                    "設定",
+                    // The same Microsoft ja-jp support page.
+                    "アプリ",
                 ],
             },
         }
@@ -6021,6 +6721,23 @@ mod tests {
         }
     }
 
+    /// A Japanese system gets Japanese whether it names the language alone,
+    /// with its region, or as a POSIX locale; after a language Garim does
+    /// not ship, Japanese is the one served.
+    #[test]
+    fn resolve_finds_japanese() {
+        let cases: [(&[&str], Locale); 4] = [
+            (&["ja"], Locale::Ja),
+            (&["ja-JP"], Locale::Ja),
+            (&["ja_JP.UTF-8"], Locale::Ja),
+            (&["qaa", "ja-JP"], Locale::Ja),
+        ];
+        for (tags, expected) in cases {
+            let found = resolve(LanguageChoice::System, &system(tags));
+            assert_eq!(found, expected, "{tags:?}");
+        }
+    }
+
     /// Every language but the pseudo locale is shipped, once, and its tag
     /// and its choice lead back to it.
     #[test]
@@ -6036,7 +6753,8 @@ mod tests {
             | Locale::Tr
             | Locale::Id
             | Locale::Ru
-            | Locale::Uk => true,
+            | Locale::Uk
+            | Locale::Ja => true,
             Locale::Pseudo => false,
         };
         // Every variant by hand: `must_ship` cannot be left incomplete, and
@@ -6054,6 +6772,7 @@ mod tests {
             Locale::Id,
             Locale::Ru,
             Locale::Uk,
+            Locale::Ja,
             Locale::Pseudo,
         ];
         for locale in every {
@@ -6127,12 +6846,13 @@ mod tests {
         assert_eq!(LanguageChoice::default(), LanguageChoice::System);
     }
 
-    const LANGUAGE_NAMES: [(&str, &str); 11] = [
+    const LANGUAGE_NAMES: [(&str, &str); 12] = [
         ("language-name-de", "Deutsch"),
         ("language-name-en", "English"),
         ("language-name-es", "Español"),
         ("language-name-fr", "Français"),
         ("language-name-id", "Bahasa Indonesia"),
+        ("language-name-ja", "日本語"),
         ("language-name-ko", "한국어"),
         ("language-name-pl", "Polski"),
         ("language-name-pt-br", "Português (Brasil)"),

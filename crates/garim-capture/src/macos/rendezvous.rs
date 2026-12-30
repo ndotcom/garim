@@ -29,7 +29,7 @@
     not(any(test, feature = "helper")),
     expect(
         dead_code,
-        reason = "called by the capture mode, which a later change adds"
+        reason = "the host's side, unused until the product's capture starts children (ADR-0032)"
     )
 )]
 
@@ -75,6 +75,25 @@ pub(crate) enum RendezvousError {
     Unexpected,
 }
 
+/// The endpoint name made of `random`: [`NAME_PREFIX`], a dot and the 32
+/// lower-case hex digits of the 16 bytes.
+pub(crate) fn endpoint_name_of(random: &[u8; 16]) -> String {
+    format!("{NAME_PREFIX}.{}", peer::hex(random))
+}
+
+/// Whether `text` has exactly the form [`endpoint_name_of`] makes:
+/// [`NAME_PREFIX`], a dot and exactly 32 of `0-9a-f`.
+pub(crate) fn is_endpoint_name(text: &str) -> bool {
+    text.strip_prefix(NAME_PREFIX)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|digits| {
+            digits.len() == 32
+                && digits
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 /// How long a half waits: at most `messages` receives of at most `each`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Patience {
@@ -112,8 +131,8 @@ impl Endpoint {
     /// or the bootstrap server refuses the name.
     pub(crate) fn open() -> Result<Endpoint, RendezvousError> {
         let random = mach::random_bytes().ok_or(RendezvousError::Entropy)?;
-        let text = format!("{NAME_PREFIX}.{}", peer::hex(&random));
-        let name = CString::new(text).map_err(|_| RendezvousError::Unexpected)?;
+        let name =
+            CString::new(endpoint_name_of(&random)).map_err(|_| RendezvousError::Unexpected)?;
         let port = mach::check_in(&name).map_err(RendezvousError::Mach)?;
         Ok(Endpoint { port, name })
     }

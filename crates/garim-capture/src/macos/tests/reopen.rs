@@ -7,10 +7,10 @@ use std::sync::OnceLock;
 
 use super::*;
 use crate::capture::{ActiveFormat, WhenGone};
-use crate::macos::AvFoundationCamera;
 use crate::macos::reopen::{
     Acted, Inner, State, WARM_UP, cause_of, find_cause, rank, reopen_acts, reopening,
 };
+use crate::macos::{AvFoundationCamera, ChildAvFoundation};
 use objc2_av_foundation::AVCaptureSessionInterruptionEndedNotification;
 
 /// A BGRA picture the frame path publishes.
@@ -49,7 +49,8 @@ fn an_error_marks_the_stream_as_not_delivering() {
 
 #[test]
 fn a_timeout_marks_it_too() {
-    let (shared, mut receivers) = new_hand_off(size(64, 32), NonZeroU8::MIN, no_device).unwrap();
+    let (shared, mut receivers) =
+        new_hand_off(size(64, 32), NonZeroU8::MIN, no_device, None).unwrap();
     let test = bgra();
     on_pixel_buffer(&shared, &test.buffer, at(1));
     assert!(receivers[0].next_frame(Duration::ZERO).is_ok());
@@ -206,7 +207,8 @@ fn the_fact_follows_its_table() {
 /// warm-up leaves the fact standing; the bound alone ends it.
 #[test]
 fn reopening_survives_timeouts_shorter_than_the_warm_up() {
-    let (shared, mut receivers) = new_hand_off(size(64, 32), NonZeroU8::MIN, no_device).unwrap();
+    let (shared, mut receivers) =
+        new_hand_off(size(64, 32), NonZeroU8::MIN, no_device, None).unwrap();
     shared.note_acted(shared.reset_and_count(), at(1000));
     let _ = receivers[0].next_frame(Duration::ZERO);
     for _ in 0..3 {
@@ -363,7 +365,7 @@ fn camera(
 ) -> (AvFoundationCamera, Arc<Inner>, Vec<FrameReceiver>) {
     let (publisher, receivers) =
         hand_off(size(64, 32), NonZeroU8::new(consumers).unwrap(), None).unwrap();
-    let shared = Arc::new(Shared::new(publisher, recording));
+    let shared = Arc::new(Shared::new(publisher, recording, None));
     shared.begin_session(NO_SUCH_DEVICE, 0);
     let session = new_session();
     let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
@@ -735,7 +737,8 @@ fn the_publisher_outlives_a_reopen() {
 #[test]
 fn the_timeout_hook_follows_the_device_a_session_begins_with() {
     let _flag = recorder();
-    let (shared, mut receivers) = new_hand_off(size(64, 32), NonZeroU8::MIN, recording).unwrap();
+    let (shared, mut receivers) =
+        new_hand_off(size(64, 32), NonZeroU8::MIN, recording, None).unwrap();
     shared.begin_session("first", 1);
     shared.begin_session("chosen", 2);
     assert_eq!(shared.device(), ("chosen".to_owned(), 2));
@@ -1531,4 +1534,20 @@ fn when_gone_not_found_ignores_a_user_cause_merged_into_a_permission_pass() {
     flush_twice(&inner);
     assert_eq!(calls(), looked_up(&[ReopenCause::Permission]));
     assert_eq!(passes.load(Ordering::SeqCst), 1);
+}
+
+// --- the camera system of a capture child ------------------------------------------
+
+/// A child never reopens a camera of its own (the host's policy decides,
+/// ADR-0032), so its system gives no handle, where `AvFoundation` gives
+/// one that rebuilds sessions.
+#[test]
+fn the_child_systems_cameras_have_no_reopener() {
+    let _flag = recorder();
+    let (camera, _inner, _receivers) = camera(1, |_| {});
+    let child = ChildAvFoundation {
+        report: Arc::new(|_: ChildState| ()),
+    };
+    assert!(child.reopener(&camera).is_none());
+    assert!(AvFoundation.reopener(&camera).is_some());
 }
