@@ -1810,8 +1810,9 @@ mod tests {
 
     // 다시 시도.
 
-    /// No loop after a start that failed as `failure` says; `None` for a
-    /// start that failed without a row of its own, which reads stopped.
+    /// No loop after a start that failed as `failure` says; `None` (and the
+    /// capture process's failure) for a start that failed without a row of
+    /// its own, which reads stopped.
     fn failed(failure: Option<StartFailure>) -> Facts {
         Facts {
             liveness: Liveness::NotStarted,
@@ -1822,17 +1823,19 @@ mod tests {
         }
     }
 
-    /// The six views that offer 다시 시도: the camera that could not be
-    /// opened, no camera listed, the cover that did not start, stopped, the
-    /// last bare frame sent, and the last frame sent with covering off, each
-    /// after a failed start.
-    fn try_again_views() -> [StateView; 6] {
+    /// The seven views that offer 다시 시도: the camera that could not be
+    /// opened, no camera listed, the cover that did not start, stopped,
+    /// stopped because the capture process could not start, the last bare
+    /// frame sent, and the last frame sent with covering off, each after a
+    /// failed start.
+    fn try_again_views() -> [StateView; 7] {
         let as_is = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
         let views = [
             window_view(&failed(Some(StartFailure::CameraUnavailable))),
             window_view(&failed(Some(StartFailure::NoCamera))),
             window_view(&failed(Some(StartFailure::Detector))),
             window_view(&failed(None)),
+            window_view(&failed(Some(StartFailure::CaptureProcess))),
             window_view(&Facts {
                 published: Some(as_is),
                 ..failed(None)
@@ -1847,6 +1850,7 @@ mod tests {
             Row::CameraCannotOpen,
             Row::NoCamera,
             Row::CoverNotStarted,
+            Row::Stopped,
             Row::Stopped,
             Row::BareFaceLastSent,
             Row::NotCoveringLastSent,

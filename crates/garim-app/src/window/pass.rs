@@ -174,9 +174,10 @@ fn chosen_camera_not_found(view: &LoopView) -> bool {
     view.camera_chosen && (failed_start || standing)
 }
 
-/// What a failed start says about itself, for the rows of their own
-/// (pure): `None` for a loop that ended by itself, whose camera had been
-/// opened, and for every error those rows do not name. A permission error
+/// What a failed start says about itself, for the rows of their own and
+/// the stopped row's own strip (pure): `None` for a loop that ended by
+/// itself, whose camera had been opened, and for every error the window
+/// has no words for. A permission error
 /// is left to [`Facts::capture_error`], which has its own row.
 pub(crate) fn start_failure_of(start: Option<StartError>) -> Option<StartFailure> {
     use CaptureErrorKind::{
@@ -188,7 +189,8 @@ pub(crate) fn start_failure_of(start: Option<StartError>) -> Option<StartFailure
         Stage::Capture(Busy | NotFound) => Some(StartFailure::CameraUnavailable),
         Stage::Capture(FormatNotOffered) => Some(StartFailure::CameraFormat),
         Stage::Detect => Some(StartFailure::Detector),
-        Stage::Capture(Permission | Timeout | Other | ProcessNotStarted)
+        Stage::Capture(ProcessNotStarted) => Some(StartFailure::CaptureProcess),
+        Stage::Capture(Permission | Timeout | Other)
         | Stage::Track
         | Stage::Segment
         | Stage::Pose
@@ -2730,6 +2732,43 @@ mod tests {
         let read = facts(&view, Liveness::Live, None, false);
         assert!(!read.camera_unavailable);
         assert!(!read.camera_silent);
+    }
+
+    /// Only a failed start of the capture process gets the stopped row's
+    /// own strip: not a loop that ended by itself, not another failed
+    /// start that reads stopped, not the kind standing on a running loop.
+    #[test]
+    fn a_start_that_could_not_start_the_capture_process_says_so() {
+        // The facts, row and strip with the liveness the pass would give.
+        let read = |view: &LoopView| {
+            let read = facts(view, shown_liveness(view, Duration::ZERO), None, false);
+            let shown = view_model::window_view(&read, false);
+            let strip = shown.strip().map(|message| message.id());
+            (read.start_failure, shown.row, strip, shown.action)
+        };
+        let not_started = StageError::capture(CaptureErrorKind::ProcessNotStarted);
+        let try_again = Some(view_model::Action::TryAgain);
+        assert_eq!(
+            read(&after(failed_start(not_started))),
+            (
+                Some(StartFailure::CaptureProcess),
+                Row::Stopped,
+                Some("state-strip-stopped-not-started"),
+                try_again
+            )
+        );
+        let (failure, row, strip, _) = read(&after(ended(not_started)));
+        assert_eq!(
+            (failure, row, strip),
+            (None, Row::Stopped, Some("state-strip-stopped"))
+        );
+        for kind in [CaptureErrorKind::Timeout, CaptureErrorKind::Other] {
+            let (_, row, strip, _) = read(&after(failed_start(StageError::capture(kind))));
+            let expected = (Row::Stopped, Some("state-strip-stopped"));
+            assert_eq!((row, strip), expected, "{kind:?}");
+        }
+        let (_, row, strip, _) = read(&standing(CaptureErrorKind::ProcessNotStarted));
+        assert_eq!((row, strip), (Row::Preparing, None));
     }
 
     #[test]
