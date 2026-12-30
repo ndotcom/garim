@@ -220,7 +220,26 @@ mod tests {
         let (hiragana, katakana) = kana.split_at(83);
         assert!(hiragana.iter().all(|c| ('ぁ'..='ん').contains(c)));
         assert!(katakana.iter().all(|c| ('ァ'..='ヶ').contains(c)));
+        assert_eq!(kana.iter().collect::<BTreeSet<_>>().len(), 169);
+        // Counts and boundaries miss a character swapped for another of
+        // the same range; the hashes `SOURCES.md` states for the data pin
+        // every one.
+        assert_eq!(sha256_hex(&table_data(&kanji)), KANJI_SHA256, "kanji");
+        assert_eq!(sha256_hex(&table_data(&kana)), KANA_SHA256, "kana");
         (kanji, kana)
+    }
+
+    const KANJI_SHA256: &str = "468cb120cbd5be73b64d896b247e61de0c4b3bb1753856f89da7768797239509";
+    const KANA_SHA256: &str = "a350a29478c1aff3b5b7ac50ceebd013728e0016d6d908cf006330242acf36ca";
+
+    /// A table's data lines as the generating script wrote them: each
+    /// character followed by `\n`, in UTF-8.
+    fn table_data(chars: &[char]) -> Vec<u8> {
+        chars
+            .iter()
+            .map(|c| format!("{c}\n"))
+            .collect::<String>()
+            .into_bytes()
     }
 
     /// A headless context in which `face` alone draws the proportional

@@ -14,8 +14,15 @@ result. Ship `OFL.txt` next to the fonts in every package.
 
 Only the three weights the design system uses are bundled.
 
-The Han glyphs are credited in the font's name table as "Han glyphs from
-Noto Sans CJK (Source Han Sans) by Ryoko Nishizuka, Adobe".
+The name tables of the three files carry the same designer credit (name
+ID 9):
+
+> Base glyphs from Inter by Rasmus Andersson; Hangeul glyphs from Noto
+> Sans CJK(Source Han Sans) by Jang Soo-young and Kang Joo-yeon, Sandoll
+> Communications; Han glyphs from Noto Sans CJK(Source Han Sans) by Ryoko
+> Nishizuka, Adobe; Kana glyphs from M PLUS 1p by Coji Morishita,
+> UNDERFOREST DESIGN; Combined and redesigned to Pretendard by Kil
+> Hyung-jin.
 
 | File | SHA-256 |
 | --- | --- |

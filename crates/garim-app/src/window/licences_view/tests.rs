@@ -174,7 +174,7 @@ const COVERS: [(&str, &[&str]); 14] = [
 
 /// The `THIRD_PARTY.md` rows that ship as no entry of the screen, each with
 /// why.
-const NOT_SHIPPED: [(&str, &str); 5] = [
+const NOT_SHIPPED: [(&str, &str); 6] = [
     (
         "about.hbs",
         "the cargo-about template: its output is the licences page the Rust libraries' entry names",
@@ -191,6 +191,10 @@ const NOT_SHIPPED: [(&str, &str); 5] = [
     (
         "crates/garim-vision/tests/fixtures/landmarks/*.txt",
         "test data",
+    ),
+    (
+        "crates/garim-app/tests/fixtures/jis_x_0208/*.txt",
+        "test data: read only by a unit test, in no shipped binary or package",
     ),
 ];
 

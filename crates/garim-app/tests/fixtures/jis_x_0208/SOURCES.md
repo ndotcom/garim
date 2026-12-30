@@ -1,7 +1,9 @@
 # Test inputs of `theme::fonts`'s Japanese coverage test: sources
 
 Two character tables, no picture of anything. The test asserts that each
-bundled face has a glyph for every character in them.
+bundled face has a glyph for every character in them, and that the SHA-256
+of each table's data lines (each character followed by LF, UTF-8, the `#`
+lines left out) is the one stated for it at the end of this file.
 
 | File | What it is |
 | --- | --- |
@@ -15,8 +17,11 @@ UTF-8, LF.
 
 ## Where the data comes from
 
-- The kanji: Unihan 18.0, field `kJis0` (value `KKTT`, ku and ten), the
-  entries of rows 16 to 84. Source:
+- The kanji: the list is Unihan 18.0's, field `kJis0` (value `KKTT`, ku
+  and ten), the entries of rows 16 to 84. The script wrote the file from
+  CPython 3.15.0's `euc_jp` list (below) after comparing the two as ku-ten
+  to character with no difference, so the bytes are the same either way.
+  Source:
   https://www.unicode.org/Public/UCD/latest/ucd/Unihan.zip (8,340,649
   bytes, SHA-256 `4c93ea9c1f636451729a840978f1667a53886af37ba854fdcce109721c63d43e`;
   `Unihan_OtherMappings.txt`: "Date: 2026-07-31 00:00:00 GMT [KL]",
@@ -35,8 +40,10 @@ UTF-8, LF.
 
 `LC_ALL=C python -I jis.py <dir>`, Python 3.15.0, with `<dir>` holding
 `dl/unihan/Unihan_OtherMappings.txt` from the zip above. The part of the
-script that writes the tables (it also compares the two kanji lists and
-asserts that no ku-ten repeats in Unihan's):
+script that writes the tables is below. It leaves out the rest of the
+script: reading `kJis0` from `Unihan_OtherMappings.txt`, asserting that no
+ku-ten repeats in it, and comparing that list with `py` as ku-ten to
+character, which found no difference.
 
 ```python
 def euc(ku_range):
