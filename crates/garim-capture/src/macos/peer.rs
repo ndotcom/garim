@@ -22,7 +22,7 @@
     not(any(test, feature = "helper")),
     expect(
         dead_code,
-        reason = "called by the capture mode, which a later change adds"
+        reason = "the host's side, unused until the product's capture starts children (ADR-0032)"
     )
 )]
 

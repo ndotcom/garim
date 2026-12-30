@@ -9,7 +9,7 @@
 //! exit before it returns, so the child's outcome is its own and not the
 //! effect of its host vanishing. Every receive has one long, finite wait.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::io::{BufRead, BufReader, Lines, Read, Write};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::os::fd::AsRawFd;
@@ -23,12 +23,15 @@ use std::time::{Duration, Instant};
 use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, Stage, StageError};
 
 use crate::capture::{
-    Capture, CaptureRequest, DeviceId, END_ASK_BOUND, END_FINAL_BOUND, EndState, Ends, Haste, How,
-    WhenGone,
+    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, END_ASK_BOUND,
+    END_FINAL_BOUND, EndState, Ends, Haste, How, OnArrival, Reopener, WhenGone,
 };
+use crate::capture_process::{self, Hardening};
 use crate::convert::{ColourRange, Plane, SourcePicture, SourcePlanes};
 use crate::handoff::FrameReceiver;
 use crate::macos::backend::{self, MacBackend, PolicyMaker, START_PATIENCE};
+use crate::macos::enter::{self, CAMERA_THREAD};
+use crate::macos::hardened;
 use crate::macos::mach::{self, Mapping, MemoryEntry};
 use crate::macos::peer::{OwnIdentity, PeerError};
 use crate::macos::pipe;
@@ -399,6 +402,10 @@ pub const PID_PREFIX: &str = "pid: ";
 pub const STATUS_EXITED_1: &str = "status: exited 1";
 /// The child exited with 2.
 pub const STATUS_EXITED_2: &str = "status: exited 2";
+/// The child exited with 3.
+pub const STATUS_EXITED_3: &str = "status: exited 3";
+/// The child exited with 9: its role broke before the entry.
+pub const STATUS_EXITED_9: &str = "status: exited 9";
 /// The child was killed by SIGKILL.
 pub const STATUS_KILLED: &str = "status: killed";
 /// The child ended in another way.
@@ -422,6 +429,18 @@ pub const FDS_PREFIX: &str = "fds:";
 pub const VALUE_UNREAD: &str = "bare: the 16 bytes are still in the pipe";
 /// The pipe did not hold the 16 bytes after the child's exit.
 pub const VALUE_TAKEN: &str = "bare: the pipe does not hold the 16 bytes";
+/// The child's reading end was still blocking after its exit: it never
+/// took its inherited ends.
+pub const READ_END_BLOCKING: &str = "bare: the child's reading end is still blocking";
+/// The child's reading end was made non-blocking: it took its ends.
+pub const READ_END_NOT_BLOCKING: &str = "bare: the child's reading end is not blocking";
+
+/// The capture child role's own failure before the entry: a code no path
+/// of the capture mode uses.
+const ROLE_BROKE: u8 = 9;
+/// An address the `unhardened` word states: no handler of this process is
+/// there, so no signal carries it.
+const MADE_UP_HANDLER: usize = 0x1000_2000;
 
 /// The frames' size: a row of eight bytes' multiple, as the ring needs.
 const FRAME_WIDTH: u32 = 8;
@@ -474,6 +493,8 @@ fn status_line(status: Option<ExitStatus>) -> &'static str {
         None => STATUS_UNKNOWN,
         Some((Some(1), _)) => STATUS_EXITED_1,
         Some((Some(2), _)) => STATUS_EXITED_2,
+        Some((Some(3), _)) => STATUS_EXITED_3,
+        Some((Some(9), _)) => STATUS_EXITED_9,
         Some((_, Some(libc::SIGKILL))) => STATUS_KILLED,
         Some(_) => STATUS_OTHER,
     }
@@ -516,18 +537,48 @@ pub fn still_there(pid: i32) -> bool {
     spawn::still_there(pid)
 }
 
-/// `macos-capture-child [unhardened | gated] <name>`: the capture child
-/// over a fake camera, which delivers three pictures once it is open;
-/// `gated` makes the camera's open never return. The name comes last, as
-/// the backend appends it. Ends by `exit_now`, never by returning.
-pub fn capture_child(args: &[String], out: &mut dyn Write) -> ExitCode {
-    let Some((name, modes)) = args.split_last() else {
-        return ended(out, Err(Failed));
+/// `macos-capture-child [word…] <name>`: the capture child over a fake
+/// camera, which delivers three pictures once it is open, entered through
+/// the capture mode's own entry. The helper is not `garim-app` and has no
+/// `harden`: the role hardens itself (`hardened::harden_for_a_test`), as
+/// Windows' roles put the settings in force themselves. The name comes
+/// last, as the backend appends it. Words:
+///
+/// - `unhardened`: does not harden itself and states a made-up handler
+///   with every step done; the entry's read-back refuses it.
+/// - `told-unhardened`: hardens itself and states a failed step.
+/// - `no-handler-stated`: hardens itself and states no handler.
+/// - `joined`: the name is taken ONLY through the capture start's own
+///   parser, from one argument of the prefix and the name; when that gives
+///   nothing the role ends with [`ROLE_BROKE`].
+/// - `gated`: the camera's open never returns.
+/// - `panic-early`: the camera thread panics before it serves.
+/// - `real`: the real system, through the product's entry.
+/// - `hardened`: none of the above (a word for the starter's clarity).
+///
+/// The camera is wrapped so that an open off the camera thread fails. One
+/// thread exists before the entry takes its ends, `helper-pictures`, which
+/// waits on a condition and opens nothing. A failure of the role itself
+/// before the entry ends it with [`ROLE_BROKE`]. Ends by `exit_now`, never
+/// by returning.
+pub fn capture_child(args: &[String], _out: &mut dyn Write) -> ExitCode {
+    let role = thread::current().id();
+    let Some((last, words)) = args.split_last() else {
+        spawn::exit_now(ROLE_BROKE)
     };
-    let Ok(name) = CString::new(name.as_str()) else {
-        return ended(out, Err(Failed));
+    let has = |word: &str| words.iter().any(|w| w == word);
+    let token = if has("joined") {
+        let Some(token) = capture_process::requested(Some(OsStr::new(last)), false) else {
+            spawn::exit_now(ROLE_BROKE)
+        };
+        token
+    } else {
+        last.as_str()
     };
-    let has = |mode: &str| modes.iter().any(|m| m == mode);
+    let hardening = stated_hardening(&has);
+    if has("real") {
+        enter::enter_capture_process(token, hardening)
+    }
     let system = if has("gated") {
         FakeSystem::new().gated()
     } else {
@@ -538,9 +589,93 @@ pub fn capture_child(args: &[String], out: &mut dyn Write) -> ExitCode {
         .name(String::from("helper-pictures"))
         .spawn(move || deliver_pictures(&delivering));
     if delivery.is_err() {
-        return ended(out, Err(Failed));
+        spawn::exit_now(ROLE_BROKE)
     }
-    backend::serve(&system, !has("unhardened"), &name)
+    let panic_early = has("panic-early");
+    let checked = OnCameraThread {
+        inner: system,
+        role,
+    };
+    enter::enter_with(checked, token, hardening, move || {
+        if panic_early {
+            panic!("the camera thread panics before it serves, as asked");
+        }
+    })
+}
+
+/// What the capture child role states to the entry, after it hardened
+/// itself (unless `unhardened`).
+fn stated_hardening(has: &dyn Fn(&str) -> bool) -> Hardening {
+    if has("unhardened") {
+        return Hardening {
+            all_done: true,
+            fatal_signal_handler: Some(MADE_UP_HANDLER),
+        };
+    }
+    let Some(address) = hardened::harden_for_a_test() else {
+        spawn::exit_now(ROLE_BROKE)
+    };
+    Hardening {
+        all_done: !has("told-unhardened"),
+        fatal_signal_handler: (!has("no-handler-stated")).then_some(address),
+    }
+}
+
+/// A capture whose open fails unless it is made on the entry's camera
+/// thread: a thread of that name that is not the role's own.
+struct OnCameraThread<C: Capture> {
+    inner: C,
+    role: thread::ThreadId,
+}
+
+impl<C: Capture> OnCameraThread<C> {
+    fn on_the_camera_thread(&self) -> bool {
+        let current = thread::current();
+        current.name() == Some(CAMERA_THREAD) && current.id() != self.role
+    }
+}
+
+impl<C: Capture> Capture for OnCameraThread<C> {
+    type Camera = C::Camera;
+
+    fn devices(&self) -> Result<Vec<Device>, StageError> {
+        self.inner.devices()
+    }
+
+    fn formats(&self, device: &DeviceId) -> Result<Vec<DeviceFormat>, StageError> {
+        self.inner.formats(device)
+    }
+
+    fn default_device(&self) -> Result<Option<DeviceId>, StageError> {
+        self.inner.default_device()
+    }
+
+    fn open(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+    ) -> Result<(Self::Camera, Vec<FrameReceiver>), StageError> {
+        if !self.on_the_camera_thread() {
+            return Err(StageError::capture(CaptureErrorKind::Other));
+        }
+        self.inner.open(device, request)
+    }
+
+    fn access_status(&self) -> Access {
+        self.inner.access_status()
+    }
+
+    fn request_access(&self, on_answer: Box<dyn FnOnce(bool) + Send>) -> Access {
+        self.inner.request_access(on_answer)
+    }
+
+    fn reopener(&self, camera: &Self::Camera) -> Option<Reopener> {
+        self.inner.reopener(camera)
+    }
+
+    fn on_arrival(&self, notify: OnArrival) {
+        self.inner.on_arrival(notify);
+    }
 }
 
 /// Once the camera is open, its three pictures, in time order.
@@ -602,6 +737,8 @@ pub fn deaf_child(args: &[String], out: &mut dyn Write) -> ExitCode {
 struct HostArgs {
     exe: CString,
     leading: Vec<CString>,
+    /// What the argument with the endpoint's name holds before it.
+    prefix: &'static str,
     stop_after_start: bool,
     ask_after_start: bool,
     hold: bool,
@@ -619,13 +756,22 @@ fn host_args(args: &[String]) -> Result<HostArgs, Failed> {
         rest.iter().partition(|word| word.starts_with("host:"));
     let has = |word: &str| host.iter().any(|w| *w == word);
     let (role, words) = child.split_first().ok_or(Failed)?;
+    let joined = has("host:joined");
     let mut leading = vec![CString::new(format!("--role={role}"))?];
     for word in words {
         leading.push(CString::new(word.as_str())?);
     }
+    if joined {
+        leading.push(CString::new("joined")?);
+    }
     Ok(HostArgs {
         exe,
         leading,
+        prefix: if joined {
+            capture_process::ARGUMENT
+        } else {
+            ""
+        },
         stop_after_start: has("host:stop-after-start"),
         ask_after_start: has("host:ask-after-start"),
         hold: has("host:hold"),
@@ -636,15 +782,18 @@ fn host_args(args: &[String]) -> Result<HostArgs, Failed> {
 }
 
 /// `macos-process-host <child exe> [host:step | host:impatient |
-/// host:hold | host:stop-after-start | host:ask-after-start] <child role>
-/// [child word…]`: a
+/// host:hold | host:stop-after-start | host:ask-after-start | host:joined]
+/// <child role> [child word…]`: a
 /// `ProcessCapture` over the real backend, on a fake clock that moves 1 ms
 /// on every read (and [`LARGE_STEP`] more under `host:step`). By default
 /// it opens, takes the frames, ends the camera and prints its ending's
 /// state at the end's instant, past the ask bound and past the final
 /// bound. `host:hold` opens on a thread and waits for its input to close;
 /// `host:stop-after-start` calls the backend's start alone and waits the
-/// same; `host:ask-after-start` also sends the request to open. `host:impatient` meets with no patience. It prints the child's
+/// same; `host:ask-after-start` also sends the request to open. `host:impatient` meets with no patience.
+/// `host:joined` passes the endpoint's name as the product does, in one
+/// argument after `capture_process::ARGUMENT`, and gives the child the
+/// word `joined`. It prints the child's
 /// pid, and where the open failed, the child's status.
 pub fn process_host(args: &[String], out: &mut dyn Write) -> ExitCode {
     let outcome = host_process(args, out);
@@ -672,7 +821,7 @@ fn host_process(args: &[String], out: &mut dyn Write) -> Result<(), Failed> {
     } else {
         START_PATIENCE
     };
-    let backend = MacBackend::new(asked.exe, asked.leading, policy, patience);
+    let backend = MacBackend::new(asked.exe, asked.leading, asked.prefix, policy, patience);
     if asked.stop_after_start || asked.ask_after_start {
         return start_and_hold(&backend, asked.ask_after_start, out);
     }
@@ -936,34 +1085,89 @@ pub fn fds(_args: &[String], out: &mut dyn Write) -> ExitCode {
     ended(out, outcome)
 }
 
-/// `macos-bare-start <exe>`: makes the two pipes and keeps a copy of the
-/// child's read end, spawns `exe` as an unhardened `macos-capture-child`
-/// under a name nobody checked in, writes the 16 bytes, waits for its
-/// exit and prints its status and whether the 16 bytes are still unread.
+/// `macos-bare-start <exe> [host:no-value] [child:<word>…] [name:<text>]`:
+/// makes the two pipes and keeps a copy of the child's read end, spawns
+/// `exe` as `macos-capture-child` with the words (`unhardened` when none is
+/// given) and the name (a well-formed one nobody checked in when none is
+/// given), writes the 16 bytes (under `host:no-value` closes the writing
+/// end instead), waits for its exit and prints its status, whether the 16
+/// bytes are still unread and whether its reading end is still blocking.
+/// The prefixes keep a word and a name from being confused.
 pub fn bare_start(args: &[String], out: &mut dyn Write) -> ExitCode {
     let outcome = start_bare(args, out);
     ended(out, outcome)
 }
 
+/// What `macos-bare-start` was asked after the executable.
+struct BareArgs {
+    no_value: bool,
+    words: Vec<CString>,
+    name: CString,
+}
+
+fn bare_args(rest: &[String]) -> Result<BareArgs, Failed> {
+    let mut asked = BareArgs {
+        no_value: false,
+        words: Vec::new(),
+        name: CString::new(format!("{NAME_PREFIX}.{}", "0".repeat(32)))?,
+    };
+    for word in rest {
+        if word == "host:no-value" {
+            asked.no_value = true;
+        } else if let Some(child) = word.strip_prefix("child:") {
+            asked.words.push(CString::new(child)?);
+        } else if let Some(name) = word.strip_prefix("name:") {
+            asked.name = CString::new(name)?;
+        } else {
+            return Err(Failed);
+        }
+    }
+    if asked.words.is_empty() {
+        asked.words.push(CString::new("unhardened")?);
+    }
+    Ok(asked)
+}
+
 fn start_bare(args: &[String], out: &mut dyn Write) -> Result<(), Failed> {
     let exe = CString::new(arg(args, 0)?)?;
-    let name = CString::new(format!("{NAME_PREFIX}.{}", "0".repeat(32)))?;
+    let asked = bare_args(args.get(1..).unwrap_or_default())?;
     let (mut sender, child_read) = pipe::to_child()?;
     let kept = child_read.try_clone()?;
     let (child_write, _receiver, _wake) = pipe::from_child()?;
+    let mut child_args: Vec<&CStr> = vec![c"--role=macos-capture-child"];
+    child_args.extend(asked.words.iter().map(CString::as_c_str));
+    child_args.push(&asked.name);
     let child = Held(spawn::spawn(&SpawnPlan {
         exe: &exe,
-        args: &[c"--role=macos-capture-child", c"unhardened", &name],
+        args: &child_args,
         to_child: child_read.as_raw_fd(),
         from_child: child_write.as_raw_fd(),
     })?);
     drop((child_read, child_write));
-    if sender.put(&[0x5a; 16]) != Put::Done || !child.0.wait(LONG) {
+    // Kept open while the child runs, unless the child is to meet the end.
+    let _sender = if asked.no_value {
+        drop(sender);
+        None
+    } else if sender.put(&[0x5a; 16]) == Put::Done {
+        Some(sender)
+    } else {
+        return Err(Failed);
+    };
+    if !child.0.wait(LONG) {
         return Err(Failed);
     }
     say(out, status_line(spawn::wait_status_of(child.0.pid(), LONG)));
     let unread = pipe::bytes_waiting(&kept)? == 16;
     say(out, if unread { VALUE_UNREAD } else { VALUE_TAKEN });
+    let flags = pipe::flags_of(kept.as_raw_fd()).ok_or(Failed)?;
+    say(
+        out,
+        if flags.non_blocking {
+            READ_END_NOT_BLOCKING
+        } else {
+            READ_END_BLOCKING
+        },
+    );
     Ok(())
 }
 

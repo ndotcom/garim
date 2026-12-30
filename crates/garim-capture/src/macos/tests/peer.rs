@@ -179,7 +179,14 @@ fn no_file_of_the_backend_names_a_process_by_its_id() {
 
 #[test]
 fn every_unsafe_block_in_the_ffi_files_has_a_safety_line() {
-    for file in ["mach.rs", "peer.rs", "pipe.rs", "spawn.rs"] {
+    for file in [
+        "mach.rs",
+        "peer.rs",
+        "pipe.rs",
+        "spawn.rs",
+        "hardened.rs",
+        "enter.rs",
+    ] {
         let text = source(Path::new(file));
         assert!(text.contains("unsafe {"), "{file}");
         assert_eq!(unsafe_without_safety(&text), Vec::<usize>::new(), "{file}");
@@ -194,11 +201,12 @@ fn the_protocol_and_the_helper_roles_have_no_unsafe() {
     }
 }
 
-/// The child's entry takes its inherited descriptors in one `unsafe`
-/// block, with its SAFETY line, and has no other.
+/// The capture child's entry takes its inherited descriptors in one
+/// `unsafe` block, with its SAFETY line, and has no other: the word is on
+/// one line of the file only, comments included.
 #[test]
-fn the_backend_has_one_unsafe_block_the_take_of_the_inherited_ends() {
-    let text = source(Path::new("backend.rs"));
+fn the_entry_has_one_unsafe_block_the_take_of_the_inherited_ends() {
+    let text = source(Path::new("enter.rs"));
     let unsafe_lines: Vec<&str> = text.lines().filter(|l| l.contains("unsafe")).collect();
     assert_eq!(unsafe_lines.len(), 1, "{unsafe_lines:?}");
     assert!(
@@ -206,6 +214,121 @@ fn the_backend_has_one_unsafe_block_the_take_of_the_inherited_ends() {
         "{unsafe_lines:?}"
     );
     assert_eq!(unsafe_without_safety(&text), Vec::<usize>::new());
+}
+
+/// The take of the inherited ends moved to the entry: the backend's
+/// child side asks no promise of its caller.
+#[test]
+fn the_backend_has_no_unsafe() {
+    let text = source(Path::new("backend.rs"));
+    let unsafe_lines: Vec<&str> = text.lines().filter(|l| l.contains("unsafe")).collect();
+    assert_eq!(unsafe_lines, Vec::<&str>::new());
+}
+
+/// The lines of the item whose first line begins (after indentation) with
+/// `head`, up to its closing brace: the first line after it that is
+/// exactly `}`. Panics unless exactly one such item exists.
+fn item_lines<'a>(text: &'a str, head: &str) -> Vec<&'a str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let starts: Vec<usize> = (0..lines.len())
+        .filter(|at| lines[*at].trim_start().starts_with(head))
+        .collect();
+    assert_eq!(starts.len(), 1, "items beginning `{head}`");
+    let start = starts[0];
+    let length = lines[start..].iter().position(|l| *l == "}").unwrap();
+    lines[start..=start + length].to_vec()
+}
+
+/// The entry's refusals come in their pinned order, each before what the
+/// next step touches: the hardening is read before the token, the token
+/// before the inherited descriptors, those before the camera thread, and
+/// that before the run loop.
+#[test]
+fn the_entry_checks_in_its_order() {
+    let text = source(Path::new("enter.rs"));
+    let body: Vec<&str> = item_lines(&text, "pub(crate) fn enter_with")
+        .into_iter()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .collect();
+    let first = |needle: &str| body.iter().position(|line| line.contains(needle));
+    let order = [
+        "process_is_hardened(",
+        "endpoint_name(",
+        "from_inherited(",
+        "Builder::new(",
+        "serve_main_thread_until(",
+    ]
+    .map(|needle| (needle, first(needle)));
+    for (needle, at) in order {
+        assert!(at.is_some(), "{needle} not in `enter_with`: {body:#?}");
+    }
+    assert!(order.is_sorted_by_key(|(_, at)| *at), "{order:?}");
+}
+
+/// The entry reads the process's state only through the read-back of
+/// `hardened.rs`.
+#[test]
+fn the_entry_reads_its_state_only_through_the_one_read() {
+    let text = source(Path::new("enter.rs"));
+    for call in ["sigaction", "getrlimit", "sigaltstack", "pthread_sigmask"] {
+        assert!(!text.lines().any(|line| line.contains(call)), "{call}");
+    }
+    assert!(
+        text.lines()
+            .any(|line| line.contains("process_is_hardened("))
+    );
+}
+
+/// Ways out of a process other than `exit_now` and things a mode could
+/// read to decide alone. Spelled in pieces, so that this file does not
+/// contain them.
+const NOT_IN_THE_MODE: [&str; 5] = [
+    concat!("process", "::exit"),
+    concat!("libc", "::exit("),
+    concat!("abort", "("),
+    concat!("get", "ppid"),
+    concat!("env", "::var"),
+];
+
+/// The capture mode ends only by `exit_now` (`_exit`, no exit handlers):
+/// not by the runtime's or the C library's exit, nor by an abort. It never
+/// asks for its parent and reads no environment variable.
+#[test]
+fn the_mode_exits_only_by_exit_now() {
+    for file in ["enter.rs", "backend.rs"] {
+        let text = source(Path::new(file));
+        for name in NOT_IN_THE_MODE {
+            assert!(
+                !text.lines().any(|line| line.contains(name)),
+                "{name} in {file}"
+            );
+        }
+        assert!(
+            text.lines().any(|line| line.contains("exit_now(")),
+            "{file}"
+        );
+    }
+}
+
+/// The child's side of the backend is reached from one place outside the
+/// tests: the entry, after its checks.
+#[test]
+fn serve_has_one_product_caller() {
+    let product = macos_files()
+        .into_iter()
+        .filter(|f| !f.starts_with("tests") && f.as_path() != Path::new("tests.rs"));
+    let mut callers = Vec::new();
+    for file in product {
+        let text = source(&file);
+        let calls = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| names(line, "serve("))
+            .count();
+        callers.extend(std::iter::repeat_n(file.clone(), calls));
+    }
+    assert_eq!(callers, [PathBuf::from("enter.rs")]);
 }
 
 /// Names of the child's pid and of the calls that signal, reap or watch
