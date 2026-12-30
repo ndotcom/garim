@@ -26,7 +26,7 @@
     not(any(test, feature = "helper")),
     expect(
         dead_code,
-        reason = "called by the capture mode, which a later change adds"
+        reason = "the host's side, unused until the product starts a child (the switch)"
     )
 )]
 

@@ -1137,6 +1137,9 @@ fn a_scaled_frame_path_does_not_allocate() {
 }
 
 mod arrival;
+mod backend;
+mod enter;
+mod hardened;
 mod log_count;
 mod peer;
 mod pipe;

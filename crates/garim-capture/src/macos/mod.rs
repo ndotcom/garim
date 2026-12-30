@@ -71,6 +71,8 @@ mod arrival;
 mod backend;
 mod choose;
 mod delegate;
+mod enter;
+mod hardened;
 #[cfg(feature = "helper")]
 pub mod helper_roles;
 mod mach;
@@ -111,6 +113,8 @@ use self::choose::{
 };
 use self::delegate::Shared;
 pub use self::delegate::capture_now;
+pub(crate) use self::enter::enter_capture_process;
+pub use self::hardened::process_is_hardened;
 use self::reopen::{Found, Inner, State};
 use self::session::{SessionParts, find_device, new_hand_off, observe, set_delegate};
 use crate::capture::{

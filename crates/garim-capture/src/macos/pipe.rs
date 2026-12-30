@@ -24,7 +24,7 @@
     not(any(test, feature = "helper")),
     expect(
         dead_code,
-        reason = "called by the capture mode, which a later change adds"
+        reason = "the host's side, unused until the product starts a child (the switch)"
     )
 )]
 
@@ -438,15 +438,17 @@ impl<S: Sender> Notify for FrameNotify<S> {
     }
 }
 
-/// Descriptor flags, for the tests.
-#[cfg(test)]
+/// Descriptor flags, for the tests and the helper's roles.
+#[cfg(any(test, feature = "helper"))]
 pub(crate) struct Flags {
+    /// Read by the tests only.
+    #[cfg(test)]
     pub(crate) close_on_exec: bool,
     pub(crate) non_blocking: bool,
 }
 
 /// The flags of `fd`, or `None` when nothing is open on it.
-#[cfg(test)]
+#[cfg(any(test, feature = "helper"))]
 pub(crate) fn flags_of(fd: RawFd) -> Option<Flags> {
     // SAFETY: reads the descriptor's flags only.
     let (fd_flags, fl_flags) = unsafe {
@@ -456,6 +458,7 @@ pub(crate) fn flags_of(fd: RawFd) -> Option<Flags> {
         )
     };
     (fd_flags >= 0 && fl_flags >= 0).then_some(Flags {
+        #[cfg(test)]
         close_on_exec: fd_flags & libc::FD_CLOEXEC != 0,
         non_blocking: fl_flags & libc::O_NONBLOCK != 0,
     })
