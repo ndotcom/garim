@@ -283,14 +283,17 @@ fn the_entry_reads_its_state_only_through_the_one_read() {
 /// Ways out of a process other than `exit_now` and things a mode could
 /// read to decide alone. Spelled in pieces, so that this file does not
 /// contain them.
-const NOT_IN_THE_MODE: [&str; 3] = [
+const NOT_IN_THE_MODE: [&str; 5] = [
     concat!("process", "::exit"),
+    concat!("libc", "::exit("),
+    concat!("abort", "("),
     concat!("get", "ppid"),
     concat!("env", "::var"),
 ];
 
-/// The capture mode ends only by `exit_now` (`_exit`, no exit handlers),
-/// never asks for its parent, and reads no environment variable.
+/// The capture mode ends only by `exit_now` (`_exit`, no exit handlers):
+/// not by the runtime's or the C library's exit, nor by an abort. It never
+/// asks for its parent and reads no environment variable.
 #[test]
 fn the_mode_exits_only_by_exit_now() {
     for file in ["enter.rs", "backend.rs"] {

@@ -13,8 +13,17 @@
 //! default action: a report, with the handler installed) and the thread's
 //! alternate stack (without one a stack overflow dies with a report). The
 //! flags are compared by mask: the kernel may report bits the installer did
-//! not set. Every call here reads only, except the test handler's install,
-//! which only the tests and the helper binary compile.
+//! not set. The alternate stack and the mask are read on the CALLING
+//! thread, which for the entry is the main thread; a thread the standard
+//! library starts gets an alternate stack whenever the main thread has
+//! one, and the threads the system starts for AVFoundation's queues have
+//! none (ADR-0018's stated limit).
+//!
+//! The product's calls here read only. What writes is compiled only for
+//! the tests and the helper binary: the test handler's install and the
+//! core limit it sets with it, and the `cfg(test)` helpers at the end of
+//! the file that undo one part of the hardening (a signal set back to its
+//! default, a signal blocked, the alternate stack disabled).
 
 #[cfg(any(test, feature = "helper"))]
 use crate::process::hardening::MACOS_FATAL_SIGNAL_STATUS;

@@ -22,7 +22,7 @@
     not(any(test, feature = "helper")),
     expect(
         dead_code,
-        reason = "the host's side, unused until the product starts a child (the switch)"
+        reason = "the host's side, unused until the product's capture starts children (ADR-0032)"
     )
 )]
 

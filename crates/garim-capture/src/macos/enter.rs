@@ -15,12 +15,20 @@
 //! notifications need.
 //!
 //! The first exit code: before the camera thread, refusals only; on the
-//! camera thread before the neutral loop, `serve`'s 1 and 2; from the
-//! neutral loop on, the loop's own cell. A panic in Rust code on the camera
-//! thread, or in the main thread's own loop code, ends the process with 3.
-//! A panic inside a run-loop or AVFoundation callback cannot unwind through
-//! the system's C frames: it aborts, and the fatal-signal handler of the
-//! hardening ends the process with its status (70).
+//! camera thread before the neutral loop, `serve`'s 1 and 2, and 3 for a
+//! panic there; from the neutral loop on, the loop's own cell decides, with
+//! these exceptions. A panic that unwinds out of `serve` after the cell was
+//! marked (a panic in the drops at the loop's end) ends the process with 3
+//! whatever stood. A panic in the main thread's own loop code ends it with
+//! 3 whatever stood. A panic inside a run-loop or AVFoundation callback
+//! cannot unwind through the system's C frames: it aborts, and the
+//! fatal-signal handler of the hardening ends the process with its status
+//! (70).
+//!
+//! A refusal prints nothing. A panic prints the runtime's standard panic
+//! line to standard error before the exit (a child its host started has
+//! `/dev/null` there), so no panic message in this mode may format a
+//! device's name or id.
 
 use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
