@@ -48,7 +48,7 @@ check() {
     fi
 }
 
-# verdict <name> <wanted status> [pattern...]: as check-bundle-test.sh's.
+# verdict <name> <wanted status> [pattern...]: as check-bundle-fixture.sh's.
 verdict() {
     local name=$1 want=$2 ok=1 p line
     shift 2

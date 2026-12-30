@@ -122,7 +122,8 @@
 # Tools: plutil, lipo, otool, od, shasum, find, awk, grep, xattr (macOS and its
 # command-line tools); with --workspace-manifest also workspace-version.sh,
 # with --extension-version extension-version.sh, and with --i18n usage-string.sh (iconv, tr, head, wc) and
-# languages.sh (sort), all beside this script. Tests: scripts/tests/check-bundle-test.sh. Written for the bash
+# languages.sh (sort), all beside this script. Tests: scripts/tests/check-bundle-layout-test.sh,
+# check-bundle-identity-test.sh and check-bundle-contents-test.sh. Written for the bash
 # 3.2 that macOS ships.
 
 set -euo pipefail
@@ -610,7 +611,7 @@ rule_version_of_the_extensions() {
 # folders is exactly the languages languages.sh lists (a refusal of that
 # reader is a violation with its own message, and the set is not compared).
 # That these texts equal the fluent files' is a test of the assembly
-# (check-bundle-test.sh), not of this check; the extension's text is
+# (check-bundle-contents-test.sh), not of this check; the extension's text is
 # compared with its fluent file when --i18n names the repository's i18n
 # directory (usage_of_extension).
 rule_usage() {
