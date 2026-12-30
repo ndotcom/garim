@@ -25,8 +25,9 @@ use garim_capture::helper_roles::{
     CHILD_ALREADY_GONE, CHILD_JOINED, CHILD_MAPPED_NOTHING, CHILD_NOT_ADMITTED, CHILD_REFUSED,
     CHILD_WRITTEN, END_BY_ITSELF, FDS_PREFIX, FRAMES_CROSSED, HOST_ADMITTED, HOST_NOBODY_CAME,
     IDENTITY_PREFIX, OPEN_NOT_STARTED, OPEN_TIMED_OUT, OPENED, PATTERN_SEEN, PID_PREFIX,
-    RELAY_PREFIX, SECOND_TAKE_REFUSED, STARTED, STATUS_EXITED_2, STATUS_KILLED, UNCHECKED_ANSWERED,
-    VALUE_UNREAD, still_there, wait_gone,
+    READ_END_BLOCKING, READ_END_NOT_BLOCKING, RELAY_PREFIX, SECOND_TAKE_REFUSED, STARTED,
+    STATUS_EXITED_1, STATUS_EXITED_2, STATUS_EXITED_3, STATUS_KILLED, UNCHECKED_ANSWERED,
+    VALUE_TAKEN, VALUE_UNREAD, still_there, wait_gone,
 };
 
 const HELPER: &str = env!("CARGO_BIN_EXE_capture-helper");
@@ -352,12 +353,114 @@ fn a_child_whose_host_is_killed_exits() {
 }
 
 /// An unhardened child exits 2 before it reads its pipe: the 16 bytes
-/// its starter wrote are still there after its exit.
+/// its starter wrote are still there after its exit, and its reading end
+/// was not made non-blocking.
 #[test]
 fn an_unhardened_child_ends_itself_before_it_meets_anyone() {
     let lines = run(helper(), "macos-bare-start", &[helper()]);
     assert!(has(&lines, STATUS_EXITED_2), "{lines:?}");
     assert!(has(&lines, VALUE_UNREAD), "{lines:?}");
+    assert!(has(&lines, READ_END_BLOCKING), "{lines:?}");
+}
+
+/// `macos-bare-start` with these words after the executable: the child's
+/// status and what it left of its pipe.
+fn bare_start(words: &[&str]) -> Vec<String> {
+    let mut args = vec![helper_text()];
+    args.extend_from_slice(words);
+    run_words(helper(), "macos-bare-start", &args)
+}
+
+/// Refused at the entry's first check, before any descriptor: status 2,
+/// the value unread, the reading end still blocking.
+fn assert_refused_before_the_pipes(lines: &[String]) {
+    assert!(has(lines, STATUS_EXITED_2), "{lines:?}");
+    assert!(has(lines, VALUE_UNREAD), "{lines:?}");
+    assert!(has(lines, READ_END_BLOCKING), "{lines:?}");
+}
+
+/// The child states a hardening it did not make: the read-back refuses
+/// the made-up address.
+#[test]
+fn a_child_that_did_not_harden_itself_is_refused() {
+    assert_refused_before_the_pipes(&bare_start(&["child:unhardened"]));
+}
+
+/// The child hardened itself, but is told that a step failed.
+#[test]
+fn a_child_told_it_is_not_hardened_is_refused() {
+    assert_refused_before_the_pipes(&bare_start(&["child:told-unhardened"]));
+}
+
+/// The child hardened itself, but is told of no handler.
+#[test]
+fn a_child_told_of_no_handler_is_refused() {
+    assert_refused_before_the_pipes(&bare_start(&["child:no-handler-stated"]));
+}
+
+/// The host gives the product's one joined argument, and the child takes
+/// its name only through the capture start's own parser: a host that gave
+/// the prefix and the name as two arguments would make the child end with
+/// 9 and the open fail.
+#[test]
+fn the_joined_argument_reaches_the_child() {
+    let lines = run_words(
+        helper(),
+        "macos-process-host",
+        &[helper_text(), "host:joined", "macos-capture-child"],
+    );
+    assert!(has(&lines, OPENED), "{lines:?}");
+    assert!(has(&lines, FRAMES_CROSSED), "{lines:?}");
+    let ends: Vec<&String> = lines.iter().filter(|l| l.starts_with("end: ")).collect();
+    assert_eq!(ends, [END_BY_ITSELF; 3], "{lines:?}");
+}
+
+/// A hardened child whose token is not an endpoint name is refused before
+/// it touches descriptors 3 and 4. Its control is
+/// `a_well_formed_token_takes_the_pipes`.
+#[test]
+fn a_malformed_token_leaves_the_pipes_untouched() {
+    assert_refused_before_the_pipes(&bare_start(&["child:hardened", "name:garbage"]));
+}
+
+/// The control of `a_malformed_token_leaves_the_pipes_untouched`: with a
+/// well-formed name nobody checked in, the same child takes its ends,
+/// reads the value and fails the meeting.
+#[test]
+fn a_well_formed_token_takes_the_pipes() {
+    let lines = bare_start(&["child:hardened"]);
+    assert!(has(&lines, STATUS_EXITED_2), "{lines:?}");
+    assert!(has(&lines, VALUE_TAKEN), "{lines:?}");
+    assert!(has(&lines, READ_END_NOT_BLOCKING), "{lines:?}");
+}
+
+/// The real entry over the real system passes the hardening and the
+/// token and ends at its pipe's end, which its starter closed without a
+/// value: status 1. No camera is opened: the child ends before the neutral
+/// loop.
+#[test]
+fn the_real_entry_passes_its_checks_and_ends_at_the_pipes_end() {
+    let lines = bare_start(&["host:no-value", "child:real"]);
+    assert!(has(&lines, STATUS_EXITED_1), "{lines:?}");
+}
+
+/// The control of `the_real_entry_passes_its_checks_and_ends_at_the_pipes_end`:
+/// the same entry given the value reads it and fails the meeting.
+#[test]
+fn the_real_entry_with_a_value_fails_the_meeting() {
+    let lines = bare_start(&["child:real"]);
+    assert!(has(&lines, STATUS_EXITED_2), "{lines:?}");
+    assert!(has(&lines, VALUE_TAKEN), "{lines:?}");
+}
+
+/// A panic on the camera thread before it serves ends the process with 3.
+/// Without the entry's catch the main thread would serve its run loop on:
+/// the role's wait for the exit ends at its bound, the role fails, and the
+/// child is killed and reaped.
+#[test]
+fn a_panic_on_the_camera_thread_before_it_serves_exits_3() {
+    let lines = bare_start(&["child:panic-early"]);
+    assert!(has(&lines, STATUS_EXITED_3), "{lines:?}");
 }
 
 /// The helper started in the child's role as any program could, with no

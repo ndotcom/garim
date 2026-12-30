@@ -27,14 +27,29 @@ pub fn requested(first: Option<&OsStr>, more: bool) -> Option<&str> {
     })
 }
 
+/// What the starting code did to this very process before [`enter`]: its
+/// start-up hardening (ADR-0018), as the capture process checks it
+/// (ADR-0032).
+#[derive(Clone, Copy, Debug)]
+pub struct Hardening {
+    /// Whether no step of the hardening failed.
+    pub all_done: bool,
+    /// The address of the handler the hardening installed for the fatal
+    /// signals, which the child checks every one of them carries (macOS);
+    /// `None` where the system has no such step, or it was not done.
+    pub fatal_signal_handler: Option<usize>,
+}
+
 /// Becomes the capture process and never returns: the system's child with
-/// `token`, told whether this process's own hardening succeeded. Where the
-/// system has no capture process (every system but Windows today) the
-/// process exits with 2, as a refused child does. To be called on the main
-/// thread, directly after the hardening and before anything of the
-/// application (a window, the instance lock, settings, the log, a console).
-pub fn enter(token: &str, hardened: bool) -> ! {
-    crate::system_enter(token, hardened)
+/// `token`, told what this process's own hardening did. Where the system
+/// has no capture process (every system but Windows and macOS) the process
+/// exits with 2, as a refused child does. To be called on the main thread,
+/// directly after the hardening and before anything of the application (a
+/// window, the instance lock, settings, the log, a console). On macOS the
+/// child refuses (2) unless `hardening` says every step was done and this
+/// process carries exactly the handler it names.
+pub fn enter(token: &str, hardening: Hardening) -> ! {
+    crate::system_enter(token, hardening)
 }
 
 #[cfg(test)]

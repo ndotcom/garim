@@ -8,8 +8,9 @@
 //! output frame.
 //!
 //! Invariants: `cfg(target_os)` and `unsafe` appear only in the per-system
-//! backend modules, behind the capture trait (ADR-0013), and `cfg(target_os)`
-//! also in the crate root's choice among them; a capture failure or
+//! backend modules (the capture backends and the capture process's own
+//! system calls; ADR-0013, ADR-0032), and `cfg(target_os)` also in the
+//! crate root's choice among them; a capture failure or
 //! timeout becomes the neutral frame; no frame is ever written to disk
 //! (ADR-0008); after open the frame path allocates nothing.
 //!
@@ -45,7 +46,7 @@ mod linux;
 #[cfg(target_os = "macos")]
 #[expect(
     unsafe_code,
-    reason = "FFI glue to AVFoundation and CoreVideo, ADR-0013"
+    reason = "FFI glue to AVFoundation, CoreVideo, Mach, Security and the capture process's own process calls, ADR-0013, ADR-0032"
 )]
 mod macos;
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -73,21 +74,31 @@ mod windows;
 #[cfg(all(target_os = "macos", feature = "helper"))]
 #[doc(hidden)]
 pub use macos::helper_roles;
+/// For `garim-app`'s test that the child's check accepts what its `harden`
+/// installs; not an API.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use macos::process_is_hardened as macos_process_is_hardened;
 /// What a capture process checks of its own hardening (ADR-0032).
 pub use process::hardening;
-#[cfg(windows)]
-use windows::process::enter_capture_process as system_enter;
 /// Roles of the test helper binary; not an API.
 #[cfg(all(windows, feature = "helper"))]
 #[doc(hidden)]
 pub use windows::process::roles as windows_helper_roles;
+/// The Windows child is told only whether every step was done.
+#[cfg(windows)]
+fn system_enter(token: &str, hardening: capture_process::Hardening) -> ! {
+    windows::process::enter_capture_process(token, hardening.all_done)
+}
+#[cfg(target_os = "macos")]
+use macos::enter_capture_process as system_enter;
 /// No capture process exists on this system: a capture start is refused.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[expect(
     clippy::disallowed_methods,
     reason = "a capture start exits before anything of the application exists; nothing to clean up"
 )]
-fn system_enter(_token: &str, _hardened: bool) -> ! {
+fn system_enter(_token: &str, _hardening: capture_process::Hardening) -> ! {
     std::process::exit(2)
 }
 // Test hooks for `tests/delay_load.rs` (test-only feature `fake`).
