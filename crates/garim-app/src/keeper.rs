@@ -190,7 +190,9 @@
 //! that returns a loop is kept whatever the question said, and one that
 //! panics is a failure whatever it said. What is not cut: an open that
 //! runs in this process once begun, a device listing, a permission
-//! question once asked. Stated limits: a reader that arrives after the
+//! question once asked, and the capture's own wait for an earlier capture
+//! process to exit (a start that reaches it is not left there). Stated
+//! limits: a reader that arrives after the
 //! start's count does not protect it (the next turn starts again); a
 //! source that answers no count (`LoopSource::readers` is `None`) counts
 //! no reader, so a hide gives up a start whose loop, once running, its
@@ -1837,9 +1839,9 @@ impl Keeper {
     /// it; a stop under way finishes first, and a loop a start returned is
     /// stopped. The thread then waits, with no bound of its own, until the
     /// camera of the last stop, or what the last start left behind, has
-    /// ended (its ending says so): after a failed start whose capture
-    /// process never exits, a quit takes [`Keeper::quit_and_wait`]'s whole
-    /// bound.
+    /// ended (its ending says so): after a failed or given-up start whose
+    /// capture process never exits, a quit takes [`Keeper::quit_and_wait`]'s
+    /// whole bound.
     pub fn begin_quit(&self) {
         let mut state = self.shared.lock();
         state.quit = true;
@@ -3310,7 +3312,11 @@ fn give_up_rule(state: &State, shared: &Shared, now: Instant, reader_counted: bo
 /// each ask takes the lock for one read (`give_up_rule`, with
 /// `reader_counted`, the turn's count, at the keeper's clock), and once
 /// the answer was no it stays no. An `Err` returned after a no is the
-/// give-up, not a failure; an `Err` before any no, and a panic, are.
+/// give-up, not a failure; an `Err` before any no, and a panic, are. The
+/// keeper decides by its own latch alone, never by the error's kind or by
+/// what is shown when the start returns, so a real failure that the source
+/// returns after it was answered no is taken as the give-up (the keeper
+/// cannot tell the two apart), and the next start meets that failure again.
 fn start(
     shared: &Shared,
     source: &mut dyn LoopSource,
@@ -3437,8 +3443,8 @@ fn start(
 /// nothing.
 #[expect(
     clippy::large_enum_variant,
-    reason = "made once per start and moved at once into the keeper's own slots; \
-              the `Option<Current>` it replaces was as large"
+    reason = "made once per start and moved at once into the keeper's own slot; \
+              a box would add an allocation per start for nothing"
 )]
 enum StartOutcome {
     Running(Current),
@@ -5866,10 +5872,12 @@ mod tests {
 
     /// A source whose every start asks its question `asks` times, each
     /// when the test says "ask now" on one channel, and sends each answer
-    /// back on another; then it returns what `end` scripts, whatever the
+    /// back on another; then, with `hold`, it waits for one more "ask now"
+    /// without asking; then it returns what `end` scripts, whatever the
     /// answers were. A sender that is dropped lets every wait through.
     struct SteppedStart {
         asks: usize,
+        hold: bool,
         end: SteppedEnd,
         leftover: Leftover,
         ask_now: std::sync::mpsc::Receiver<()>,
@@ -5896,6 +5904,9 @@ mod tests {
                     break;
                 }
                 let _ = self.answers.send(wanted());
+            }
+            if self.hold {
+                let _ = self.ask_now.recv();
             }
             match self.end {
                 SteppedEnd::Loop => {
@@ -5935,6 +5946,9 @@ mod tests {
     #[derive(Clone)]
     struct Script {
         asks: usize,
+        /// The start waits for the test once more after its asks
+        /// ([`Stepped::release`]) before it returns.
+        hold: bool,
         end: SteppedEnd,
         leftover: Leftover,
         readers: Option<ReaderCount>,
@@ -5946,6 +5960,7 @@ mod tests {
     fn script(asks: usize, end: SteppedEnd) -> Script {
         Script {
             asks,
+            hold: false,
             end,
             leftover: Leftover::Nothing,
             readers: None,
@@ -5976,6 +5991,18 @@ mod tests {
         left_asked: Arc<std::sync::atomic::AtomicU64>,
         origin: Instant,
         seen: Arc<Mutex<Vec<Seen>>>,
+        /// The leftover's cell, ended when the rig drops.
+        cell: Option<Arc<Mutex<EndState>>>,
+    }
+
+    /// A leftover still ending would keep the dropped keeper's thread
+    /// polling until the test process exits.
+    impl Drop for Stepped {
+        fn drop(&mut self) {
+            if let Some(cell) = &self.cell {
+                tell(cell, EndState::Ended(How::Terminated));
+            }
+        }
     }
 
     /// How long a test waits for one answer of a stepped start.
@@ -5999,6 +6026,7 @@ mod tests {
             };
             let source = Box::new(SteppedStart {
                 asks: script.asks,
+                hold: script.hold,
                 end: script.end,
                 leftover: script.leftover,
                 ask_now,
@@ -6017,7 +6045,7 @@ mod tests {
             let keeper = Keeper::spawn_with(source, settings, script.camera, timing)
                 .expect("the keeper starts");
             let seen = Arc::new(Mutex::new(Vec::new()));
-            keeper.set_wake(record_into(&keeper, &seen, cell));
+            keeper.set_wake(record_into(&keeper, &seen, cell.clone()));
             keeper.set_tray_present(true);
             keeper.allow_reader_starts(script.reader_starts);
             keeper.shown(origin);
@@ -6029,6 +6057,7 @@ mod tests {
                 left_asked,
                 origin,
                 seen,
+                cell,
             }
         }
 
@@ -6036,6 +6065,11 @@ mod tests {
         fn ask(&self) -> bool {
             self.ask_now.send(()).expect("the source waits");
             self.answers.recv_timeout(STEP).expect("the start answered")
+        }
+
+        /// Lets a held start ([`Script::hold`]) return.
+        fn release(&self) {
+            self.ask_now.send(()).expect("the source waits");
         }
 
         fn wait(&self, until: impl FnMut(&LoopView) -> bool) -> LoopView {
@@ -6234,6 +6268,36 @@ mod tests {
         assert_eq!(kept.start_error, None);
         assert_ne!(kept.phase, Phase::Starting);
         stepped.no_more_answers();
+        // Hidden, no reader counted, signals that keep nothing: the next
+        // turn stops it, which bounds how long the camera stays open.
+        let stopped = stepped.wait(|view| {
+            view.generation == 1 && matches!(view.phase, Phase::Idle | Phase::Stopping)
+        });
+        assert_eq!(stopped.start_error, None);
+    }
+
+    #[test]
+    fn an_error_after_only_yes_answers_is_a_failure_though_the_window_is_hidden_at_return() {
+        let mut held = script(1, SteppedEnd::Fail(REFUSED));
+        held.hold = true;
+        let stepped = Stepped::new(held);
+        stepped.starting();
+        assert!(stepped.ask(), "shown at the ask");
+        stepped.keeper.not_shown();
+        stepped.release();
+        let idle = stepped.wait(|view| view.phase == Phase::Idle);
+        assert_eq!(idle.start_error.map(|error| error.error), Some(REFUSED));
+        assert!(stepped.keeper.shared.lock().failed.is_some());
+        stepped.no_more_answers();
+    }
+
+    #[test]
+    fn a_capture_other_error_with_no_no_is_a_failure() {
+        let other = StageError::capture(CaptureErrorKind::Other);
+        let stepped = Stepped::new(script(0, SteppedEnd::Fail(other)));
+        let idle = stepped.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+        assert_eq!(idle.start_error.map(|error| error.error), Some(other));
+        assert!(stepped.keeper.shared.lock().failed.is_some());
     }
 
     #[test]
@@ -6332,6 +6396,8 @@ mod tests {
         tell(&cell, EndState::Ended(How::Terminated));
         let idle = stepped.wait(|view| view.phase == Phase::Idle);
         assert_eq!(idle.camera_end, CameraEnd::NotAwaited);
+        // A settle that re-armed the start would start it at the next turn.
+        stepped.turns(2);
         assert_eq!(stepped.starts(), 1, "a failed start waits for its re-arm");
     }
 

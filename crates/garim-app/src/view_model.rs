@@ -1307,7 +1307,10 @@ impl StateView {
 ///    [`Row::ClosingCamera`]; for a failed start it stands above that
 ///    start's error row. When the end returns, the row is what it would be
 ///    anyway ("getting ready" as soon as a start begins, "stopped" for a
-///    loop that died, the failed start's own row).
+///    loop that died, the failed start's own row). Rule 3a stands ahead of
+///    the failed-start rows, so while a capture process left by a failed
+///    start has not exited, and for good when it never exits, the start's
+///    own error is not shown.
 /// 4. Camera permission is off. No frame is then captured, so a policy that
 ///    says "covered" is stale and must not win. While the system's prompt
 ///    is still up ([`Facts::access`] is `Access::Pending`) the row is
