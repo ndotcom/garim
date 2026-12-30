@@ -201,9 +201,10 @@ struct OpenRequest {
 #[derive(Default)]
 struct Cell {
     request: Mutex<Option<OpenRequest>>,
-    /// The code the channel thread is ending the process with; 0 before.
-    /// Read by the camera thread, so that where `exit` ends only its own
-    /// thread (the fake) the camera thread ends too.
+    /// The code the process is ending with: the first decided, by either
+    /// thread (the camera path marks it at `run_until`'s return); 0
+    /// before. Read by the camera thread, so that where `exit` ends only
+    /// its own thread (the fake) the camera thread ends too.
     ended: AtomicU8,
     turn: Condvar,
 }
@@ -214,11 +215,20 @@ impl Cell {
         self.turn.notify_all();
     }
 
-    fn end(&self, code: u8) {
+    /// Marks the code the process ends with and returns the code that
+    /// stands: the first one marked. A later mark changes nothing.
+    fn end(&self, code: u8) -> u8 {
         let guard = lock(&self.request);
-        self.ended.store(code, Ordering::SeqCst);
+        let stands = match self
+            .ended
+            .compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => code,
+            Err(first) => first,
+        };
         drop(guard);
         self.turn.notify_all();
+        stands
     }
 
     fn ended(&self) -> Option<u8> {
@@ -278,10 +288,9 @@ impl Assembly {
     }
 }
 
-/// Marks the cell ended and exits the process with `code`.
+/// Marks the cell ended and exits the process with the code that stands.
 fn end(cell: &Cell, exit: &Exit, code: u8) -> ! {
-    cell.end(code);
-    exit(code)
+    exit(cell.end(code))
 }
 
 /// The channel thread's body: reads records until the channel ends, which
@@ -326,6 +335,14 @@ fn read_requests(
 /// keeps its main thread for its run loop). `hardened` is the outcome of
 /// the process's own hardening: false refuses (2) before any camera is
 /// opened.
+///
+/// The code this returns is the one the process ends with when the
+/// channel thread ends it later: the code marked first, by this function
+/// at its return or by the channel thread before it, stands for both. Not
+/// covered: the host may end the child first (its own terminate, or its
+/// letting go in answer to a record the child sent, such as `Failed`,
+/// before this function has returned); a backend's host watch and
+/// `StateSink::report`/`Logger::log` end the process with 1 directly.
 pub(crate) fn run_until<S, R, Tx, Rx, W, N>(
     system: &S,
     side: ChildSide<R, Tx, Rx, W, N>,
@@ -364,7 +381,12 @@ where
         notify: &mut notify,
         cell: &cell,
     };
-    catch_unwind(AssertUnwindSafe(|| camera.run(system, hardened))).unwrap_or(EXIT_PANICKED)
+    let code =
+        catch_unwind(AssertUnwindSafe(|| camera.run(system, hardened))).unwrap_or(EXIT_PANICKED);
+    // Marked before this function's locals drop: dropping the sender ends
+    // the channel for the host, whose answer could otherwise let the
+    // channel thread exit with 1 first.
+    cell.end(code)
 }
 
 /// What the camera thread works with.
@@ -499,7 +521,7 @@ fn kind_of(error: StageError) -> CaptureErrorKind {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -581,6 +603,17 @@ mod tests {
 
     impl Child {
         fn start(system: FakeSystem, records_to_host: usize, hardened: bool) -> Child {
+            Child::start_with(system, records_to_host, hardened, |code| code)
+        }
+
+        /// As [`Child::start`]; the camera thread passes `run_until`'s code
+        /// through `after` before it exits with what `after` returns.
+        fn start_with(
+            system: FakeSystem,
+            records_to_host: usize,
+            hardened: bool,
+            after: impl FnOnce(u8) -> u8 + Send + 'static,
+        ) -> Child {
             let process = FakeProcess::new();
             let closing = system.clone();
             // A process that exits takes its camera system with it.
@@ -591,7 +624,7 @@ mod tests {
             let running = system.clone();
             let camera_thread = process.spawn(move || {
                 let code = run_until(&running, side, hardened);
-                exit(code)
+                exit(after(code))
             });
             Child {
                 process,
@@ -896,6 +929,61 @@ mod tests {
         child.ask_to_open(START);
         assert_eq!(child.process.wait_code(), EXIT_PANICKED);
         assert_eq!(child.finish(), EXIT_PANICKED);
+    }
+
+    #[test]
+    fn the_first_ended_code_stands() {
+        let cell = Cell::default();
+        assert_eq!(cell.end(EXIT_REFUSED), EXIT_REFUSED);
+        assert_eq!(cell.end(EXIT_PANICKED), EXIT_REFUSED);
+        assert_eq!(cell.end(EXIT_CHANNEL_ENDED), EXIT_REFUSED);
+        assert_eq!(cell.ended(), Some(EXIT_REFUSED));
+    }
+
+    /// A child whose camera thread stops between `run_until`'s return and
+    /// its exit: the code returned, and the sender that lets it go on.
+    fn held_after_return(
+        system: FakeSystem,
+        hardened: bool,
+    ) -> (Child, mpsc::Receiver<u8>, mpsc::Sender<()>) {
+        let (returned_tx, returned) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let child = Child::start_with(system, ROOMY, hardened, move |code| {
+            let _ = returned_tx.send(code);
+            let _ = held.recv();
+            code
+        });
+        (child, returned, release)
+    }
+
+    /// The host ends the channel after `run_until` returned `code` and
+    /// before the camera thread exits: the channel thread's exit is the
+    /// first one recorded, and it must carry `code`, not the channel's 1.
+    fn the_returned_code_stands_then_finish(
+        mut child: Child,
+        returned: &mpsc::Receiver<u8>,
+        release: mpsc::Sender<()>,
+        code: u8,
+    ) {
+        assert_eq!(returned.recv(), Ok(code));
+        child.to_child = None;
+        assert_eq!(child.process.wait_code(), code);
+        drop(release);
+        assert_eq!(child.finish(), code);
+    }
+
+    #[test]
+    fn a_panics_3_stands_when_the_channel_ends_after_the_return() {
+        let (mut child, returned, release) =
+            held_after_return(FakeSystem::new().panicking_open(), true);
+        child.ask_to_open(START);
+        the_returned_code_stands_then_finish(child, &returned, release, EXIT_PANICKED);
+    }
+
+    #[test]
+    fn a_refusals_2_stands_when_the_channel_ends_after_the_return() {
+        let (child, returned, release) = held_after_return(FakeSystem::new(), false);
+        the_returned_code_stands_then_finish(child, &returned, release, EXIT_REFUSED);
     }
 
     #[test]
