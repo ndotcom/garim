@@ -605,7 +605,8 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
     /// interruption is carried onto frames after it. It is no loss (the
     /// child lives and owes no reopen), so the policy is told `state`, not
     /// `lost`. A frame already in the ring is handed on first, in the old
-    /// generation, so the count the policy sees includes it; a frame torn
+    /// generation, so the count the policy sees includes it (unless every
+    /// slot is held: then it is dropped and not counted); a frame torn
     /// now or written after the record goes out after `Busy`, in the new
     /// generation: the same race as in process, where the notification and
     /// the capture callback share one publisher. The policy is told before

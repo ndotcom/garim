@@ -542,7 +542,9 @@ fn an_interruption_reported_by_the_child_is_busy_in_every_mailbox_and_a_new_gene
 }
 
 /// The policy hears of the interruption before the receivers do, as a
-/// loss is told (`publish_loss`).
+/// loss is told (`publish_loss`). Kept beside the frame-in-the-ring row,
+/// which asserts the same count: this one pins the order with no frame
+/// involved.
 #[test]
 fn an_interruption_tells_the_policy_before_the_error_is_published() {
     let rig = Rig::new();
