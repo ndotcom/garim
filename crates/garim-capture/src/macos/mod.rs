@@ -80,6 +80,7 @@ pub mod helper_roles;
 mod mach;
 mod peer;
 mod pipe;
+mod policy;
 mod rendezvous;
 mod reopen;
 mod session;
