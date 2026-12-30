@@ -47,26 +47,12 @@ use crate::process::seams::{Exited, Sender};
 /// The capture mode on Windows, given the token's text and whether the
 /// process's own hardening succeeded. Does not return: every way out ends
 /// the process with its code.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "the capture mode's entry calls it from the switch on (ADR-0032); the helper's roles use `run_with`"
-    )
-)]
 pub(crate) fn enter(token: &OsStr, hardened: bool) -> ! {
     sys::end_this_process(run(token, hardened, Hooks::NONE))
 }
 
 /// The steps of [`enter`] up to its exit, with Media Foundation; returns
 /// the code.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "the capture mode's entry calls it from the switch on (ADR-0032); the helper's roles use `run_with`"
-    )
-)]
 fn run(token: &OsStr, hardened: bool, hooks: Hooks) -> u8 {
     run_with(&MediaFoundation, token, hardened, hooks)
 }

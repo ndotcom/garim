@@ -5,7 +5,9 @@
 //! kill-on-close job, and its side, which takes its handles from the
 //! process its token names and checks their kinds before it maps or waits
 //! on anything. The in-process backend (`MediaFoundation`) is what the
-//! child opens; nothing here is on the product's path until the switch.
+//! child opens. The child's side is entered from `main`
+//! (`enter_capture_process`); no product path starts a child until the
+//! switch, so the host's side is used by the tests and the helper alone.
 //!
 //! Every `unsafe` of this backend is in `sys`.
 
@@ -22,3 +24,10 @@ mod spawn;
 mod sys;
 #[cfg(test)]
 mod tests;
+
+/// Becomes the capture process with `token` (the text after the argument's
+/// prefix) and never returns; every refusal ends the process with 2 (the
+/// other codes: `process::child`).
+pub(crate) fn enter_capture_process(token: &str, hardened: bool) -> ! {
+    enter::enter(std::ffi::OsStr::new(token), hardened)
+}

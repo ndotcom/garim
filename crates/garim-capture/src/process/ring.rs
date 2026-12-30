@@ -917,6 +917,20 @@ mod tests {
         assert!(Writer::new(&words, s, START).is_some());
     }
 
+    /// The child maps whole pages before it knows the size: a region
+    /// longer than the ring is accepted, one shorter is refused.
+    #[test]
+    fn a_writer_accepts_a_longer_region_and_refuses_a_shorter_one() {
+        let s = size(4, 2);
+        let needed = words_for(s).unwrap();
+        let longer: Vec<AtomicU64> = (0..needed + 100).map(|_| AtomicU64::new(0)).collect();
+        init(&longer, s, START);
+        let mut writer = Writer::new(&longer, s, START).unwrap();
+        publish_n(&mut writer, s, 1);
+        assert!(Writer::new(&longer[..needed], s, START).is_some());
+        assert!(Writer::new(&longer[..needed - 1], s, START).is_none());
+    }
+
     #[test]
     fn the_counters_cross() {
         let s = size(4, 2);
