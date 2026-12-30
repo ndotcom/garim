@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use garim_core::{CaptureErrorKind, FrameSize, StageError};
 
+use super::super::owner::OPEN_BOUND;
 use super::super::{MediaFoundation, capture_now};
 use super::channel::{EventWake, QueueReceiver, QueueSender, incoming};
 use super::memory::{Direction, WinRegion, region_bytes};
@@ -163,10 +164,26 @@ impl Backend for WindowsBackend {
     }
 }
 
-/// How long a host waits for its child to say it opened: above the
-/// child's own open bound of 10 s (`OPEN_BOUND`), so that the child's own
-/// answer, not this wait, decides an open that is slow.
-const READY_BOUND: Duration = Duration::from_secs(15);
+/// How long a capture child may take to come up before its own open is
+/// counted: from the process's creation until its owner thread begins the
+/// open (the loader, `main`'s hardening, the entry's read-back and
+/// handles, reading `Open`, and the first load of the three Media
+/// Foundation libraries). 10 s: Firefox allows a utility process the same
+/// from its spawn to its "init completed"
+/// (`dom.ipc.utilityProcess.startup_timeout_ms`, 10000); Chromium's
+/// launcher sets no bound and VS Code allows 60 s for each stage of its
+/// extension host's start. Not the keeper's `START_ALLOWANCE` (a started
+/// loop's first feed) and not the camera filter's `kStartAllowanceMs` (a
+/// host's start seen from a reader).
+pub(super) const CHILD_START_ALLOWANCE: Duration = Duration::from_secs(10);
+
+/// How long a host waits for its child to say it opened, counted from
+/// after the child's process exists: the child's start allowance plus the
+/// child's own open bound (`OPEN_BOUND`), so that a child that came up
+/// within its allowance answers an open that is slow itself (`Failed`,
+/// with its kind) and this wait (`Timeout`) is left for a child that did
+/// not come up or does not answer. Near the sum either may come first.
+pub(super) const READY_BOUND: Duration = CHILD_START_ALLOWANCE.saturating_add(OPEN_BOUND);
 
 /// The one process capture of this process: its gate is the one child at
 /// a time.
@@ -222,9 +239,10 @@ pub(super) fn open_through<B: Backend, L: Capture + Send + Sync + 'static>(
 /// backend answered `Busy` there), after waiting up to
 /// [`END_FINAL_BOUND`](crate::END_FINAL_BOUND) for one that was
 /// terminated, and when no child could be started or asked to open; the
-/// child's own kind when its open failed; `Timeout` past 15 s; and `Other`
-/// for a child that ended or wrote what a child never writes, and when the
-/// reader thread cannot be started.
+/// child's own kind when its open failed; `Timeout` when the child has not
+/// answered within 20 s (10 s for it to come up and its own 10 s open
+/// bound); and `Other` for a child that ended or wrote what a child never
+/// writes, and when the reader thread cannot be started.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsCapture;
 

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use garim_core::{CaptureErrorKind, FrameSize, StageError};
 
-use super::super::backend::{WindowsBackend, open_through};
+use super::super::super::owner::OPEN_BOUND;
+use super::super::backend::{CHILD_START_ALLOWANCE, READY_BOUND, WindowsBackend, open_through};
 use super::super::spawn::{Hooks, job};
 use super::super::sys;
 use crate::capture::{CaptureRequest, Device, DeviceId, EndState, Ends, Haste, WhenGone};
@@ -128,7 +129,11 @@ fn a_size_no_ring_holds_is_a_start_error() {
     assert_eq!(called.load(Ordering::SeqCst), 0);
 }
 
-const READY: Duration = Duration::from_secs(15);
+#[test]
+fn the_ready_bound_is_the_childs_start_allowance_plus_its_open_bound() {
+    assert_eq!(READY_BOUND, CHILD_START_ALLOWANCE + OPEN_BOUND);
+    assert_eq!(CHILD_START_ALLOWANCE, Duration::from_secs(10));
+}
 
 fn kind(error: StageError) -> CaptureErrorKind {
     match error.stage {
@@ -157,8 +162,12 @@ impl Rig {
         let clock = FakeClock::new(Duration::from_secs(100));
         let backend = FakeBackend::new(&clock, 64);
         let listing = FakeListing::new();
-        let capture =
-            ProcessCapture::new(backend.clone(), listing.clone(), clock.as_clock(), READY);
+        let capture = ProcessCapture::new(
+            backend.clone(),
+            listing.clone(),
+            clock.as_clock(),
+            READY_BOUND,
+        );
         Rig {
             clock,
             backend,
