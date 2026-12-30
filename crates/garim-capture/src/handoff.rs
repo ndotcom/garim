@@ -554,7 +554,10 @@ impl Drop for Publisher {
         target_os = "linux",
         windows
     )),
-    expect(dead_code, reason = "the first system backend (A6 task 2) calls it")
+    expect(
+        dead_code,
+        reason = "only the capture process's host closes through it (ADR-0032)"
+    )
 )]
 pub(crate) struct Closer(Box<[Arc<Mailbox>]>);
 
@@ -566,7 +569,10 @@ pub(crate) struct Closer(Box<[Arc<Mailbox>]>);
         target_os = "linux",
         windows
     )),
-    expect(dead_code, reason = "the first system backend (A6 task 2) calls it")
+    expect(
+        dead_code,
+        reason = "only the capture process's host closes through it (ADR-0032)"
+    )
 )]
 impl Closer {
     /// Marks every mailbox closed and lets go of what waits in it; may be
@@ -586,7 +592,10 @@ impl Closer {
         target_os = "linux",
         windows
     )),
-    expect(dead_code, reason = "the first system backend (A6 task 2) calls it")
+    expect(
+        dead_code,
+        reason = "only the capture process's host closes through it (ADR-0032)"
+    )
 )]
 impl Publisher {
     /// A [`Closer`] of this publisher's mailboxes; allocates, so it is

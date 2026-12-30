@@ -1370,7 +1370,9 @@ impl HeldRead {
     }
 
     fn wait_held(&self) {
-        self.held.recv().unwrap();
+        spin_until("the reader held at its clock read", || {
+            self.held.try_recv().is_ok()
+        });
     }
 
     fn release(&self) {
@@ -1390,10 +1392,20 @@ fn reader_waits(rig: &Rig) -> Arc<AtomicU64> {
     entered
 }
 
-fn until_at_least(count: &AtomicU64, n: u64) {
-    while count.load(Ordering::SeqCst) < n {
+/// Yields until `done`; a wait that outlasts a generous count of yields
+/// fails the test with `what` instead of hanging it.
+fn spin_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..50_000_000_u64 {
+        if done() {
+            return;
+        }
         thread::yield_now();
     }
+    panic!("waited too long for {what}");
+}
+
+fn until_at_least(count: &AtomicU64, n: u64) {
+    spin_until("the reader's waits", || count.load(Ordering::SeqCst) >= n);
 }
 
 /// Writes child 0's `n`-th frame (the ones before it again, as a fresh
@@ -1422,9 +1434,10 @@ fn hold_the_reader_before_a_hand_over(rig: &Rig, held: &HeldRead, waits: &Atomic
 
 /// Waits until the publisher has handed over `count` frames.
 fn until_published(rig: &Rig, count: u64) {
-    while rig.backend.book().counts_now().0 < count {
-        thread::yield_now();
-    }
+    let book = rig.backend.book();
+    spin_until("the publisher's hand-overs", || {
+        book.counts_now().0 >= count
+    });
 }
 
 /// What a receiver is told now; a frame there fails the test.
@@ -1450,10 +1463,13 @@ fn no_frame_is_handed_out_after_end_returned() {
     let turns = thread::Builder::new()
         .name(String::from("garim-capture-ring"))
         .spawn(move || {
-            while book.counts_now().0 == 0 {
+            for _ in 0..100_000 {
+                if book.counts_now().0 != 0 {
+                    return reader;
+                }
                 reader.turn();
             }
-            reader
+            panic!("waited too long for the reader's first hand-over");
         })
         .unwrap();
     hold_the_reader_before_a_hand_over(&rig, &held, &waits, 1);
@@ -1508,6 +1524,52 @@ fn a_frame_waiting_at_the_end_is_not_handed_out() {
     held.release();
     until_published(&rig, 2);
     assert_eq!(told_now(&mut receivers), CaptureErrorKind::Other);
+    finish_ending(&rig, &mut *ending, start);
+}
+
+/// A receiver blocked in a long wait as the end comes is woken by the end
+/// itself with `capture(Other)`, not left to its timeout nor to the
+/// reader's later drop of its publisher. The tests here
+/// cannot see the mailbox's waiter count, so the receiver's thread signals
+/// just before its call and the test yields a while after; the join is
+/// bounded, so a missing wake fails the test instead of hanging it.
+#[test]
+fn a_receiver_blocked_at_the_end_returns_other_at_once() {
+    let rig = Rig::new();
+    // The reader is held at its first wait until the join, so its
+    // publisher, whose drop would wake the receiver too, outlives it.
+    let (entered, held) = std::sync::mpsc::channel();
+    let (go, release) = std::sync::mpsc::channel::<()>();
+    let mut once = true;
+    rig.backend.on_next_wake_entry(Box::new(move || {
+        if once && thread::current().name() == Some("garim-capture-ring") {
+            once = false;
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    }));
+    let (camera, mut receivers) = rig.open();
+    spin_until("the reader held at its first wait", || {
+        held.try_recv().is_ok()
+    });
+    let mut receiver = receivers.remove(0);
+    let (calling, called) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let _ = calling.send(());
+        receiver
+            .next_frame(Duration::from_secs(86_400))
+            .map(|_| ())
+            .map_err(kind)
+    });
+    spin_until("the receiver's call", || called.try_recv().is_ok());
+    for _ in 0..100_000 {
+        thread::yield_now();
+    }
+    let start = Instant::now();
+    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
+    spin_until("the receiver's wake", || waiter.is_finished());
+    assert_eq!(waiter.join().unwrap(), Err(CaptureErrorKind::Other));
+    go.send(()).unwrap();
     finish_ending(&rig, &mut *ending, start);
 }
 
