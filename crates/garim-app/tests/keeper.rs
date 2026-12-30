@@ -87,7 +87,17 @@ enum Attempt {
     /// Moves the keeper's clock forward by this much, then starts: a start
     /// that waited (on a permission prompt) that long.
     AdvanceThenStart(Duration),
+    /// Moves the keeper's clock forward by this much, then asks whether
+    /// the start is still wanted (`LoopSource::start_while`): gives it up
+    /// with [`GIVEN_UP`] on a no, else starts.
+    AdvanceThenAsk(Duration),
 }
+
+/// What a start the rig gave up returns: of no particular kind.
+const GIVEN_UP: StageError = StageError {
+    stage: Stage::Capture(CaptureErrorKind::Other),
+    recovery: Recovery::Restart,
+};
 
 type Attempts = Arc<dyn Fn(u64) -> Attempt + Send + Sync>;
 type Setups = Arc<dyn Fn(u64) -> Setup + Send + Sync>;
@@ -482,6 +492,8 @@ impl LoopSource for FakeSource {
                 return Err(error);
             }
             Attempt::AdvanceThenStart(by) => *self.clock.lock().unwrap() += by,
+            // Asked in `start_while`, which comes here only on a yes.
+            Attempt::AdvanceThenAsk(_) => {}
         }
         let setup = Setup {
             settings,
@@ -506,6 +518,24 @@ impl LoopSource for FakeSource {
             reopen: self.reopen(),
             reopening: self.reopening(),
         })
+    }
+
+    /// Every attempt but [`Attempt::AdvanceThenAsk`] asks nothing, as a
+    /// source whose start cannot be left.
+    fn start_while(
+        &mut self,
+        settings: Settings,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Started, StageError> {
+        let k = self.starts.lock().unwrap().len() as u64;
+        if let Attempt::AdvanceThenAsk(by) = (self.attempts)(k) {
+            *self.clock.lock().unwrap() += by;
+            if !wanted() {
+                self.starts.lock().unwrap().push(settings);
+                return Err(GIVEN_UP);
+            }
+        }
+        self.start(settings)
     }
 
     fn access(&self) -> Option<Access> {
@@ -2112,6 +2142,24 @@ fn the_lease_lapsing_stops_the_camera() {
     let _ = rig.keeper().take_preview();
     rig.stopped();
     assert_eq!(rig.starts(), 1);
+}
+
+/// The window's pass is dated at the keeper's clock; the start moves the
+/// clock past the lease, as a start that waited that long with no drawn
+/// pass, and then asks: the window no longer counts as shown and no reader
+/// was counted, so the start is given up: no failure, no loop, no start
+/// again while no pass comes.
+#[test]
+fn a_window_start_that_outlives_the_lease_without_a_drawn_pass_is_given_up() {
+    let rig = rig_attempting(Arc::new(|_| Attempt::AdvanceThenAsk(PASS_LEASE + TICK)));
+    rig.keeper().shown(rig.now());
+    // The start is counted when it begins, in `Starting`.
+    let idle = rig.wait(|view| rig.starts() == 1 && view.phase == Phase::Idle);
+    assert_eq!(idle.start_error, None, "given up, not failed");
+    assert_eq!(idle.generation, 0);
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1);
+    assert_eq!(rig.view().phase, Phase::Idle);
 }
 
 #[test]

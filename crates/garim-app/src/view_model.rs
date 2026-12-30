@@ -793,7 +793,8 @@ pub struct Facts {
     /// settings are replaced while the window is shown. Set by the window's
     /// drawn pass; false on facts of a pass that is not drawn.
     pub tray_unconfirmed: bool,
-    /// Whether a stop still waits for its camera to be ended
+    /// Whether a stop still waits for its camera to be ended, or a start
+    /// that gave no loop for a capture process it left behind
     /// (`LoopView::camera_end`), from the same keeper view as the rest. Read
     /// by rule 3a of [`window_row`] and rule 4 of [`tray::tray_view`].
     pub camera_end: CameraEnd,
@@ -1300,11 +1301,13 @@ impl StateView {
 ///    stopped.
 /// 3. A meeting app uses the normal camera.
 ///
-///    3a. A stop waits for its camera's end ([`Facts::camera_end`]):
+///    3a. A stop waits for its camera's end, or a start that gave no loop
+///    for a capture process it left behind ([`Facts::camera_end`]):
 ///    [`Row::CameraNotReleased`] once the wait is overdue, else
-///    [`Row::ClosingCamera`]. When the end returns, the row is what it would
-///    be anyway ("getting ready" as soon as a start begins, "stopped" for a
-///    loop that died).
+///    [`Row::ClosingCamera`]; for a failed start it stands above that
+///    start's error row. When the end returns, the row is what it would be
+///    anyway ("getting ready" as soon as a start begins, "stopped" for a
+///    loop that died, the failed start's own row).
 /// 4. Camera permission is off. No frame is then captured, so a policy that
 ///    says "covered" is stale and must not win. While the system's prompt
 ///    is still up ([`Facts::access`] is `Access::Pending`) the row is
