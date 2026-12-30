@@ -1707,12 +1707,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // The still and its runtime switches are checked before anything
-    // starts; reading the file starts no thread.
     // The feeder's capture times count from here, and so does the poison
     // rule's; making an instant starts no thread, so the settling below
     // still runs before any thread exists.
     let fed_from = Instant::now();
+    // The still and its runtime switches are checked before anything
+    // starts; reading the file starts no thread.
     let face = match still.map(|still| still_read(&still).map(|frame| (still, frame))) {
         Some(Ok(read)) => LoopFace::Still(read),
         Some(Err(words)) => {
@@ -2682,7 +2682,7 @@ mod tests {
         );
         for (mode, cameras, row, action, strip) in wanted {
             let setups = loop_setups(Face::Square, Model::Missing, Some(mode), |_| None).unwrap();
-            let (keeper, _feeds, stored) = row_keeper(mode, cameras, setups, rule, fixed);
+            let (keeper, feeds, stored) = row_keeper(mode, cameras, setups, rule, fixed);
             let failed = |view: &LoopView| view.start_error.is_some();
             let mut view = keeper
                 .wait_for_view(failed, LOOKS)
@@ -2698,6 +2698,10 @@ mod tests {
             if let Some(id) = strip {
                 assert_eq!(shown.strip().map(Message::id), Some(id), "{mode:?}");
             }
+            // A failed start never starts the inner source: no loop, so no
+            // feed was handed out.
+            let fed = feeds.try_recv().err();
+            assert_eq!(fed, Some(mpsc::TryRecvError::Empty), "{mode:?}");
         }
     }
 
@@ -2705,6 +2709,28 @@ mod tests {
     /// [`POISON_AFTER_MS`], every later loop's at its first read.
     fn test_poison(k: u64) -> Option<u64> {
         Some(if k == 0 { POISON_AFTER_MS } else { 0 })
+    }
+
+    /// The binary's own rule poisons only under the two values that end a
+    /// loop by itself: loop one some time after the feeder's start, every
+    /// later loop at its first read.
+    #[test]
+    fn the_binary_poison_rule_ends_only_the_two_ending_values() {
+        // One reading, an origin for the rule's elapsed time only: no
+        // assertion rests on how much time passed, only on the lower bound
+        // the rule adds.
+        let start = Instant::now();
+        for (word, mode, _) in ROW_WORDS {
+            let rule = poison_rule(Some(mode), start);
+            let ends = matches!(mode, RowMode::LastSent | RowMode::NotReleased);
+            let later = ends.then_some(0);
+            assert_eq!(rule(1), later, "{word}");
+            assert_eq!(rule(7), later, "{word}");
+            let first = rule(0);
+            assert_eq!(first.is_some(), ends, "{word}");
+            assert!(first.is_none_or(|ms| ms >= POISON_AFTER_MS), "{word}");
+        }
+        assert_eq!(poison_rule(None, start)(0), None);
     }
 
     /// The keeper over `--row last-sent`'s source and loops, with the
@@ -2771,9 +2797,13 @@ mod tests {
         assert_eq!(shown.action, Some(Action::TryAgain));
     }
 
-    #[test]
-    fn the_not_released_value_ends_in_camera_not_released() {
-        let fixed = Instant::now();
+    /// `--row not-released` under the system's own needs-shown rule, run
+    /// until its first loop ended by itself and its camera's end is
+    /// overdue. Returns the keeper, the feeds' receiver, the stored camera,
+    /// loop one's feed and the overdue view.
+    fn not_released_overdue(
+        fixed: Instant,
+    ) -> (Keeper, mpsc::Receiver<Feed>, CameraChoice, Feed, LoopView) {
         let options = parsed(&["--row", "not-released"]).unwrap();
         let settings = options.user.pipeline(false);
         let setups = loop_setups(options.face, options.model, options.row, test_poison);
@@ -2788,15 +2818,53 @@ mod tests {
             view.phase == Phase::Stopping && view.camera_end == CameraEnd::Overdue
         };
         let view = keeper.wait_for_view(overdue, LOOKS).expect("never overdue");
+        (keeper, feeds, stored, feed, view)
+    }
+
+    /// Closes loop one's feed, so that no thread stays in a frame wait, and
+    /// asks the keeper to quit: its camera's end never comes, so the quit
+    /// is still waiting for it after one keeper turn. The keeper's own
+    /// thread goes on polling that end until the test's process exits
+    /// (nextest gives each test its own process).
+    fn close_with_the_end_pending(keeper: &Keeper, feed: &Feed) {
+        feed.closer().close();
+        let quit = keeper.quit_and_wait(garim_app::keeper::TICK);
+        assert_eq!(quit, garim_app::keeper::QuitOutcome::StillStopping);
+    }
+
+    #[test]
+    fn the_not_released_value_ends_in_camera_not_released() {
+        let (keeper, _feeds, stored, mut feed, view) = not_released_overdue(Instant::now());
         let shown = shown_for(&keeper, &view, &stored);
         assert_eq!(shown.row, Row::CameraNotReleased);
         assert_eq!(shown.action, None);
         // The capture is still open: a wrapper that had called the inner
         // end would have closed it. The delivery also releases the join.
         assert!(feed.deliver_moving(4, POISON_AFTER_MS + 33));
-        // Closed before the keeper goes, so no thread is left in a frame
-        // wait.
-        feed.closer().close();
+        close_with_the_end_pending(&keeper, &feed);
+    }
+
+    /// The user's retry while the camera's end is pending starts nothing:
+    /// no second feed is handed out over two of the keeper's turns, the
+    /// form of `a_users_retry_during_a_died_loops_pending_end_restarts_when_it_ends`
+    /// in `tests/keeper.rs` (each turn waited for within the harness's
+    /// guard, no sleep).
+    #[test]
+    fn a_start_under_not_released_is_refused_while_its_end_is_pending() {
+        let (keeper, feeds, _stored, mut feed, _view) = not_released_overdue(Instant::now());
+        // Releases the join, so the keeper takes turns again.
+        assert!(feed.deliver_moving(4, POISON_AFTER_MS + 33));
+        keeper.retry(RetryCause::User);
+        for _ in 0..2 {
+            assert!(
+                keeper.wait_for_turn(support::GUARD),
+                "the keeper did not turn"
+            );
+        }
+        let fed = feeds.try_recv().err();
+        assert_eq!(fed, Some(mpsc::TryRecvError::Empty), "a loop started");
+        assert_eq!(keeper.view().phase, Phase::Stopping);
+        close_with_the_end_pending(&keeper, &feed);
     }
 
     #[test]
