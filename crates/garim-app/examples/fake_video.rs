@@ -8,7 +8,7 @@
 //!
 //! Options may stand beside the style word, in any order, each at
 //! most once. `--language id`, `de`, `en`, `es`, `fr`, `pl`, `pt-BR`, `tr`,
-//! `ru`, `uk` or `ko` sets the language the window starts in, as Settings' 언어 would; without it the window
+//! `ru`, `uk`, `ja` or `ko` sets the language the window starts in, as Settings' 언어 would; without it the window
 //! follows the system. `--setup <screen>` starts the window on one setup
 //! screen (the screens are macOS's; on other systems the example draws
 //! them all the same), its seams built from fakes fixed in that state, the
@@ -230,7 +230,7 @@ const FRAME: Duration = Duration::from_millis(33);
 
 const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | still-missing | restart-mac | move | blocked | failed | finding | unreadable] \
-    [--language id | de | en | es | fr | pl | pt-BR | tr | ru | uk | ko] [--update idle | checking | uptodate | newer | failed] \
+    [--language id | de | en | es | fr | pl | pt-BR | tr | ru | uk | ja | ko] [--update idle | checking | uptodate | newer | failed] \
     [--install nothing | not-this-mac | not-applications | camera-off | cannot-change | not-this-copy | offered | downloading | ready | ready-held | installing | failed-again | failed-by-hand | fetch-failed-again | fetch-failed-by-hand] \
     [--background none | blur | image] [--model present | missing] \
     [--screen main | settings | settings-end | picker | story | maker | version | licences | licence-text | help | language | language-row | camera | camera-row] \
@@ -636,8 +636,8 @@ fn long_name() -> String {
 /// `short`'s two names in `locale`: development tool text, not the
 /// product's strings, so not in the translations. Korean has its own
 /// names; every other language (German, French, Spanish, Brazilian
-/// Portuguese, Polish, Turkish, Indonesian, Russian and Ukrainian
-/// included) shows the English ones.
+/// Portuguese, Polish, Turkish, Indonesian, Russian, Ukrainian and
+/// Japanese included) shows the English ones.
 fn short_names(locale: Locale) -> [&'static str; 2] {
     match locale {
         Locale::Ko => ["USB 카메라", "내장 카메라"],
@@ -651,6 +651,7 @@ fn short_names(locale: Locale) -> [&'static str; 2] {
         | Locale::Id
         | Locale::Ru
         | Locale::Uk
+        | Locale::Ja
         | Locale::Pseudo => ["USB Camera", "Built-in Camera"],
     }
 }
@@ -1946,6 +1947,7 @@ mod tests {
             (Locale::Id, ["USB Camera", "Built-in Camera"]),
             (Locale::Ru, ["USB Camera", "Built-in Camera"]),
             (Locale::Uk, ["USB Camera", "Built-in Camera"]),
+            (Locale::Ja, ["USB Camera", "Built-in Camera"]),
             (Locale::Pseudo, ["USB Camera", "Built-in Camera"]),
         ];
         for (locale, names) in wanted {

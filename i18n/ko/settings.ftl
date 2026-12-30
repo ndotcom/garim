@@ -51,6 +51,7 @@ language-name-pl = Polski
 language-name-tr = Türkçe
 language-name-ru = Русский
 language-name-uk = Українська
+language-name-ja = 日本語
 # draft (A4-6): not yet confirmed by the maintainer
 settings-language-note = 다음에 가림을 열 때 바뀌어요.
 # 자동 업데이트 (ADR-0029), shown on macOS and Windows (not on Linux).
