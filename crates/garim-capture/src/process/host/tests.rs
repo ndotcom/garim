@@ -1600,6 +1600,25 @@ fn each_of_the_seven_answers_reaches_the_policy() {
     }
 }
 
+/// `ProcessNotStarted` is the answer of `open` alone (ADR-0032): a reopen
+/// whose child cannot be started tells the receiver nothing of that kind.
+#[test]
+fn a_reopen_that_cannot_start_its_child_publishes_no_process_not_started() {
+    let rig = Rig::new();
+    rig.backend.script([Script::Opens, Script::FailsStart]);
+    let (camera, mut receivers) = rig.open();
+    rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
+    let book = rig.backend.book();
+    book.wait_count(&Call::Answered(Answer::StartFailed), 1);
+    // The first look takes what was published; the second asks the hook.
+    for _ in 0..2 {
+        if let Err(error) = receivers[0].next_frame(Duration::ZERO) {
+            assert_ne!(kind(error), CaptureErrorKind::ProcessNotStarted);
+        }
+    }
+    rig.finish(camera);
+}
+
 #[test]
 fn a_state_record_can_act() {
     let rig = Rig::new();
