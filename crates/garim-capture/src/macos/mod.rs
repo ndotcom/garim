@@ -8,7 +8,9 @@
 //! the system for the device's own YUV code (`420v` for Motion-JPEG, which
 //! the system then decodes), and converts each buffer once, on the private
 //! serial capture queue, into the pool. Errors after open arrive through
-//! notifications and the receivers' timeout hook and reach every receiver.
+//! notifications and the receivers' timeout hook and reach every receiver,
+//! except that a camera opened in a capture child ([`ChildAvFoundation`])
+//! reports an interruption and its end to the host instead.
 //! `AvFoundation::reopener` stops and starts the session again inside
 //! the same hand-off, on the camera's own serial queue (`reopen`).
 //! `AvFoundation::on_arrival` reports cameras that arrive (`arrival`).
@@ -111,8 +113,8 @@ use self::access::{OnAnswer, Waiters};
 use self::choose::{
     FrameDuration, Scaled, access_for_status, permission_for_status, plan_format, requested_code,
 };
-use self::delegate::Shared;
 pub use self::delegate::capture_now;
+use self::delegate::{Shared, StateReport};
 pub(crate) use self::enter::enter_capture_process;
 pub use self::hardened::process_is_hardened;
 use self::reopen::{Found, Inner, State};
@@ -124,6 +126,7 @@ use crate::capture::{
 use crate::ends::end_by_dropping_on_a_thread;
 use crate::handoff::FrameReceiver;
 use crate::open_guard::OpenGuard;
+use crate::process::child::StateSink;
 use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
 
 fn capture(kind: CaptureErrorKind) -> StageError {
@@ -250,7 +253,7 @@ impl Capture for AvFoundation {
         device: &DeviceId,
         request: CaptureRequest,
     ) -> Result<(AvFoundationCamera, Vec<FrameReceiver>), StageError> {
-        autoreleasepool(|_| open(device, request))
+        autoreleasepool(|_| open(device, request, None))
     }
 
     /// The video authorisation status: authorized is `Granted`, not
@@ -314,6 +317,70 @@ impl Capture for AvFoundation {
     /// documented, and they are assumed not to be.
     fn on_arrival(&self, notify: OnArrival) {
         arrival::listen(notify);
+    }
+}
+
+/// The camera system of a capture child (ADR-0032): [`AvFoundation`],
+/// whose cameras report an interruption and its end to the host through
+/// the child side's state sink instead of failing their receivers, which
+/// would end the child.
+pub(crate) struct ChildAvFoundation {
+    report: StateReport,
+}
+
+impl ChildAvFoundation {
+    /// The system whose cameras report to `states`.
+    pub(crate) fn new(states: StateSink) -> ChildAvFoundation {
+        ChildAvFoundation {
+            report: Arc::new(move |what| states.report(what)),
+        }
+    }
+}
+
+/// `AvFoundation`'s, item by item: several of the trait's defaults differ
+/// from `AvFoundation`'s, so nothing is left to a default by accident.
+impl Capture for ChildAvFoundation {
+    type Camera = AvFoundationCamera;
+
+    fn devices(&self) -> Result<Vec<Device>, StageError> {
+        AvFoundation.devices()
+    }
+
+    fn formats(&self, device: &DeviceId) -> Result<Vec<DeviceFormat>, StageError> {
+        AvFoundation.formats(device)
+    }
+
+    fn default_device(&self) -> Result<Option<DeviceId>, StageError> {
+        AvFoundation.default_device()
+    }
+
+    /// [`AvFoundation::open`], with the camera's report to the host.
+    fn open(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+    ) -> Result<(AvFoundationCamera, Vec<FrameReceiver>), StageError> {
+        let report = Some(Arc::clone(&self.report));
+        autoreleasepool(|_| open(device, request, report))
+    }
+
+    fn access_status(&self) -> Access {
+        AvFoundation.access_status()
+    }
+
+    fn request_access(&self, on_answer: OnAnswer) -> Access {
+        AvFoundation.request_access(on_answer)
+    }
+
+    /// The trait's `None`, on purpose: a child never reopens its camera
+    /// (the host's policy decides, ADR-0032), and `AvFoundation`'s handle
+    /// would rebuild the session inside the child.
+    fn reopener(&self, _camera: &AvFoundationCamera) -> Option<Reopener> {
+        None
+    }
+
+    fn on_arrival(&self, notify: OnArrival) {
+        AvFoundation.on_arrival(notify);
     }
 }
 
@@ -477,14 +544,18 @@ fn find_camera(id: &str, cause: ReopenCause) -> Result<Option<Found>, StageError
         .and_then(|DeviceId(id)| found(id)))
 }
 
+/// Opens `id` as [`AvFoundation::open`] documents; `report` is the
+/// camera's report to a host (`Some` in a capture child, [`Shared::new`]).
 fn open(
     id: &DeviceId,
     request: CaptureRequest,
+    report: Option<StateReport>,
 ) -> Result<(AvFoundationCamera, Vec<FrameReceiver>), StageError> {
     let guard = OpenGuard::acquire()?;
     let device = find_device(&id.0).ok_or(capture(CaptureErrorKind::NotFound))?;
     check_permission()?;
-    let (shared, receivers) = new_hand_off(request.output_size, request.consumers, find_camera)?;
+    let (shared, receivers) =
+        new_hand_off(request.output_size, request.consumers, find_camera, report)?;
     shared.begin_session(&id.0, Retained::as_ptr(&device).addr());
     // SAFETY: a plain constructor.
     let session = unsafe { AVCaptureSession::new() };

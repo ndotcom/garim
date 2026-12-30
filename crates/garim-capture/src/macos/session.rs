@@ -27,7 +27,7 @@ use objc2_foundation::{
 };
 
 use super::choose::{is_garim_camera, kind_for_code};
-use super::delegate::{SampleDelegate, Shared, capture_now, guarded};
+use super::delegate::{SampleDelegate, Shared, StateReport, capture_now, guarded};
 use super::reopen::Find;
 use crate::capture::ReopenCause;
 use crate::handoff::{FrameReceiver, TimeoutHook, hand_off};
@@ -282,12 +282,11 @@ fn on_runtime_error(shared: &Shared, _: u64, note: &NSNotification) {
 }
 
 fn on_interrupted(shared: &Shared, _: u64, _: &NSNotification) {
-    shared.note_interrupted();
-    shared.fail(StageError::capture(CaptureErrorKind::Busy));
+    shared.interruption_began();
 }
 
 fn on_interruption_ended(shared: &Shared, _: u64, _: &NSNotification) {
-    shared.note_interruption_ended();
+    shared.interruption_ended();
 }
 
 fn on_disconnected(shared: &Shared, serial: u64, _: &NSNotification) {
@@ -297,9 +296,11 @@ fn on_disconnected(shared: &Shared, serial: u64, _: &NSNotification) {
 }
 
 /// The observers of `session` (runtime error, interruption and its end)
-/// and of `device` (unplugged), for the session's current serial. The end
-/// of an interruption only clears the flag a reopen reads: the session
-/// restarts by itself and the next frame starts a new generation.
+/// and of `device` (unplugged), for the session's current serial. In the
+/// host's process the end of an interruption only clears the flag a reopen
+/// reads: the session restarts by itself and the next frame starts a new
+/// generation. In a capture child both are reported to the host
+/// ([`Shared::interruption_began`]).
 pub(crate) fn observe(
     session: &AVCaptureSession,
     device: Option<&AnyObject>,
@@ -363,11 +364,13 @@ const QUERY_INTERVAL_MS: u64 = 1000;
 /// The pool, the mailboxes and their `Shared`, whose timeout hook runs
 /// [`check_silence`] for the current session. The hook holds the `Shared`
 /// weakly: it is made before the `Shared` (which owns the publisher) and
-/// must not keep it alive. Fails as [`hand_off`] does.
+/// must not keep it alive. `report` is the `Shared`'s
+/// ([`Shared::new`]). Fails as [`hand_off`] does.
 pub(crate) fn new_hand_off(
     output_size: FrameSize,
     consumers: NonZeroU8,
     find: Find,
+    report: Option<StateReport>,
 ) -> Result<(Arc<Shared>, Vec<FrameReceiver>), StageError> {
     let cell: Arc<OnceLock<Weak<Shared>>> = Arc::new(OnceLock::new());
     let hook_cell = Arc::clone(&cell);
@@ -376,7 +379,7 @@ pub(crate) fn new_hand_off(
         check_silence(&shared, shared.serial())
     });
     let (publisher, receivers) = hand_off(output_size, consumers, Some(hook))?;
-    let shared = Arc::new(Shared::new(publisher, find));
+    let shared = Arc::new(Shared::new(publisher, find, report));
     // The cell is new and set once here, so this cannot fail.
     let _ = cell.set(Arc::downgrade(&shared));
     Ok((shared, receivers))

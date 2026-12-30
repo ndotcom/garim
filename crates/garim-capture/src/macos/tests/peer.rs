@@ -266,6 +266,79 @@ fn the_entry_checks_in_its_order() {
     assert!(order.is_sorted_by_key(|(_, at)| *at), "{order:?}");
 }
 
+/// The product's entry serves the child's camera system, whose cameras
+/// report an interruption to the host, never the host's own `AvFoundation`,
+/// whose cameras fail their receivers on one and end the child.
+#[test]
+fn the_product_entry_serves_the_child_system() {
+    let text = source(Path::new("enter.rs"));
+    let body: Vec<&str> = item_lines(&text, "pub(crate) fn enter_capture_process")
+        .into_iter()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    assert!(
+        body.iter()
+            .any(|line| line.contains("ChildAvFoundation::new")),
+        "{body:#?}"
+    );
+    assert!(
+        !body.iter().any(|line| names(line, "AvFoundation")),
+        "{body:#?}"
+    );
+}
+
+/// The lines of the item whose first line is exactly `first` (no
+/// indentation, so a method of the same name does not match), up to its
+/// closing brace, with comment lines left out. Panics unless exactly one
+/// such line exists.
+fn top_level_item<'a>(text: &'a str, first: &str) -> Vec<&'a str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let starts: Vec<usize> = (0..lines.len()).filter(|at| lines[*at] == first).collect();
+    assert_eq!(starts.len(), 1, "lines exactly `{first}`");
+    let start = starts[0];
+    let length = lines[start..].iter().position(|l| *l == "}").unwrap();
+    lines[start..=start + length]
+        .iter()
+        .copied()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect()
+}
+
+/// A camera opened by the child's system carries the system's own report
+/// into the free `open`: no test can open a device, and a `None` here
+/// would compile and give a child that fails on an interruption and ends.
+#[test]
+fn the_child_systems_open_passes_its_report() {
+    let text = source(Path::new("mod.rs"));
+    let body = top_level_item(&text, "impl Capture for ChildAvFoundation {");
+    let has = |needle: &str| body.iter().any(|line| line.contains(needle));
+    assert!(has("Some(Arc::clone(&self.report))"), "{body:#?}");
+    assert!(has("open(device, request, report)"), "{body:#?}");
+    let none_to_open = body
+        .iter()
+        .any(|line| names(line, "open(") && line.contains("None"));
+    assert!(!none_to_open, "{body:#?}");
+}
+
+/// The free `open` hands the report it was given to the hand-off, whose
+/// `Shared` decides between a report and a failure.
+#[test]
+fn the_free_open_hands_its_report_to_the_hand_off() {
+    let text = source(Path::new("mod.rs"));
+    let body = top_level_item(&text, "fn open(");
+    assert!(
+        body.iter()
+            .any(|line| line.contains("report: Option<StateReport>")),
+        "{body:#?}"
+    );
+    assert!(
+        body.iter()
+            .any(|line| line.contains("new_hand_off(") && line.contains(", report)")),
+        "{body:#?}"
+    );
+    assert!(!body.iter().any(|line| line.contains("None")), "{body:#?}");
+}
+
 /// The entry reads the process's state only through the read-back of
 /// `hardened.rs`.
 #[test]

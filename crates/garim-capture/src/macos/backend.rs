@@ -41,7 +41,9 @@ use crate::macos::peer::OwnIdentity;
 use crate::macos::pipe::{self, FrameNotify, PipeReceiver, PipeSender, PipeWake};
 use crate::macos::rendezvous::{Endpoint, Patience, SpawnValue, join};
 use crate::macos::spawn::{SpawnPlan, exit_now, spawn};
-use crate::process::child::{ChildSide, EXIT_CHANNEL_ENDED, EXIT_REFUSED, Ender, Exit, run_until};
+use crate::process::child::{
+    ChildSide, EXIT_CHANNEL_ENDED, EXIT_REFUSED, Ender, Exit, StateSink, run_until,
+};
 use crate::process::policy::ReopenPolicy;
 use crate::process::ring::words_for;
 use crate::process::seams::{
@@ -276,10 +278,12 @@ fn joined_region(name: &CStr, value: &SpawnValue) -> Option<MacRegion> {
 /// token and taken the inherited ends, so the loop runs as hardened.
 /// Exits 1 when its host is gone before the value came; 2 past the
 /// value's bound, or when the rendezvous or the mapping fails. Then the
-/// neutral loop's own codes. Calls nothing of `system` before the neutral
-/// loop. Runs on the thread its caller chooses.
+/// neutral loop's own codes. `make` builds the camera's system from the
+/// child side's state sink, on this thread, just before the neutral loop;
+/// nothing of the system is called before it. Runs on the thread its
+/// caller chooses.
 pub(crate) fn serve<S: Capture>(
-    system: &S,
+    make: impl FnOnce(StateSink) -> S,
     ends: (PipeSender, PipeReceiver, PipeWake),
     name: &CStr,
 ) -> ! {
@@ -296,5 +300,6 @@ pub(crate) fn serve<S: Capture>(
     let ender = Ender::new(exit);
     let notify = FrameNotify::new(Arc::clone(&sender), ender.clone());
     let side = ChildSide::new(Arc::new(region), sender, receiver, wake, notify, ender);
-    exit_now(run_until(system, side, true))
+    let system = make(side.states());
+    exit_now(run_until(&system, side, true))
 }
