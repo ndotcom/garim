@@ -665,8 +665,8 @@ impl Counts {
     /// reverse: a request that lands in that instant after the first frame
     /// since a mark is judged not delivering, and the next frame closes it.
     #[cfg_attr(
-        not(any(windows, test)),
-        expect(dead_code, reason = "only the Windows reopen rules read it")
+        not(any(windows, target_os = "macos", test)),
+        expect(dead_code, reason = "only the Windows and macOS reopen rules read it")
     )]
     pub(crate) fn delivering(&self) -> bool {
         self.published.load(Ordering::SeqCst) > self.mark.load(Ordering::SeqCst)
