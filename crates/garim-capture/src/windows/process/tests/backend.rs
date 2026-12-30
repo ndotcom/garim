@@ -8,7 +8,7 @@
 //! source text.
 
 use std::num::{NonZeroU8, NonZeroU32};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -211,7 +211,7 @@ fn a_device_that_is_not_listed_is_not_found_and_starts_no_child() {
     // One character off the asked id: the comparison is exact.
     rig.listing.set(Ok(vec![listed("camera-b")]));
     let asked = DeviceId(String::from("camera-a"));
-    let result = open_through(&rig.capture, &asked, rig.request());
+    let result = open_through(&rig.capture, &asked, rig.request(), &|| true);
     assert_eq!(result.err().map(kind), Some(CaptureErrorKind::NotFound));
     assert_eq!(rig.backend.starts(), 0);
 }
@@ -222,7 +222,7 @@ fn a_listing_error_at_open_is_returned_and_starts_no_child() {
     rig.listing
         .set(Err(StageError::capture(CaptureErrorKind::Permission)));
     let asked = DeviceId(String::from("camera-a"));
-    let result = open_through(&rig.capture, &asked, rig.request());
+    let result = open_through(&rig.capture, &asked, rig.request(), &|| true);
     assert_eq!(result.err().map(kind), Some(CaptureErrorKind::Permission));
     assert_eq!(rig.backend.starts(), 0);
 }
@@ -233,7 +233,8 @@ fn a_listed_device_is_opened_through_the_process() {
     rig.listing
         .set(Ok(vec![listed("camera-first"), listed("camera-second")]));
     let second = DeviceId(String::from("camera-second"));
-    let (camera, mut receivers) = open_through(&rig.capture, &second, rig.request()).unwrap();
+    let (camera, mut receivers) =
+        open_through(&rig.capture, &second, rig.request(), &|| true).unwrap();
     assert_eq!(rig.backend.starts(), 1);
     let child = rig.backend.child(0);
     assert_eq!(child.system.opened_device(), Some(second));
@@ -248,16 +249,33 @@ fn a_second_open_while_a_camera_is_open_is_process_not_started() {
     let rig = Rig::new();
     rig.listing.set(Ok(vec![listed("camera-a")]));
     let device = DeviceId(String::from("camera-a"));
-    let (camera, _receivers) = open_through(&rig.capture, &device, rig.request()).unwrap();
+    let (camera, _receivers) =
+        open_through(&rig.capture, &device, rig.request(), &|| true).unwrap();
     // The first child lives and was not terminated: the gate refuses at
     // once, without waiting on the clock.
-    let second = open_through(&rig.capture, &device, rig.request());
+    let second = open_through(&rig.capture, &device, rig.request(), &|| true);
     assert_eq!(
         second.err().map(kind),
         Some(CaptureErrorKind::ProcessNotStarted)
     );
     assert_eq!(rig.backend.starts(), 1);
     rig.finish(camera);
+}
+
+#[test]
+fn open_through_hands_the_question_on() {
+    let rig = Rig::new();
+    rig.listing.set(Ok(vec![listed("camera-a")]));
+    let device = DeviceId(String::from("camera-a"));
+    let asked = AtomicUsize::new(0);
+    let wanted = || {
+        asked.fetch_add(1, Ordering::SeqCst);
+        false
+    };
+    let result = open_through(&rig.capture, &device, rig.request(), &wanted);
+    assert_eq!(result.err().map(kind), Some(CaptureErrorKind::Other));
+    assert!(asked.load(Ordering::SeqCst) > 0);
+    assert_eq!(rig.backend.starts(), 0);
 }
 
 /// `text` with LF line ends, and the same with CRLF: a checkout may have
@@ -339,5 +357,41 @@ fn the_windows_capture_hands_out_the_process_reopener() {
             .find(|(found, _)| found == "open")
             .expect("`open` is not written out");
         assert!(open.contains("open_through(process(),"), "{open}");
+    }
+}
+
+#[test]
+fn the_windows_capture_hands_the_question_to_the_process() {
+    for text in both_line_ends(SOURCE) {
+        let methods = methods(&windows_capture_impl(&text));
+        let body = |name: &str| {
+            methods
+                .iter()
+                .find(|(found, _)| found == name)
+                .map(|(_, body)| body.clone())
+                .unwrap_or_else(|| panic!("`{name}` is not written out"))
+        };
+        let open_while = body("open_while");
+        assert!(
+            open_while.contains("open_through(process(),"),
+            "{open_while}"
+        );
+        assert!(open_while.contains("wanted)"), "{open_while}");
+        let open = body("open");
+        assert!(open.contains("open_through(process(),"), "{open}");
+        assert!(open.contains("&|| true)"), "{open}");
+    }
+}
+
+#[test]
+fn the_windows_capture_asks_what_was_left_behind_without_making_the_host_value() {
+    for text in both_line_ends(SOURCE) {
+        let methods = methods(&windows_capture_impl(&text));
+        let (_, body) = methods
+            .iter()
+            .find(|(found, _)| found == "left_behind")
+            .expect("`left_behind` is not written out");
+        assert!(body.contains("PROCESS.get()"), "{body}");
+        assert!(!body.contains("process()"), "{body}");
     }
 }
