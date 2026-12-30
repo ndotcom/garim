@@ -40,6 +40,27 @@ pub struct FakeCapture {
     access: FakeAccess,
     no_reopener: bool,
     arrival: ArrivalSlot,
+    /// How often `open_while` asks before it opens; `None`: once.
+    asks: Option<u32>,
+    /// The asks of `open_while` so far, of every clone.
+    questions: Arc<AtomicU64>,
+    left: LeftBehind,
+}
+
+/// What [`Capture::left_behind`] makes at each call
+/// ([`FakeCapture::leaving_behind`]); `None` makes nothing.
+#[derive(Clone, Default)]
+struct LeftBehind(Option<Arc<MakeLeft>>);
+
+type MakeLeft = dyn Fn(Instant) -> Option<Box<dyn Ending>> + Send + Sync;
+
+/// Says whether a maker is kept, not what it is.
+impl std::fmt::Debug for LeftBehind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("LeftBehind")
+            .field(&self.0.is_some())
+            .finish()
+    }
 }
 
 /// How a [`FakeCamera`]'s [`Ends::end`] goes, set by
@@ -359,6 +380,37 @@ impl FakeCapture {
         }
     }
 
+    /// The same system, whose `open_while` asks its question `asks` times
+    /// before it opens (once unless set); the first no gives the open up
+    /// with `capture(Other)` and opens nothing, as a backend that gives up
+    /// does. Zero asks nothing.
+    pub fn asking(self, asks: u32) -> FakeCapture {
+        FakeCapture {
+            asks: Some(asks),
+            ..self
+        }
+    }
+
+    /// Asks of the question by `open_while` on this system so far, every
+    /// clone's included.
+    pub fn questions(&self) -> u64 {
+        self.questions.load(Ordering::SeqCst)
+    }
+
+    /// The same system, whose `left_behind` returns what `make` makes,
+    /// called anew at each call with that call's `now` (an ending cannot
+    /// be cloned). Unless set, `left_behind` returns `None`, as an
+    /// in-process system does.
+    pub fn leaving_behind(
+        self,
+        make: impl Fn(Instant) -> Option<Box<dyn Ending>> + Send + Sync + 'static,
+    ) -> FakeCapture {
+        FakeCapture {
+            left: LeftBehind(Some(Arc::new(make))),
+            ..self
+        }
+    }
+
     /// The id of the one device.
     pub fn device() -> DeviceId {
         DeviceId(String::from(DEVICE))
@@ -431,6 +483,28 @@ impl Capture for FakeCapture {
                 Err(error)
             }
         }
+    }
+
+    /// Asks `wanted` as [`FakeCapture::asking`] says, each ask counted
+    /// ([`FakeCapture::questions`]), all before the open; then `open`.
+    fn open_while(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<(FakeCamera, Vec<FrameReceiver>), StageError> {
+        for _ in 0..self.asks.unwrap_or(1) {
+            self.questions.fetch_add(1, Ordering::SeqCst);
+            if !wanted() {
+                return Err(StageError::capture(CaptureErrorKind::Other));
+            }
+        }
+        self.open(device, request)
+    }
+
+    /// What [`FakeCapture::leaving_behind`] makes; `None` unless set.
+    fn left_behind(&self, now: Instant) -> Option<Box<dyn Ending>> {
+        self.left.0.as_ref().and_then(|make| make(now))
     }
 
     /// The scripted status; counted.
@@ -880,6 +954,73 @@ pub fn open_fake(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request() -> CaptureRequest {
+        CaptureRequest {
+            output_size: FrameSize::new(64, 64).unwrap(),
+            fps: std::num::NonZeroU32::MIN,
+            consumers: NonZeroU8::MIN,
+            when_gone: WhenGone::NotFound,
+        }
+    }
+
+    #[test]
+    fn open_while_asks_once_by_default_and_opens_on_a_yes() {
+        let capture = FakeCapture::new();
+        let opened = capture.open_while(&FakeCapture::device(), request(), &|| true);
+        assert!(opened.is_ok());
+        assert_eq!(capture.questions(), 1);
+    }
+
+    #[test]
+    fn open_while_gives_up_at_the_first_no_and_opens_nothing() {
+        let capture = FakeCapture::new().asking(3);
+        let asks = std::cell::Cell::new(0);
+        let once_yes = || {
+            asks.set(asks.get() + 1);
+            asks.get() == 1
+        };
+        let error = capture
+            .open_while(&FakeCapture::device(), request(), &once_yes)
+            .unwrap_err();
+        assert_eq!(error, StageError::capture(CaptureErrorKind::Other));
+        assert_eq!((asks.get(), capture.questions()), (2, 2));
+        // The device was not taken.
+        assert!(capture.open(&FakeCapture::device(), request()).is_ok());
+    }
+
+    #[test]
+    fn open_while_asks_as_often_as_scripted_and_clones_share_the_count() {
+        let capture = FakeCapture::new().asking(2);
+        let clone = capture.clone();
+        assert!(
+            clone
+                .open_while(&FakeCapture::device(), request(), &|| true)
+                .is_ok()
+        );
+        assert_eq!(capture.questions(), 2);
+    }
+
+    #[test]
+    fn left_behind_is_none_by_default_and_made_anew_at_each_call() {
+        // An arbitrary origin; no assertion rests on the clock.
+        let now = Instant::now();
+        assert!(FakeCapture::new().left_behind(now).is_none());
+        let capture = FakeCapture::new().leaving_behind(|started| {
+            Some(Box::new(FakeEnding {
+                script: EndScript::Never,
+                started,
+                polls: 0,
+                hold: Hold::default(),
+                ended: false,
+            }))
+        });
+        for _ in 0..2 {
+            let mut left = capture.left_behind(now).unwrap();
+            assert_eq!(left.state(now), EndState::Ending);
+            assert_eq!(left.state(now + END_FINAL_BOUND), EndState::NotEnded);
+        }
+    }
 
     #[test]
     fn access_status_never_asks() {

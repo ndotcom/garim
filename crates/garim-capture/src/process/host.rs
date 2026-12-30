@@ -17,6 +17,7 @@
 //! `asked` and then wakes both places the thread can wait, its child's
 //! wake and the condvar.
 
+use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -110,7 +111,23 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> Capture for ProcessCapture<
         device: &DeviceId,
         request: CaptureRequest,
     ) -> Result<(ProcessCamera<B>, Vec<FrameReceiver>), StageError> {
-        let (mut camera, reader, receivers) = self.open_unstarted(device, request)?;
+        self.open_while(device, request, &|| true)
+    }
+
+    /// As `open`, asking `wanted` before anything, after the gate's
+    /// reservation and before the child is started, and at every look
+    /// while it waits for the child's `Opened` (every [`TURN`] at most);
+    /// never after `Opened`. A no gives the open up with `Other`; a child
+    /// already started is terminated and not waited for: its end is
+    /// [`Capture::left_behind`]'s. The gate's own wait for a terminated
+    /// child is not cut.
+    fn open_while(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<(ProcessCamera<B>, Vec<FrameReceiver>), StageError> {
+        let (mut camera, reader, receivers) = self.unstarted_while(device, request, wanted)?;
         match reader.spawn() {
             Ok(thread) => {
                 camera.thread = Some(thread);
@@ -142,6 +159,47 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> Capture for ProcessCapture<
     fn on_arrival(&self, notify: OnArrival) {
         self.listing.on_arrival(notify);
     }
+
+    /// Gate-wide: every child of this capture that has not exited, and a
+    /// start in flight, so a live camera's child is in it too (the trait
+    /// says when to ask). A failed or given-up open's child, a dropped
+    /// camera's, and one a detached reader's reopen starts later are all
+    /// awaited (ADR-0032, decision 2: nothing is said to be released while
+    /// a capture process this Garim started is alive).
+    fn left_behind(&self, now: Instant) -> Option<Box<dyn Ending>> {
+        self.gate.occupied().then(|| {
+            Box::new(LeftEnding {
+                gate: Arc::clone(&self.gate),
+                started: now,
+            }) as Box<dyn Ending>
+        })
+    }
+}
+
+/// What [`Capture::left_behind`] returns: asks the gate afresh at every
+/// look, never blocks and terminates nothing. It is asked only when no
+/// camera of this capture is alive (the trait says so), so every child in
+/// the gate then is one that a failed or given-up open, or a dropped
+/// camera, let go of after terminating or asking it. How each
+/// child ended is not known here: `How::Terminated` stands for any end.
+struct LeftEnding {
+    gate: Arc<Gate>,
+    started: Instant,
+}
+
+impl Ending for LeftEnding {
+    fn state(&mut self, now: Instant) -> EndState {
+        if !self.gate.occupied() {
+            return EndState::Ended(How::Terminated);
+        }
+        // An `Instant` too late to add the bound to has no bound that
+        // passes: an overflow never says `NotEnded`. Not testable, as no
+        // real `Instant` is that late.
+        match self.started.checked_add(END_FINAL_BOUND) {
+            Some(bound) if now >= bound => EndState::NotEnded,
+            _ => EndState::Ending,
+        }
+    }
 }
 
 fn not_started() -> StageError {
@@ -158,6 +216,33 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
         device: &DeviceId,
         request: CaptureRequest,
     ) -> Result<Unstarted<B, L>, StageError> {
+        self.unstarted_while(device, request, &|| true)
+    }
+
+    /// `open_unstarted`, asking `wanted` as `open_while` says. Once it said
+    /// no it is not asked again, and every error from then on is `Other`
+    /// (the caller knows why); other errors are as `open` says.
+    fn unstarted_while(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Unstarted<B, L>, StageError> {
+        let gave_up = Cell::new(false);
+        let still = || {
+            if gave_up.get() {
+                return false;
+            }
+            let yes = wanted();
+            gave_up.set(!yes);
+            yes
+        };
+        // Asked on this thread with no lock of this capture held, as at
+        // every ask below: `wanted` may take its caller's own lock, and it
+        // is not `Send`, so it never goes to another thread.
+        if !still() {
+            return Err(capture_error(CaptureErrorKind::Other));
+        }
         if device_chunks(device).is_none() {
             return Err(capture_error(CaptureErrorKind::NotFound));
         }
@@ -175,6 +260,11 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
         policy.attach(Counts::of(&publisher));
         let closer = publisher.closer();
         let asking = (request.output_size, request.fps);
+        // Only the reservation is held here, no lock; its drop gives the
+        // gate back, and no child has been started.
+        if !still() {
+            return Err(capture_error(CaptureErrorKind::Other));
+        }
         let begun = begin_child(&*self.backend, &self.clock, reservation, id, asking.0)
             .map_err(|_| not_started())?;
         let Begun {
@@ -189,7 +279,16 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
             return Err(not_started());
         }
         let mut limiter = Limiter::default();
-        self.await_first(&mut live, &mut *policy, &mut limiter, asking.0)?;
+        // Asked at each look of the wait, after the ring was read, so never
+        // once `Opened` is there; the wait holds no lock of this capture.
+        // On a no, `guard`'s drop is the one terminate, and the child's
+        // exit is not waited for here (`left_behind` is the caller's).
+        let closing = || !still();
+        match self.await_first(&mut live, &mut *policy, &mut limiter, asking.0, &closing) {
+            Ok(()) => {}
+            Err(_) if gave_up.get() => return Err(capture_error(CaptureErrorKind::Other)),
+            Err(error) => return Err(error),
+        }
         let shared = Arc::new(Shared::new(State {
             closing: false,
             asked: false,
@@ -225,14 +324,15 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
         Ok((camera, reader, receivers))
     }
 
-    /// Waits for the first child's answer; on any failure the caller's
-    /// guard ends it.
+    /// Waits for the first child's answer, or until `closing` says yes
+    /// (`Other`); on any failure the caller's guard ends it.
     fn await_first(
         &self,
         live: &mut Live<B>,
         policy: &mut dyn ReopenPolicy,
         limiter: &mut Limiter,
         size: FrameSize,
+        closing: &dyn Fn() -> bool,
     ) -> Result<(), StageError> {
         let backend = &*self.backend;
         let clock = &self.clock;
@@ -245,7 +345,7 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
             Record::Log { code, numbers } => limiter.log(backend, code, numbers, clock()),
             _ => {}
         };
-        match await_opened(live, clock, self.ready_bound, size, &|| false, &mut other) {
+        match await_opened(live, clock, self.ready_bound, size, closing, &mut other) {
             Awaited::Opened => Ok(()),
             Awaited::Failed(kind) => Err(capture_error(kind)),
             Awaited::TimedOut => Err(capture_error(CaptureErrorKind::Timeout)),

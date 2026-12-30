@@ -73,8 +73,9 @@ pub struct TrayView {
 ///    ([`DriverStep::Finding`]), which ask nothing of the user, read as
 ///    getting ready instead, [`Glyph::HollowMask`] with the "preparing"
 ///    badge. A set-up step outranks rule 4: the step needs the user first.
-/// 4. A stop waits for its camera's end ([`Facts::camera_end`]): once the
-///    wait is overdue, [`Glyph::MaskWithDot`] with the not-released
+/// 4. A stop waits for its camera's end, or a start that failed or was
+///    given up for a capture process it left behind ([`Facts::camera_end`]):
+///    once the wait is overdue, [`Glyph::MaskWithDot`] with the not-released
 ///    sentence; before, [`Glyph::HollowMask`] with "closing the camera".
 /// 5. Previewing ([`nobody_reads`]): a known count of none, none the keeper
 ///    waits for, and the window's row says what a live loop's own picture
@@ -98,8 +99,11 @@ pub struct TrayView {
 ///    row's glyph, with the window's badge as the sentence; so a start under
 ///    way that nothing wants shows the window row's own "getting ready".
 ///
-/// What Resting claims: no loop runs or starts, and the ending of the last
-/// loop's camera handle has returned. That is all Garim knows: on Windows
+/// What Resting claims: no loop runs or starts, the ending of the last
+/// loop's camera handle has returned, and no capture process a start left
+/// behind is known to be alive (the keeper publishes a start's leftover in
+/// the same announcement as its outcome, so the first word after such a
+/// start is never Resting). That is all Garim knows: on Windows
 /// the handle's drop can return at its own bound before the device is
 /// released, and Garim does not see the camera's light.
 ///

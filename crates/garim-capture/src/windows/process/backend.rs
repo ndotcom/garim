@@ -16,7 +16,7 @@
 use std::ffi::OsString;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use garim_core::{CaptureErrorKind, FrameSize, StageError};
 
@@ -28,7 +28,8 @@ use super::policy::WindowsPolicy;
 use super::spawn::{self, Hooks, ProcessWatch, Token, command_line, start_child};
 use super::sys;
 use crate::capture::{
-    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, OnArrival, Reopener, WhenGone,
+    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Ending, OnArrival, Reopener,
+    WhenGone,
 };
 use crate::handoff::FrameReceiver;
 use crate::process::host::{ProcessCamera, ProcessCapture};
@@ -206,17 +207,22 @@ fn process() -> &'static ProcessCapture<WindowsBackend, MediaFoundation> {
 /// `process`'s own listing, by its exact id. A device that is not listed
 /// is `NotFound` and starts no child, as the in-process `open` answers; a
 /// listing error is returned as it is and starts no child; otherwise what
-/// the process's `open` gives.
+/// the process's `open_while` gives for `wanted`.
 pub(super) fn open_through<B: Backend, L: Capture + Send + Sync + 'static>(
     process: &ProcessCapture<B, L>,
     device: &DeviceId,
     request: CaptureRequest,
+    wanted: &dyn Fn() -> bool,
 ) -> Result<(ProcessCamera<B>, Vec<FrameReceiver>), StageError> {
     let listed = process.devices()?;
     if !listed.iter().any(|known| known.id == *device) {
         return Err(StageError::capture(CaptureErrorKind::NotFound));
     }
-    process.open(device, request)
+    // `wanted` is not asked here: the caller asks directly before it calls,
+    // and the process capture asks first thing after the listing. It is not
+    // `Send` and is never polled from the listing's thread
+    // (`garim-capture-mf`).
+    process.open_while(device, request, wanted)
 }
 
 /// The product's capture on Windows (ADR-0032): everything that opens no
@@ -242,7 +248,12 @@ pub(super) fn open_through<B: Backend, L: Capture + Send + Sync + 'static>(
 /// child's own kind when its open failed; `Timeout` when the child has not
 /// answered within 20 s (10 s for it to come up and its own 10 s open
 /// bound); and `Other` for a child that ended or wrote what a child never
-/// writes, and when the reader thread cannot be started.
+/// writes, and when the reader thread cannot be started. `open_while` fails
+/// as `open` does, and with `Other` when the caller's question said no
+/// while the open waited: no child is started when it said no before the
+/// start; a started child is terminated and its end is reported by
+/// `left_behind`. The wait for an earlier child's exit is not cut short by
+/// it, and nothing is asked once the child said it opened.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsCapture;
 
@@ -266,7 +277,24 @@ impl Capture for WindowsCapture {
         device: &DeviceId,
         request: CaptureRequest,
     ) -> Result<(ProcessCamera<WindowsBackend>, Vec<FrameReceiver>), StageError> {
-        open_through(process(), device, request)
+        open_through(process(), device, request, &|| true)
+    }
+
+    fn open_while(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<(ProcessCamera<WindowsBackend>, Vec<FrameReceiver>), StageError> {
+        open_through(process(), device, request, wanted)
+    }
+
+    /// The process capture's answer, when this process has one. Reads
+    /// `PROCESS` without making it: a process that opened no camera has no
+    /// capture process to wait for, and making the host value here would
+    /// give it one it never used.
+    fn left_behind(&self, now: Instant) -> Option<Box<dyn Ending>> {
+        PROCESS.get().and_then(|process| process.left_behind(now))
     }
 
     fn access_status(&self) -> Access {

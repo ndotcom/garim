@@ -652,7 +652,9 @@ amendment does; on macOS nothing does yet):
   not-running picture until the unlock (where reader starts exist;
   elsewhere until Garim's window is shown, as today); Chromium does not start a
   camera while locked). A start already running finishes, and its loop
-  is kept only if a reader keeps it. A count that still stands at the
+  is kept only if a reader keeps it (except a window's start that is
+  given up, with no reader counted, as ADR-0032's amendment of
+  2026-12-31 says). A count that still stands at the
   unlock starts the loop then, where reader starts exist.
 - After the unlock the window counts again from the next drawn pass it
   reports after the unlock. Chromium resumes its capture at the unlock

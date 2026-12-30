@@ -125,6 +125,16 @@ impl Gate {
         self.reserve()
     }
 
+    /// Whether any child of this capture has not exited, or a start holds
+    /// the reservation: what [`Capture::left_behind`] awaits.
+    ///
+    /// [`Capture::left_behind`]: crate::Capture::left_behind
+    pub(crate) fn occupied(&self) -> bool {
+        let mut state = self.lock();
+        state.live.retain(|(_, watch)| !watch.has_exited());
+        state.starting || !state.live.is_empty()
+    }
+
     /// The children of camera `id` not yet seen exited.
     pub(crate) fn unexited_of(&self, id: u64) -> Vec<Arc<Watch>> {
         self.lock()
@@ -321,6 +331,23 @@ mod tests {
         };
         process.release();
         assert!(waiting.join().unwrap());
+    }
+
+    #[test]
+    fn occupied_is_a_start_in_flight_or_a_child_not_exited() {
+        let clock = clock();
+        let gate = Arc::new(Gate::default());
+        assert!(!gate.occupied());
+        let reservation = gate.reserve().unwrap();
+        assert!(gate.occupied());
+        drop(reservation);
+        assert!(!gate.occupied());
+        let (process, watch) = child(&clock);
+        gate.reserve().unwrap().fill(1, Arc::clone(&watch));
+        assert!(gate.occupied());
+        watch.terminate();
+        assert!(process.has_exited());
+        assert!(!gate.occupied());
     }
 
     #[test]
