@@ -167,6 +167,35 @@
 //! second to whichever loop the keeper started; the loop stops and starts
 //! with the window as the real one does.
 //!
+//! `--row <value>` makes the real keeper and window show one state row of
+//! the main screen, through what the loop's source does; nothing is planted
+//! in the window. Seven values are starts that fail, every one of them the
+//! same way, so the row's button (try again, or choose a camera) fails
+//! again the same way: `no-camera` (no camera at all; refused beside
+//! `--cameras`), `cannot-open` (the camera is busy), `stopped` (the start
+//! timed out), `not-started` (Garim could not start its capture process,
+//! ADR-0032), `cover-not-started` (the detector could not be made),
+//! `chosen-camera-absent` (the stored camera is not found; needs
+//! `--cameras`, of which `absent` fits the row's words) and `camera-format`
+//! (the camera offers no usable format; needs `--cameras`, and its button
+//! shows once the listing is in). Two values end a loop that ran, on
+//! purpose, by a panic of the example's output thread (the scripted clock
+//! of the harness, about two seconds into the loop), whose default panic
+//! line shows on standard error: `last-sent` stores "show as is" and has
+//! the detector report nothing, so an as-is frame is the last one sent
+//! (the row that says a reader may still show it); on Windows it shows only
+//! once the tray's icon is there, since "show as is" is replaced while it is
+//! not; its retry button keeps the row, since a new loop ends at once.
+//! `not-released` ends the loop and holds its camera, whose end never comes
+//! (the feeder goes on feeding a capture nobody reads, which is harmless
+//! because the keeper refuses every start while that end is pending); a
+//! quit then takes the keeper's three seconds. These two are for looking at
+//! the main screen only: changing the background effect or the face-lost
+//! setting in Settings during such a run changes what is shown. `--row`
+//! is refused beside `--setup`, a `--screen` other than `main` and `--face
+//! picture`; `last-sent` refuses any `--face`, and both refuse `--background
+//! blur | image` and `--own`.
+//!
 //! Not product code: start-up failures end it with `expect` and a message
 //! (the harness itself uses `unwrap`). It sets no environment
 //! variable; without `--face picture` no runtime is loaded, so the ONNX
@@ -215,8 +244,8 @@ use garim_app::updater::{
 use garim_app::view_model::OwnFailure;
 use garim_app::window::{CameraAccess, DriverSetupSeam, Shot, StartScreen, UpdateSeam};
 use garim_capture::fake::FakeCapture;
-use garim_capture::{Access, Device, DeviceId, capture_now};
-use garim_core::{CaptureErrorKind, CoverStyle, FaceTrack, FrameSize, StageError};
+use garim_capture::{Access, Device, DeviceId, EndState, Ending, Ends, Haste, capture_now};
+use garim_core::{CaptureErrorKind, CoverStyle, FaceTrack, FrameSize, Recovery, Stage, StageError};
 use garim_render::{BackgroundEffect, EmojiChoice, OwnPick};
 use garim_vcam::{DriverSetup, ReaderCount, SetupFailure};
 use garim_vision::hooks::{FaceSpec, plausible_face};
@@ -227,6 +256,13 @@ use support::{
 
 /// About 30 frames a second.
 const FRAME: Duration = Duration::from_millis(33);
+
+/// How far into its first loop's capture time `--row last-sent` and `--row
+/// not-released` poison the harness's scripted clock, which ends the loop
+/// by a panic of its output thread: after the as-is frame, which goes out
+/// about 600 ms after the loop's first frame on the same clock, and inside
+/// `--shot`'s frame budget.
+const POISON_AFTER_MS: u64 = 2000;
 
 const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | still-missing | restart-mac | move | blocked | failed | finding | unreadable] \
@@ -239,7 +275,14 @@ const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--segmenter <file>] [--mask-shape first | second] \
     [--colour white | beige | pink | blue | sky | black] [--picture <bundled picture name>] \
     [--cameras long | absent | short] [--own held | little | missing | refused] \
+    [--row no-camera | cannot-open | stopped | not-started | cover-not-started | chosen-camera-absent | camera-format | last-sent | not-released] \
     [--shot <file.png> [--shot-after <frames, 1 to 600>]] \
+    (--row: one state row of the main screen; not beside --setup, a --screen other \
+    than main or --face picture; chosen-camera-absent and camera-format need --cameras \
+    (absent fits the first), no-camera refuses it; last-sent refuses any --face; \
+    last-sent and not-released refuse --background blur | image and --own, and end \
+    the loop on purpose by a panic of its output thread, whose line shows on standard \
+    error) \
     (--shot: the window must be on screen, not covered, not on another Space; \
     the file's presence is the result; its directory must exist and be outside \
     any git work tree; the file is never overwritten) \
@@ -467,19 +510,65 @@ fn generated_setup(faces: &Arc<GeneratedFaces>, model: Model) -> Setup {
 
 /// The setup every loop the keeper starts is given for `face`; `None` when
 /// `--face generated` keeps no position, which `main` reports instead of
-/// showing a blur under an option that promises a mask.
-fn loop_setups(face: Face, model: Model) -> Option<Arc<dyn Fn(u64) -> Setup + Send + Sync>> {
-    match face {
-        Face::Square => Some(Arc::new(move |_| square_setup(model))),
+/// showing a blur under an option that promises a mask. Loop `k` (from 0,
+/// as the harness counts) has its scripted clock panic at `poison(k)`, a
+/// rule evaluated when the loop starts; under `--row last-sent` its
+/// detector reports nothing, so the face-lost setting decides each frame.
+fn loop_setups(
+    face: Face,
+    model: Model,
+    row: Option<RowMode>,
+    poison: impl Fn(u64) -> Option<u64> + Send + Sync + 'static,
+) -> Option<Arc<dyn Fn(u64) -> Setup + Send + Sync>> {
+    let base: Arc<dyn Fn(u64) -> Setup + Send + Sync> = match face {
+        Face::Square => Arc::new(move |_| square_setup(model)),
         Face::Generated => {
             let faces = Arc::new(generated_faces());
             if faces.positions.is_empty() {
                 return None;
             }
-            Some(Arc::new(move |_| generated_setup(&faces, model)))
+            Arc::new(move |_| generated_setup(&faces, model))
         }
         // The still runs the product's loop, not the harness's.
-        Face::Picture => None,
+        Face::Picture => return None,
+    };
+    let nothing = row == Some(RowMode::LastSent);
+    Some(Arc::new(move |k| {
+        let setup = Setup {
+            clock_panics_at: poison(k),
+            ..base(k)
+        };
+        if nothing {
+            Setup {
+                detect: script(|_| support::NOTHING),
+                ..setup
+            }
+        } else {
+            setup
+        }
+    }))
+}
+
+/// The binary's poison rule for `row`, on the feeder's capture time, which
+/// counts from `start`. Under the two values that end a loop by itself,
+/// loop one's clock panics [`POISON_AFTER_MS`] after that loop starts, and
+/// every later loop's at its first read: that read is the start-up frame's,
+/// which comes before any send, so a restarted loop ends before it sends
+/// and the row stands. Other values poison nothing.
+fn poison_rule(
+    row: Option<RowMode>,
+    start: Instant,
+) -> impl Fn(u64) -> Option<u64> + Send + Sync + 'static {
+    let ends = matches!(row, Some(RowMode::LastSent | RowMode::NotReleased));
+    move |k| {
+        if !ends {
+            return None;
+        }
+        if k > 0 {
+            return Some(0);
+        }
+        let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Some(elapsed.saturating_add(POISON_AFTER_MS))
     }
 }
 
@@ -744,6 +833,193 @@ impl LoopSource for ListedSource {
     }
 }
 
+/// The example's loop source for `--row`: the outer wrapper around the
+/// source the example uses without it, so that every row comes from what
+/// the keeper is handed, never from a value planted in the window.
+struct RowSource<S> {
+    inner: S,
+    mode: RowMode,
+}
+
+impl<S: LoopSource> LoopSource for RowSource<S> {
+    /// A failed-start value fails without starting the inner source: no
+    /// loop and no feed, so the feeder waits on feeds that never come.
+    fn start(&mut self, settings: Settings) -> Result<Started, StageError> {
+        if let Some(error) = self.mode.start_error() {
+            return Err(error);
+        }
+        let mut started = self.inner.start(settings)?;
+        if self.mode == RowMode::NotReleased {
+            started.camera = Box::new(Held {
+                _camera: started.camera,
+            });
+        }
+        Ok(started)
+    }
+
+    fn attach(&mut self, retry: RetryHandle) {
+        self.inner.attach(retry);
+    }
+
+    fn access(&self) -> Option<Access> {
+        self.inner.access()
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        self.inner.readers()
+    }
+
+    fn set_camera(&mut self, camera: &CameraChoice) {
+        self.inner.set_camera(camera);
+    }
+
+    fn cameras(&self) -> Option<Listing> {
+        self.inner.cameras()
+    }
+}
+
+/// Holds the harness's camera so the fake capture stays open: its end
+/// never comes, which is `--row not-released`'s row. It never calls the
+/// inner camera's end and never drops it while the keeper holds the
+/// ending. Known limit: the feeder goes on feeding a capture nobody reads;
+/// harmless, because the keeper refuses every start while that end is
+/// pending.
+struct Held {
+    _camera: Box<dyn Ends>,
+}
+
+impl Ends for Held {
+    fn end(self: Box<Self>, _haste: Haste, _now: Instant) -> Box<dyn Ending> {
+        self
+    }
+}
+
+impl Ending for Held {
+    /// At once, as the capture trait allows of a close the backend knows
+    /// never comes.
+    fn state(&mut self, _now: Instant) -> EndState {
+        EndState::NotEnded
+    }
+}
+
+/// `inner`, wrapped for `row` when one is given.
+fn for_row<S: LoopSource + 'static>(inner: S, row: Option<RowMode>) -> Box<dyn LoopSource> {
+    match row {
+        Some(mode) => Box::new(RowSource { inner, mode }),
+        None => Box::new(inner),
+    }
+}
+
+/// The scripted loop's source and the stored camera beside it: the
+/// harness's source, listing `cameras` when given ([`ListedSource`]), with
+/// [`RowSource`] outermost for `row`. Without `--cameras` the fake lists no
+/// camera and the default is stored, so Settings shows no camera group.
+fn scripted_source(
+    inner: FeedSource,
+    cameras: Option<Cameras>,
+    locale: Locale,
+    row: Option<RowMode>,
+) -> (Box<dyn LoopSource>, CameraChoice) {
+    match cameras {
+        Some(cameras) => (
+            for_row(ListedSource::new(inner, cameras, locale), row),
+            demo_cameras(cameras, locale).1,
+        ),
+        None => (for_row(inner, row), CameraChoice::Automatic),
+    }
+}
+
+/// The state row `--row` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowMode {
+    NoCamera,
+    CannotOpen,
+    Stopped,
+    NotStarted,
+    CoverNotStarted,
+    ChosenCameraAbsent,
+    CameraFormat,
+    LastSent,
+    NotReleased,
+}
+
+/// What else the command line gave, as far as `--row` judges it.
+#[derive(Clone, Copy)]
+struct RowGiven {
+    setup: bool,
+    start: StartScreen,
+    /// `--face` as given; `None` without it.
+    face: Option<Face>,
+    background: BackgroundEffect,
+    own: bool,
+    cameras: bool,
+}
+
+impl RowMode {
+    /// `Some(error)` for the seven failed-start values: every start fails
+    /// with it, so the keeper records a failed start of that kind; `None`
+    /// for the two values whose loop runs and ends by itself.
+    fn start_error(self) -> Option<StageError> {
+        let capture = |kind| Some(StageError::capture(kind));
+        match self {
+            RowMode::NoCamera => capture(CaptureErrorKind::NoCamera),
+            RowMode::CannotOpen => capture(CaptureErrorKind::Busy),
+            // A timeout is a kind the window names no failure for: the
+            // stopped row with its own strip.
+            RowMode::Stopped => capture(CaptureErrorKind::Timeout),
+            RowMode::NotStarted => capture(CaptureErrorKind::ProcessNotStarted),
+            // Only the stage is read for this row.
+            RowMode::CoverNotStarted => Some(StageError {
+                stage: Stage::Detect,
+                recovery: Recovery::Fatal,
+            }),
+            RowMode::ChosenCameraAbsent => capture(CaptureErrorKind::NotFound),
+            RowMode::CameraFormat => capture(CaptureErrorKind::FormatNotOffered),
+            RowMode::LastSent | RowMode::NotReleased => None,
+        }
+    }
+
+    /// Whether this row can be shown beside `given`. Every row is the main
+    /// screen's and comes from the harness's loop, which the still does not
+    /// run. `last-sent` needs the detector that reports nothing. The two
+    /// values that end the loop by the scripted clock refuse a background
+    /// effect: the matte thread reads that clock inside its own catch, so
+    /// the picture could show the no-matte look first. `no-camera` is a
+    /// start with no camera at all, which a listing contradicts; the two
+    /// camera rows need `--cameras` for the stored camera and the button.
+    fn stands_with(self, given: RowGiven) -> bool {
+        let ends_by_itself = matches!(self, RowMode::LastSent | RowMode::NotReleased);
+        let face = match self {
+            RowMode::LastSent => given.face.is_none(),
+            _ => given.face != Some(Face::Picture),
+        };
+        let background = given.background == BackgroundEffect::None;
+        let cameras = match self {
+            RowMode::NoCamera => !given.cameras,
+            RowMode::ChosenCameraAbsent | RowMode::CameraFormat => given.cameras,
+            _ => true,
+        };
+        let main = !given.setup && given.start == StartScreen::Main;
+        main && face && cameras && !(ends_by_itself && (!background || given.own))
+    }
+}
+
+/// The row `--row`'s value names.
+fn row_named(name: &str) -> Option<RowMode> {
+    Some(match name {
+        "no-camera" => RowMode::NoCamera,
+        "cannot-open" => RowMode::CannotOpen,
+        "stopped" => RowMode::Stopped,
+        "not-started" => RowMode::NotStarted,
+        "cover-not-started" => RowMode::CoverNotStarted,
+        "chosen-camera-absent" => RowMode::ChosenCameraAbsent,
+        "camera-format" => RowMode::CameraFormat,
+        "last-sent" => RowMode::LastSent,
+        "not-released" => RowMode::NotReleased,
+        _ => return None,
+    })
+}
+
 /// The command line, checked.
 #[derive(Debug, PartialEq)]
 struct Options {
@@ -770,6 +1046,9 @@ struct Options {
     /// `--shot`'s file as given, unchecked ([`shot_target`] checks it),
     /// and the drawn frame at which the picture is asked.
     shot: Option<(String, NonZeroU32)>,
+    /// The state row the keeper is made to show; `None` runs the loop as
+    /// usual.
+    row: Option<RowMode>,
 }
 
 /// The command line's options, in any order, each at most once; `None`
@@ -780,6 +1059,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     let (mut start, mut theme, mut face, mut mask_shape) = (None, None, None, None);
     let (mut cameras, mut own, mut install) = (None, None, None);
     let (mut shot, mut shot_after, mut colour, mut picture) = (None, None, None, None);
+    let mut row = None;
     let mut still = StillArguments::default();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -794,6 +1074,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
             "--picture" if picture.is_none() => {
                 picture = Some(picture_named(&arguments.next()?)?);
             }
+            "--row" if row.is_none() => row = Some(row_named(&arguments.next()?)?),
             "--shot" if shot.is_none() => shot = Some(arguments.next()?),
             "--shot-after" if shot_after.is_none() => {
                 shot_after = Some(shot_after_named(&arguments.next()?)?);
@@ -857,7 +1138,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
             }
             "--setup" | "--language" | "--update" | "--background" | "--model" | "--screen"
             | "--theme" | "--face" | "--mask-shape" | "--cameras" | "--own" | "--install"
-            | "--shot" | "--shot-after" | "--colour" | "--picture" => {
+            | "--shot" | "--shot-after" | "--colour" | "--picture" | "--row" => {
                 return None;
             }
             _ if style.is_none() => style = Some(argument),
@@ -914,6 +1195,25 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
         return None;
     }
     let shot_after = shot_after.or(NonZeroU32::new(SHOT_AFTER_DEFAULT))?;
+    if let Some(row) = row {
+        let given = RowGiven {
+            setup: setup.is_some(),
+            start,
+            face,
+            background,
+            own: own.is_some(),
+            cameras: cameras.is_some(),
+        };
+        if !row.stands_with(given) {
+            return None;
+        }
+    }
+    // `last-sent` sends an as-is frame, which only this setting gives; the
+    // example's own path carries it into the keeper's settings.
+    let face_lost = match row {
+        Some(RowMode::LastSent) => garim_app::settings::FaceLost::AsIs,
+        _ => user.face_lost,
+    };
     let emoji = if own.is_some() {
         EmojiChoice::Own(OwnPick::STORED)
     } else {
@@ -928,6 +1228,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
             emoji,
             colour: colour.unwrap_or(user.colour),
             background_picture: picture.unwrap_or(user.background_picture),
+            face_lost,
             ..user
         },
         setup,
@@ -940,6 +1241,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
         still,
         own,
         shot: shot.map(|file| (file, shot_after)),
+        row,
     })
 }
 
@@ -1251,8 +1553,9 @@ fn seams(setup: Option<Screen>) -> (CameraAccess, DriverSetupSeam) {
 
 /// What the window's loop runs on, once checked.
 enum LoopFace {
-    /// The harness's scripted faces.
-    Scripted(Arc<dyn Fn(u64) -> Setup + Send + Sync>),
+    /// The harness's scripted faces, and the instant the feeder's capture
+    /// times count from.
+    Scripted(Arc<dyn Fn(u64) -> Setup + Send + Sync>, Instant),
     /// The still, with its picture read.
     Still((Still, Vec<u8>)),
 }
@@ -1279,12 +1582,15 @@ fn still_read(still: &Still) -> Result<Vec<u8>, String> {
     picture::read_still(Path::new(&still.file))
 }
 
-/// The harness's loop for the scripted faces, its feeder thread started.
+/// The harness's loop for the scripted faces, its feeder thread started,
+/// with capture times counted from `fed_from`.
 fn scripted_loop(
     setups: Arc<dyn Fn(u64) -> Setup + Send + Sync>,
     model: Model,
     cameras: Option<Cameras>,
     locale: Locale,
+    row: Option<RowMode>,
+    fed_from: Instant,
 ) -> DemoLoop {
     let (feeds, received) = mpsc::channel();
     let source = FeedSource {
@@ -1292,18 +1598,10 @@ fn scripted_loop(
         feeds,
         started: 0,
     };
-    // Without `--cameras` the fake lists no camera and the default is
-    // stored, so Settings shows no camera group.
-    let (source, camera): (Box<dyn LoopSource>, CameraChoice) = match cameras {
-        Some(cameras) => (
-            Box::new(ListedSource::new(source, cameras, locale)),
-            demo_cameras(cameras, locale).1,
-        ),
-        None => (Box::new(source), CameraChoice::Automatic),
-    };
+    let (source, camera) = scripted_source(source, cameras, locale, row);
     std::thread::Builder::new()
         .name("fake-video-feeder".to_owned())
-        .spawn(move || feed(&received))
+        .spawn(move || feed(&received, fed_from))
         .expect("the feeder thread starts");
     DemoLoop {
         source,
@@ -1389,6 +1687,7 @@ fn main() -> ExitCode {
             own,
             install,
             shot,
+            row,
             ..
         },
     ) = match parsed {
@@ -1409,6 +1708,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The feeder's capture times count from here, and so does the poison
+    // rule's; making an instant starts no thread, so the settling below
+    // still runs before any thread exists.
+    let fed_from = Instant::now();
     // The still and its runtime switches are checked before anything
     // starts; reading the file starts no thread.
     let face = match still.map(|still| still_read(&still).map(|frame| (still, frame))) {
@@ -1417,8 +1720,8 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stderr(), "fake_video: --face picture: {words}");
             return ExitCode::from(2);
         }
-        None => match loop_setups(face, model) {
-            Some(setups) => LoopFace::Scripted(setups),
+        None => match loop_setups(face, model, row, poison_rule(row, fed_from)) {
+            Some(setups) => LoopFace::Scripted(setups, fed_from),
             None => {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -1443,7 +1746,9 @@ fn main() -> ExitCode {
     // and `--cameras short` names its cameras in that language.
     let locale = i18n::resolve(user.language, &system_languages);
     let demo = match face {
-        LoopFace::Scripted(setups) => scripted_loop(setups, model, cameras, locale),
+        LoopFace::Scripted(setups, fed_from) => {
+            scripted_loop(setups, model, cameras, locale, row, fed_from)
+        }
         // The models load after the settling (ONNX Runtime may start
         // threads) and before the window opens.
         LoopFace::Still((still, frame)) => match still_loop(&still, frame, user.background_picture)
@@ -1541,9 +1846,9 @@ fn main() -> ExitCode {
 /// Feeds each loop the keeper starts until its capture is closed, then
 /// waits for the next. Frame numbers wrap at 2^16, the most the harness's
 /// frame tag holds, so the detector's script always reads the number the
-/// picture was drawn with.
-fn feed(received: &mpsc::Receiver<Feed>) {
-    let start = Instant::now();
+/// picture was drawn with. Capture times count from `start`, the instant
+/// [`poison_rule`] counts from too.
+fn feed(received: &mpsc::Receiver<Feed>, start: Instant) {
     let mut n: u32 = 0;
     while let Ok(mut loop_feed) = received.recv() {
         loop {
@@ -1560,8 +1865,14 @@ fn feed(received: &mpsc::Receiver<Feed>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use garim_core::PixelRect;
+    use garim_app::keeper::{CameraEnd, Keeper, LoopView, NeedsShown, Phase, RetryCause, Timing};
+    use garim_app::view_model::{
+        Action, Message, Row, StateView, camera_group, window_row, window_view,
+    };
+    use garim_app::window::pass::{facts, shown_liveness};
+    use garim_core::{FaceLostSetting, PixelRect, PolicyOutput};
     use garim_render::MaskKind;
+    use garim_vcam::fake::SentObserver;
 
     /// How many centres the generated face is tried at.
     const POSITIONS: u32 = LAST_CENTRE - FIRST_CENTRE + 1;
@@ -1826,6 +2137,149 @@ mod tests {
         assert!(USAGE.contains("[--own held | little | missing | refused]"));
     }
 
+    /// Each of `--row`'s nine words, its mode, and what else its line
+    /// needs: the two values that require `--cameras` are given one.
+    const ROW_WORDS: [(&str, RowMode, &[&str]); 9] = [
+        ("no-camera", RowMode::NoCamera, &[]),
+        ("cannot-open", RowMode::CannotOpen, &[]),
+        ("stopped", RowMode::Stopped, &[]),
+        ("not-started", RowMode::NotStarted, &[]),
+        ("cover-not-started", RowMode::CoverNotStarted, &[]),
+        (
+            "chosen-camera-absent",
+            RowMode::ChosenCameraAbsent,
+            &["--cameras", "absent"],
+        ),
+        (
+            "camera-format",
+            RowMode::CameraFormat,
+            &["--cameras", "long"],
+        ),
+        ("last-sent", RowMode::LastSent, &[]),
+        ("not-released", RowMode::NotReleased, &[]),
+    ];
+
+    #[test]
+    fn row_takes_one_of_its_values() {
+        assert_eq!(parsed(&[]).unwrap().row, None);
+        for (word, mode, more) in ROW_WORDS {
+            let mut arguments = vec!["--row", word];
+            arguments.extend(more);
+            let options = parsed(&arguments).unwrap();
+            assert_eq!(options.row, Some(mode), "{word}");
+            // Only `last-sent` sends an as-is frame, which needs the
+            // setting; the others keep the default.
+            let face_lost = if mode == RowMode::LastSent {
+                garim_app::settings::FaceLost::AsIs
+            } else {
+                garim_app::settings::FaceLost::Blur
+            };
+            assert_eq!(options.user.face_lost, face_lost, "{word}");
+        }
+        let refused: [&[&str]; 5] = [
+            &["--row"],
+            &["--row", "nope"],
+            &["--row", "stopped", "--row", "stopped"],
+            &["--row", "stopped", "--row", "no-camera"],
+            &["--row=stopped"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn row_is_refused_beside_what_it_cannot_stand_with() {
+        const STILL: [&str; 5] = ["--face", "picture", "a.png", "--onnxruntime", "/r"];
+        let refused: [&[&str]; 22] = [
+            &["--row", "stopped", "--setup", "install"],
+            &["--row", "not-started", "--setup", "install"],
+            &["--row", "last-sent", "--setup", "access"],
+            &["--row", "stopped", "--screen", "settings"],
+            &["--row", "not-started", "--screen", "settings"],
+            &["--row", "no-camera", "--screen", "help"],
+            &[
+                "--row",
+                "stopped",
+                "--face",
+                "picture",
+                "a.png",
+                "--onnxruntime",
+                "/r",
+            ],
+            &[
+                "--row",
+                "not-started",
+                "--face",
+                "picture",
+                "a.png",
+                "--onnxruntime",
+                "/r",
+            ],
+            &[
+                "--row",
+                "not-released",
+                "--face",
+                "picture",
+                "a.png",
+                "--onnxruntime",
+                "/r",
+            ],
+            &["--row", "last-sent", "--face", "square"],
+            &["--row", "last-sent", "--face", "generated"],
+            &["--row", "last-sent", "--background", "blur"],
+            &["--row", "last-sent", "--background", "image"],
+            &["--row", "not-released", "--background", "blur"],
+            &["--row", "not-released", "--background", "image"],
+            &["emoji", "--row", "last-sent", "--own", "held"],
+            &["emoji", "--row", "not-released", "--own", "held"],
+            &["--row", "no-camera", "--cameras", "long"],
+            &["--row", "no-camera", "--cameras", "absent"],
+            &["--row", "chosen-camera-absent"],
+            &["--row", "camera-format"],
+            &["--row", "camera-format", "--screen", "camera"],
+        ];
+        // `is_none`: an accepted line with the still holds the bundled
+        // models' paths, which a failure would otherwise print.
+        for arguments in refused {
+            assert!(parsed(arguments).is_none(), "{arguments:?}");
+        }
+        assert!(parsed(&STILL).is_some());
+        let allowed: [&[&str]; 14] = [
+            &["--row", "stopped", "--screen", "main"],
+            &["--row", "not-started", "--cameras", "absent"],
+            &["--row", "cannot-open", "--cameras", "absent"],
+            &["--row", "chosen-camera-absent", "--cameras", "absent"],
+            &["--row", "camera-format", "--cameras", "short"],
+            &["--row", "stopped", "--face", "generated"],
+            &["--row", "not-released", "--face", "square"],
+            &[
+                "--row",
+                "stopped",
+                "--background",
+                "blur",
+                "--model",
+                "present",
+            ],
+            &["--row", "last-sent", "--background", "none"],
+            &["emoji", "--row", "stopped", "--own", "held"],
+            &["--row", "last-sent", "--cameras", "long"],
+            &["--row", "not-released", "--cameras", "short"],
+            &["--row", "cover-not-started", "--model", "missing"],
+            &["mosaic", "--row", "last-sent", "--language", "uk"],
+        ];
+        for arguments in allowed {
+            assert!(parsed(arguments).is_some(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn the_usage_line_names_the_row_option_and_its_nine_values() {
+        let words: Vec<&str> = ROW_WORDS.iter().map(|(word, ..)| *word).collect();
+        let group = format!("[--row {}]", words.join(" | "));
+        assert!(USAGE.contains(&group), "{group}");
+    }
+
     #[test]
     fn an_unknown_option_value_or_a_repeat_is_refused() {
         let refused: [&[&str]; 43] = [
@@ -1939,6 +2393,7 @@ mod tests {
         let wanted = [
             (Locale::En, ["USB Camera", "Built-in Camera"]),
             (Locale::Ko, ["USB 카메라", "내장 카메라"]),
+            (Locale::De, ["USB Camera", "Built-in Camera"]),
             (Locale::Fr, ["USB Camera", "Built-in Camera"]),
             (Locale::Es, ["USB Camera", "Built-in Camera"]),
             (Locale::PtBr, ["USB Camera", "Built-in Camera"]),
@@ -2106,7 +2561,7 @@ mod tests {
     fn the_listed_source_lists_the_demo_cameras() {
         let (feeds, _received) = mpsc::channel();
         let inner = FeedSource {
-            setups: loop_setups(Face::Square, Model::Missing).unwrap(),
+            setups: loop_setups(Face::Square, Model::Missing, None, |_| None).unwrap(),
             feeds,
             started: 0,
         };
@@ -2116,6 +2571,337 @@ mod tests {
         assert_eq!(listing.default, Some(listing.entries[0].id.clone()));
         assert!(source.access().is_none());
         assert!(source.readers().is_none());
+    }
+
+    /// Looks a wait for the keeper may take, each at most the keeper's
+    /// `TICK` long, as the keeper's own tests bound theirs.
+    const LOOKS: u64 = 100;
+
+    /// The real keeper over the example's own source for `row`, as the
+    /// binary composes it ([`scripted_source`], `RowSource` outermost),
+    /// with the loops `setups` gives. Its clock stands still at `fixed`,
+    /// and the window is marked shown by a pass dated an hour after it, so
+    /// no lease lapses; the tray's word comes first, as the window gives it.
+    /// Returns the keeper, the receiver of each loop's feed and the stored
+    /// camera.
+    fn row_keeper(
+        row: RowMode,
+        cameras: Option<Cameras>,
+        setups: Arc<dyn Fn(u64) -> Setup + Send + Sync>,
+        rule: (Settings, NeedsShown, bool),
+        fixed: Instant,
+    ) -> (Keeper, mpsc::Receiver<Feed>, CameraChoice) {
+        let (settings, needs_shown, tray) = rule;
+        let (feeds, received) = mpsc::channel();
+        let inner = FeedSource {
+            setups,
+            feeds,
+            started: 0,
+        };
+        let (source, stored) = scripted_source(inner, cameras, Locale::En, Some(row));
+        let timing = Timing {
+            now: Arc::new(move || fixed),
+            needs_shown,
+            ..Timing::default()
+        };
+        let keeper = Keeper::spawn_with(source, settings, stored.clone(), timing).unwrap();
+        keeper.set_tray_present(tray);
+        keeper.shown(fixed + Duration::from_secs(3600));
+        (keeper, received, stored)
+    }
+
+    /// What the window shows for the keeper's `view`, the camera group
+    /// computed as the window computes it from the keeper's listing.
+    fn shown_for(keeper: &Keeper, view: &LoopView, stored: &CameraChoice) -> StateView {
+        let listing = keeper.cameras();
+        let group = camera_group(listing.as_deref(), view.cameras_listed > 0, stored);
+        let facts = facts(view, shown_liveness(view, Duration::ZERO), None, false);
+        let shown = window_view(&facts, group);
+        assert_eq!(window_row(&facts), shown.row);
+        shown
+    }
+
+    #[test]
+    fn each_failed_start_value_makes_the_keeper_show_its_row() {
+        use Action::{ChooseCamera, TryAgain};
+        // One reading, as the keeper's own rig takes one for its fixed
+        // start (`rig_faulty` in `tests/keeper.rs`): every keeper's clock
+        // stands still at it.
+        let fixed = Instant::now();
+        let absent = Some(Cameras::Absent);
+        // `cannot-open` runs with a stored chosen camera: a wrong
+        // "not found" would then show the chosen camera's row. The two
+        // strips tell `not-started` and `stopped` apart.
+        let wanted = [
+            (RowMode::NoCamera, None, Row::NoCamera, TryAgain, None),
+            (
+                RowMode::CannotOpen,
+                absent,
+                Row::CameraCannotOpen,
+                TryAgain,
+                None,
+            ),
+            (
+                RowMode::Stopped,
+                None,
+                Row::Stopped,
+                TryAgain,
+                Some("state-strip-stopped"),
+            ),
+            (
+                RowMode::NotStarted,
+                None,
+                Row::Stopped,
+                TryAgain,
+                Some("state-strip-stopped-not-started"),
+            ),
+            (
+                RowMode::CoverNotStarted,
+                None,
+                Row::CoverNotStarted,
+                TryAgain,
+                None,
+            ),
+            (
+                RowMode::ChosenCameraAbsent,
+                absent,
+                Row::ChosenCameraAbsent,
+                ChooseCamera,
+                None,
+            ),
+            (
+                RowMode::CameraFormat,
+                absent,
+                Row::CameraFormatUnusable,
+                ChooseCamera,
+                None,
+            ),
+        ];
+        let rule = (
+            support::settings(FaceLostSetting::StrongBlur),
+            NeedsShown::default(),
+            true,
+        );
+        for (mode, cameras, row, action, strip) in wanted {
+            let setups = loop_setups(Face::Square, Model::Missing, Some(mode), |_| None).unwrap();
+            let (keeper, feeds, stored) = row_keeper(mode, cameras, setups, rule, fixed);
+            let failed = |view: &LoopView| view.start_error.is_some();
+            let mut view = keeper
+                .wait_for_view(failed, LOOKS)
+                .expect("no start failed");
+            if cameras.is_some() {
+                keeper.list_cameras();
+                let listed = |view: &LoopView| failed(view) && view.cameras_listed > 0;
+                view = keeper.wait_for_view(listed, LOOKS).expect("no listing");
+            }
+            let shown = shown_for(&keeper, &view, &stored);
+            assert_eq!(shown.row, row, "{mode:?}");
+            assert_eq!(shown.action, Some(action), "{mode:?}");
+            if let Some(id) = strip {
+                assert_eq!(shown.strip().map(Message::id), Some(id), "{mode:?}");
+            }
+            // A failed start never starts the inner source: no loop, so no
+            // feed was handed out.
+            let fed = feeds.try_recv().err();
+            assert_eq!(fed, Some(mpsc::TryRecvError::Empty), "{mode:?}");
+        }
+    }
+
+    /// A test's poison rule: loop one's clock panics at
+    /// [`POISON_AFTER_MS`], every later loop's at its first read.
+    fn test_poison(k: u64) -> Option<u64> {
+        Some(if k == 0 { POISON_AFTER_MS } else { 0 })
+    }
+
+    /// The binary's own rule poisons only under the two values that end a
+    /// loop by itself: loop one some time after the feeder's start, every
+    /// later loop at its first read.
+    #[test]
+    fn the_binary_poison_rule_ends_only_the_two_ending_values() {
+        // One reading, an origin for the rule's elapsed time only: no
+        // assertion rests on how much time passed, only on the lower bound
+        // the rule adds.
+        let start = Instant::now();
+        for (word, mode, _) in ROW_WORDS {
+            let rule = poison_rule(Some(mode), start);
+            let ends = matches!(mode, RowMode::LastSent | RowMode::NotReleased);
+            let later = ends.then_some(0);
+            assert_eq!(rule(1), later, "{word}");
+            assert_eq!(rule(7), later, "{word}");
+            let first = rule(0);
+            assert_eq!(first.is_some(), ends, "{word}");
+            assert!(first.is_none_or(|ms| ms >= POISON_AFTER_MS), "{word}");
+        }
+        assert_eq!(poison_rule(None, start)(0), None);
+    }
+
+    /// The keeper over `--row last-sent`'s source and loops, with the
+    /// settings the example's own path gives the keeper for that line.
+    fn last_sent_keeper(
+        needs_shown: NeedsShown,
+        tray: bool,
+        fixed: Instant,
+    ) -> (Keeper, mpsc::Receiver<Feed>, CameraChoice) {
+        let options = parsed(&["--row", "last-sent"]).unwrap();
+        let settings = options.user.pipeline(false);
+        let setups = loop_setups(options.face, options.model, options.row, test_poison);
+        let rule = (settings, needs_shown, tray);
+        row_keeper(RowMode::LastSent, None, setups.unwrap(), rule, fixed)
+    }
+
+    /// Takes loop one's feed and has it send three frames: the start-up
+    /// frame, then frames 1 and 2 at 0 and 600 ms, the third being the
+    /// face-lost setting's. The poison is not delivered here: a poison
+    /// delivered earlier would end the thread before that frame is sent.
+    fn three_frames_sent(keeper: &Keeper, feeds: &mpsc::Receiver<Feed>) -> (Feed, SentObserver) {
+        let mut feed = feeds.recv_timeout(support::GUARD).expect("no loop");
+        let published = |view: &LoopView| view.published.is_some();
+        keeper
+            .wait_for_view(published, LOOKS)
+            .expect("nothing published");
+        let observer = feed.observer();
+        feed.deliver(1, 0);
+        observer.wait_for(2, support::GUARD).unwrap();
+        feed.deliver(2, 600);
+        observer.wait_for(3, support::GUARD).unwrap();
+        (feed, observer)
+    }
+
+    /// A loop that ended by itself and was stopped.
+    fn ended_by_itself(view: &LoopView) -> bool {
+        view.phase == Phase::Idle && view.start_error.is_some_and(|start| start.ended_by_itself)
+    }
+
+    /// `--row last-sent` under the system's own needs-shown rule, the tray
+    /// present, run until its first loop sent the as-is frame and ended by
+    /// itself. Returns the keeper, the feeds' receiver, the stored camera,
+    /// loop one's feed and the view after the end.
+    fn last_sent_ended(
+        fixed: Instant,
+    ) -> (Keeper, mpsc::Receiver<Feed>, CameraChoice, Feed, LoopView) {
+        let needs = platform::needs_shown(platform::SYSTEM);
+        let (keeper, feeds, stored) = last_sent_keeper(needs, true, fixed);
+        let (mut feed, observer) = three_frames_sent(&keeper, &feeds);
+        let as_is = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+        assert_eq!(observer.record(2).unwrap().policy, as_is);
+        feed.deliver(3, POISON_AFTER_MS);
+        let view = keeper
+            .wait_for_view(ended_by_itself, LOOKS)
+            .expect("never ended");
+        (keeper, feeds, stored, feed, view)
+    }
+
+    #[test]
+    fn the_last_sent_value_ends_in_bare_face_last_sent() {
+        let (keeper, _feeds, stored, _feed, view) = last_sent_ended(Instant::now());
+        let shown = shown_for(&keeper, &view, &stored);
+        assert_eq!(shown.row, Row::BareFaceLastSent);
+        assert_eq!(shown.action, Some(Action::TryAgain));
+    }
+
+    /// `--row not-released` under the system's own needs-shown rule, run
+    /// until its first loop ended by itself and its camera's end is
+    /// overdue. Returns the keeper, the feeds' receiver, the stored camera,
+    /// loop one's feed and the overdue view.
+    fn not_released_overdue(
+        fixed: Instant,
+    ) -> (Keeper, mpsc::Receiver<Feed>, CameraChoice, Feed, LoopView) {
+        let options = parsed(&["--row", "not-released"]).unwrap();
+        let settings = options.user.pipeline(false);
+        let setups = loop_setups(options.face, options.model, options.row, test_poison);
+        let rule = (settings, platform::needs_shown(platform::SYSTEM), true);
+        let (keeper, feeds, stored) =
+            row_keeper(RowMode::NotReleased, None, setups.unwrap(), rule, fixed);
+        let (mut feed, _observer) = three_frames_sent(&keeper, &feeds);
+        feed.deliver(3, POISON_AFTER_MS);
+        // Only the end and the phase: the keeper's thread is inside the
+        // pipeline's join until the next delivery.
+        let overdue = |view: &LoopView| {
+            view.phase == Phase::Stopping && view.camera_end == CameraEnd::Overdue
+        };
+        let view = keeper.wait_for_view(overdue, LOOKS).expect("never overdue");
+        (keeper, feeds, stored, feed, view)
+    }
+
+    /// Closes loop one's feed, so that no thread stays in a frame wait, and
+    /// asks the keeper to quit: its camera's end never comes, so the quit
+    /// is still waiting for it after one keeper turn. The keeper's own
+    /// thread goes on polling that end until the test's process exits
+    /// (nextest gives each test its own process).
+    fn close_with_the_end_pending(keeper: &Keeper, feed: &Feed) {
+        feed.closer().close();
+        let quit = keeper.quit_and_wait(garim_app::keeper::TICK);
+        assert_eq!(quit, garim_app::keeper::QuitOutcome::StillStopping);
+    }
+
+    #[test]
+    fn the_not_released_value_ends_in_camera_not_released() {
+        let (keeper, _feeds, stored, mut feed, view) = not_released_overdue(Instant::now());
+        let shown = shown_for(&keeper, &view, &stored);
+        assert_eq!(shown.row, Row::CameraNotReleased);
+        assert_eq!(shown.action, None);
+        // The capture is still open: a wrapper that had called the inner
+        // end would have closed it. The delivery also releases the join.
+        assert!(feed.deliver_moving(4, POISON_AFTER_MS + 33));
+        close_with_the_end_pending(&keeper, &feed);
+    }
+
+    /// The user's retry while the camera's end is pending starts nothing:
+    /// no second feed is handed out over two of the keeper's turns, the
+    /// form of `a_users_retry_during_a_died_loops_pending_end_restarts_when_it_ends`
+    /// in `tests/keeper.rs` (each turn waited for within the harness's
+    /// guard, no sleep).
+    #[test]
+    fn a_start_under_not_released_is_refused_while_its_end_is_pending() {
+        let (keeper, feeds, _stored, mut feed, _view) = not_released_overdue(Instant::now());
+        // Releases the join, so the keeper takes turns again.
+        assert!(feed.deliver_moving(4, POISON_AFTER_MS + 33));
+        keeper.retry(RetryCause::User);
+        for _ in 0..2 {
+            assert!(
+                keeper.wait_for_turn(support::GUARD),
+                "the keeper did not turn"
+            );
+        }
+        let fed = feeds.try_recv().err();
+        assert_eq!(fed, Some(mpsc::TryRecvError::Empty), "a loop started");
+        assert_eq!(keeper.view().phase, Phase::Stopping);
+        close_with_the_end_pending(&keeper, &feed);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_last_sent_row() {
+        let (keeper, feeds, stored, _first, _) = last_sent_ended(Instant::now());
+        keeper.retry(RetryCause::User);
+        // Loop two's feed: a start happened.
+        let _second = feeds.recv_timeout(support::GUARD).expect("no second loop");
+        let again = |view: &LoopView| view.generation >= 2 && ended_by_itself(view);
+        let view = keeper
+            .wait_for_view(again, LOOKS)
+            .expect("loop two never ended");
+        let shown = shown_for(&keeper, &view, &stored);
+        assert_eq!(shown.row, Row::BareFaceLastSent);
+        assert_eq!(shown.action, Some(Action::TryAgain));
+    }
+
+    #[test]
+    fn under_windows_rule_without_the_tray_the_last_sent_value_shows_stopped() {
+        let fixed = Instant::now();
+        let needs = platform::needs_shown(platform::System::Windows);
+        let (keeper, feeds, stored) = last_sent_keeper(needs, false, fixed);
+        let (mut feed, observer) = three_frames_sent(&keeper, &feeds);
+        let blur = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+        assert_eq!(observer.record(2).unwrap().policy, blur);
+        let replaced = |view: &LoopView| view.phase == Phase::Running && view.replaced.show_as_is;
+        keeper
+            .wait_for_view(replaced, LOOKS)
+            .expect("never replaced");
+        feed.deliver(3, POISON_AFTER_MS);
+        let view = keeper
+            .wait_for_view(ended_by_itself, LOOKS)
+            .expect("never ended");
+        assert_eq!(view.published, Some(blur));
+        assert_eq!(shown_for(&keeper, &view, &stored).row, Row::Stopped);
     }
 
     /// The arguments under which the picker may be opened at start: where
