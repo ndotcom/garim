@@ -807,6 +807,7 @@ impl ListedSource {
     }
 }
 
+// Keeps the defaults of `start_while` and `left_behind`, as its inner source does.
 impl LoopSource for ListedSource {
     fn start(&mut self, settings: Settings) -> Result<Started, StageError> {
         self.inner.start(settings)
@@ -842,19 +843,31 @@ struct RowSource<S> {
 }
 
 impl<S: LoopSource> LoopSource for RowSource<S> {
+    fn start(&mut self, settings: Settings) -> Result<Started, StageError> {
+        self.start_while(settings, &|| true)
+    }
+
     /// A failed-start value fails without starting the inner source: no
     /// loop and no feed, so the feeder waits on feeds that never come.
-    fn start(&mut self, settings: Settings) -> Result<Started, StageError> {
+    fn start_while(
+        &mut self,
+        settings: Settings,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Started, StageError> {
         if let Some(error) = self.mode.start_error() {
             return Err(error);
         }
-        let mut started = self.inner.start(settings)?;
+        let mut started = self.inner.start_while(settings, wanted)?;
         if self.mode == RowMode::NotReleased {
             started.camera = Box::new(Held {
                 _camera: started.camera,
             });
         }
         Ok(started)
+    }
+
+    fn left_behind(&mut self, now: Instant) -> Option<Box<dyn Ending>> {
+        self.inner.left_behind(now)
     }
 
     fn attach(&mut self, retry: RetryHandle) {
@@ -3360,5 +3373,102 @@ mod tests {
         let refused = write_png(&path, &huge).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
         assert!(!entry_at(&path));
+    }
+
+    /// What [`Asking`] returns when its question said no, and when it said
+    /// yes: two kinds, so a test tells which answer the start saw.
+    const GIVEN_UP: StageError = StageError::capture(CaptureErrorKind::Other);
+    const ASKED_YES: StageError = StageError::capture(CaptureErrorKind::Timeout);
+
+    /// An inner source whose start asks the question once and fails with
+    /// what it answered; it counts its starts and leaves behind an ending
+    /// scripted to `left`.
+    struct Asking {
+        starts: usize,
+        left: Option<EndState>,
+    }
+
+    impl LoopSource for Asking {
+        fn start(&mut self, settings: Settings) -> Result<Started, StageError> {
+            self.start_while(settings, &|| true)
+        }
+
+        fn start_while(
+            &mut self,
+            _: Settings,
+            wanted: &dyn Fn() -> bool,
+        ) -> Result<Started, StageError> {
+            self.starts += 1;
+            Err(if wanted() { ASKED_YES } else { GIVEN_UP })
+        }
+
+        fn left_behind(&mut self, _: Instant) -> Option<Box<dyn Ending>> {
+            self.left
+                .map(|state| Box::new(ScriptedEnding(state)) as Box<dyn Ending>)
+        }
+    }
+
+    struct ScriptedEnding(EndState);
+
+    impl Ending for ScriptedEnding {
+        fn state(&mut self, _: Instant) -> EndState {
+            self.0
+        }
+    }
+
+    fn asking(mode: RowMode) -> RowSource<Asking> {
+        RowSource {
+            inner: Asking {
+                starts: 0,
+                left: None,
+            },
+            mode,
+        }
+    }
+
+    #[test]
+    fn a_row_source_hands_the_question_to_its_inner_source() {
+        let mut source = asking(RowMode::LastSent);
+        let asked = std::cell::Cell::new(0_usize);
+        let no = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let settings = UserSettings::default().pipeline(false);
+        let result = source.start_while(settings, &no);
+        assert_eq!(
+            asked.get(),
+            1,
+            "the inner source asked the caller's question"
+        );
+        assert_eq!(result.err(), Some(GIVEN_UP));
+        assert_eq!(source.inner.starts, 1);
+    }
+
+    #[test]
+    fn a_failed_start_row_asks_nothing_and_starts_nothing() {
+        let mut source = asking(RowMode::CannotOpen);
+        let asked = std::cell::Cell::new(0_usize);
+        let no = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let settings = UserSettings::default().pipeline(false);
+        let result = source.start_while(settings, &no);
+        assert_eq!(result.err(), RowMode::CannotOpen.start_error());
+        assert_eq!(source.inner.starts, 0);
+        assert_eq!(asked.get(), 0);
+    }
+
+    #[test]
+    fn a_row_source_hands_on_what_its_inner_source_left_behind() {
+        let mut source = asking(RowMode::LastSent);
+        source.inner.left = Some(EndState::NotEnded);
+        // An origin only: the scripted ending ignores the time.
+        let origin = Instant::now();
+        let mut left = source
+            .left_behind(origin)
+            .expect("the inner source's ending comes through");
+        assert_eq!(left.state(origin), EndState::NotEnded);
     }
 }

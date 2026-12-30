@@ -601,6 +601,36 @@ pub trait LoopSource: Send {
     /// newer settings reach it only when `start` returns.
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError>;
 
+    /// As [`LoopSource::start`], for a start the caller may stop wanting.
+    /// A source that can leave a start asks `wanted` at its steps and gives
+    /// the start up when the answer is no: an `Err` then, of no particular
+    /// kind (the caller that made `wanted` knows it said no), with whatever
+    /// it opened closed as `start`'s contract says. `wanted` is asked on the
+    /// calling thread only. A source
+    /// that wraps another hands `wanted` on to the inner source's
+    /// `start_while`, or the question is lost. The default asks nothing and
+    /// runs `start`: a start that cannot be left once begun.
+    fn start_while(
+        &mut self,
+        settings: pipeline::Settings,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Started, StageError> {
+        let _ = wanted;
+        self.start(settings)
+    }
+
+    /// The end of every capture process this source's starts left behind
+    /// that has not exited, watched as a stopped camera's [`Ending`] is.
+    /// To be asked only after a start that did not give the caller a loop
+    /// (an `Err` or a panic), when no camera of this source is alive.
+    /// `None` when there is none; always, by default (a source whose
+    /// cameras open in this process). It must not block. A source that
+    /// wraps another hands this on, or a leftover is not awaited.
+    fn left_behind(&mut self, now: Instant) -> Option<Box<dyn Ending>> {
+        let _ = now;
+        None
+    }
+
     /// Hands the source the handle its callbacks (the system's answer to a
     /// camera-access question, a camera that arrived) wake the keeper with.
     /// Called once, on the keeper's thread, before the first start; a panic
@@ -4658,6 +4688,40 @@ mod tests {
         fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
             Err(KEEPER_FATAL)
         }
+    }
+
+    /// Implements only `start`, so every other method is the trait's
+    /// default; it counts its starts.
+    struct OnlyStart {
+        starts: usize,
+    }
+
+    impl LoopSource for OnlyStart {
+        fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+            self.starts += 1;
+            Err(KEEPER_FATAL)
+        }
+    }
+
+    #[test]
+    fn the_default_start_while_calls_start() {
+        let mut source = OnlyStart { starts: 0 };
+        let asked = std::cell::Cell::new(0_usize);
+        let no = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        assert!(source.start_while(settings, &no).is_err());
+        assert_eq!(source.starts, 1, "the start ran once");
+        assert_eq!(asked.get(), 0, "the default asks nothing");
+    }
+
+    #[test]
+    fn the_default_source_leaves_nothing_behind() {
+        let mut source = OnlyStart { starts: 0 };
+        assert!(source.left_behind(base()).is_none());
+        assert_eq!(source.starts, 0);
     }
 
     #[test]

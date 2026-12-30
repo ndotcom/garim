@@ -15428,8 +15428,20 @@ struct CountedStarts<S> {
 
 impl<S: LoopSource> LoopSource for CountedStarts<S> {
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.start_while(settings, &|| true)
+    }
+
+    fn start_while(
+        &mut self,
+        settings: pipeline::Settings,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Started, StageError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
-        self.inner.start(settings)
+        self.inner.start_while(settings, wanted)
+    }
+
+    fn left_behind(&mut self, now: std::time::Instant) -> Option<Box<dyn garim_capture::Ending>> {
+        self.inner.left_behind(now)
     }
 
     fn attach(&mut self, retry: crate::keeper::RetryHandle) {
@@ -15451,6 +15463,82 @@ impl<S: LoopSource> LoopSource for CountedStarts<S> {
     fn cameras(&self) -> Option<crate::keeper::Listing> {
         self.inner.cameras()
     }
+}
+
+/// An inner source for `CountedStarts`' forwarding: its start asks the
+/// question once and fails with `FATAL` on a no (another error on a yes);
+/// it leaves behind an ending scripted to `left`.
+struct AskingOnce {
+    left: Option<garim_capture::EndState>,
+}
+
+impl LoopSource for AskingOnce {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.start_while(settings, &|| true)
+    }
+
+    fn start_while(
+        &mut self,
+        _: pipeline::Settings,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Started, StageError> {
+        Err(if wanted() {
+            StageError::capture(CaptureErrorKind::Timeout)
+        } else {
+            FATAL
+        })
+    }
+
+    fn left_behind(&mut self, _: std::time::Instant) -> Option<Box<dyn garim_capture::Ending>> {
+        self.left
+            .map(|state| Box::new(ScriptedEnding(state)) as Box<dyn garim_capture::Ending>)
+    }
+}
+
+struct ScriptedEnding(garim_capture::EndState);
+
+impl garim_capture::Ending for ScriptedEnding {
+    fn state(&mut self, _: std::time::Instant) -> garim_capture::EndState {
+        self.0
+    }
+}
+
+#[test]
+fn counted_starts_counts_a_start_made_through_start_while_and_hands_the_question_on() {
+    let starts = Arc::new(AtomicU64::new(0));
+    let mut counted = CountedStarts {
+        inner: AskingOnce { left: None },
+        starts: Arc::clone(&starts),
+    };
+    let asked = std::cell::Cell::new(0_usize);
+    let no = || {
+        asked.set(asked.get() + 1);
+        false
+    };
+    let result = counted.start_while(settings(), &no);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        asked.get(),
+        1,
+        "the inner source asked the caller's question"
+    );
+    assert_eq!(result.err(), Some(FATAL));
+}
+
+#[test]
+fn counted_starts_hands_on_what_was_left_behind() {
+    let mut counted = CountedStarts {
+        inner: AskingOnce {
+            left: Some(garim_capture::EndState::NotEnded),
+        },
+        starts: Arc::new(AtomicU64::new(0)),
+    };
+    // An origin only: the scripted ending ignores the time.
+    let origin = std::time::Instant::now();
+    let mut left = counted
+        .left_behind(origin)
+        .expect("the inner source's ending comes through");
+    assert_eq!(left.state(origin), garim_capture::EndState::NotEnded);
 }
 
 /// An app on the real source over the fake camera system, whose access
