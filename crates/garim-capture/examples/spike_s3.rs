@@ -2,7 +2,10 @@
 //! Measurement tool for spike S3 on the capture trait (ADR-0013): opens one
 //! camera through `SystemCapture` and prints, one `key=value` line per fact,
 //! how long each call took, how evenly 300 frames arrived and what the
-//! backend saw. `scripts/run_spike_s3.sh` runs it under its guards.
+//! backend saw. On Windows it goes through the in-process backend,
+//! `MediaFoundation`, which is what the capture process itself runs: the
+//! spike never starts a capture process (it would start itself as the
+//! child). `scripts/run_spike_s3.sh` runs it under its guards.
 //!
 //! ```text
 //! spike_s3 list
@@ -41,8 +44,12 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+use garim_capture::MediaFoundation;
+#[cfg(not(windows))]
+use garim_capture::SystemCapture;
 use garim_capture::{
-    Access, Capture, CaptureRequest, DeviceId, Diagnostics, FrameReceiver, SystemCapture, WhenGone,
+    Access, Capture, CaptureRequest, DeviceId, Diagnostics, FrameReceiver, WhenGone,
     camera_diagnostics, serve_main_thread_until,
 };
 use garim_core::{CaptureErrorKind, CaptureGeneration, FrameSize, Recovery, StageError};
@@ -652,7 +659,10 @@ fn run<S: Capture>(
 /// Every camera has been dropped, so closed, by the time this returns.
 fn run_to_status(args: &[String], consent: Option<&OsStr>) -> u8 {
     let tool = Tool {
+        #[cfg(not(windows))]
         capture: SystemCapture,
+        #[cfg(windows)]
+        capture: MediaFoundation,
         diagnostics: camera_diagnostics,
     };
     let mut out = io::stdout().lock();

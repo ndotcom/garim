@@ -63,9 +63,10 @@ pub struct ProcessCapture<B: Backend, L: Capture> {
 impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
     /// The capture over `backend` and `listing`, reading `clock` (the
     /// policy's rules, the ready bound, the ring's time check) and waiting
-    /// at most `ready_bound` for a child to say it opened (15 s in
-    /// the product, above the child's own 10 s open bound). A system makes
-    /// one, once per process: its gate is the one child at a time.
+    /// at most `ready_bound` for a child to say it opened (set by each
+    /// backend: on Windows a start allowance plus the child's own open
+    /// bound). A system makes one, once per process: its gate is the one
+    /// child at a time.
     pub(crate) fn new(backend: B, listing: L, clock: Clock, ready_bound: Duration) -> Self {
         ProcessCapture {
             backend: Arc::new(backend),

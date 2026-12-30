@@ -2,13 +2,14 @@
 //! The child's taking of its handles, with this test process standing in
 //! for the host (the child duplicates from the process the token names,
 //! which may be itself): what it takes, what it refuses, and the check of
-//! its own hardening. The paths that need a second process are run by the
-//! helper binary's roles.
+//! its own hardening, and the catch the entry runs inside. The paths that
+//! need a second process are run by the helper binary's roles.
 
-use super::super::enter::{carries_hardening, take};
+use super::super::enter::{carries_hardening, caught, take};
 use super::super::memory::region_bytes;
 use super::super::spawn::Token;
 use super::super::sys::{self, Owned};
+use crate::process::child::EXIT_PANICKED;
 use crate::process::hardening::{WINDOWS_ERROR_MODE, WINDOWS_FAULT_REPORTING_FLAGS};
 use crate::process::seams::Region;
 
@@ -128,4 +129,30 @@ fn the_childs_check_needs_both_settings() {
         mode,
         Err(std::io::Error::other("refused"))
     ));
+}
+
+#[test]
+fn a_panic_in_the_entry_gives_3() {
+    assert_eq!(caught(|| panic!("a panic before the loop")), EXIT_PANICKED);
+    assert_eq!(EXIT_PANICKED, 3);
+    assert_eq!(caught(|| 2), 2);
+}
+
+#[test]
+fn the_entry_runs_inside_the_catch() {
+    let source = include_str!("../enter.rs").replace("\r\n", "\n");
+    for text in [source.clone(), source.replace('\n', "\r\n")] {
+        let text = text.replace("\r\n", "\n");
+        let body: Vec<&str> = text
+            .lines()
+            .skip_while(|line| !line.starts_with("pub(crate) fn enter("))
+            .take_while(|line| *line != "}")
+            .collect();
+        assert!(!body.is_empty(), "no `enter`");
+        assert!(
+            body.iter()
+                .any(|line| line.contains("ender.end(caught(|| run(")),
+            "{body:?}"
+        );
+    }
 }

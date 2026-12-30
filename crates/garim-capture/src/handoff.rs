@@ -215,10 +215,10 @@ struct Current {
 
 /// What the filler of a slot ([`Publisher::publish_with`]) decided.
 #[cfg_attr(
-    not(any(test, feature = "fake")),
+    not(any(test, feature = "fake", windows)),
     expect(
         dead_code,
-        reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
+        reason = "only the capture process's host calls it, which no product path uses yet on this system (ADR-0032)"
     )
 )]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -231,10 +231,10 @@ pub(crate) enum Fill {
 
 /// How a [`Publisher::publish_with`] ended.
 #[cfg_attr(
-    not(any(test, feature = "fake")),
+    not(any(test, feature = "fake", windows)),
     expect(
         dead_code,
-        reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
+        reason = "only the capture process's host calls it, which no product path uses yet on this system (ADR-0032)"
     )
 )]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -422,10 +422,10 @@ impl Publisher {
     /// only [`Publisher::fail`] and [`Publisher::new_generation`] start a
     /// new generation here. On the capture thread; allocates nothing.
     #[cfg_attr(
-        not(any(test, feature = "fake")),
+        not(any(test, feature = "fake", windows)),
         expect(
             dead_code,
-            reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
+            reason = "only the capture process's host calls it, which no product path uses yet on this system (ADR-0032)"
         )
     )]
     pub(crate) fn publish_with(
@@ -458,10 +458,10 @@ impl Publisher {
     /// Makes the next frame start a new generation, as [`Publisher::fail`]
     /// does, with no error to the receivers and no count moved.
     #[cfg_attr(
-        not(any(test, feature = "fake")),
+        not(any(test, feature = "fake", windows)),
         expect(
             dead_code,
-            reason = "only the capture process's host calls it, which no product path uses yet (ADR-0032)"
+            reason = "only the capture process's host calls it, which no product path uses yet on this system (ADR-0032)"
         )
     )]
     pub(crate) fn new_generation(&mut self) {

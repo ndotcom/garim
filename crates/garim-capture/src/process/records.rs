@@ -639,6 +639,19 @@ mod tests {
         );
     }
 
+    /// `ProcessNotStarted` is the host's answer to an open alone (ADR-0032):
+    /// no failure a child writes reads as it.
+    #[test]
+    fn no_failure_code_is_process_not_started() {
+        for code in 0..=u8::MAX {
+            assert_ne!(
+                failure_of(code),
+                CaptureErrorKind::ProcessNotStarted,
+                "{code}"
+            );
+        }
+    }
+
     #[test]
     fn a_malformed_record_in_the_stream_is_malformed() {
         let mut stream = encoded(&[Record::Start { value: 1 }]);
