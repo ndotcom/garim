@@ -2139,8 +2139,9 @@ fixed value as the camera select's guard in 7.)
   2026-12-29; wording to be reviewed by the maintainer.)
 - English and Korean are written by the maintainer. Every other
   language is a machine-made translation that no native speaker has
-  read: each of its files says so in its first line, and the README
-  says so (the maintainer, 2026-12-28: more languages, made that way;
+  read: each of its files says so in its first line; the README does
+  not say it yet (its paragraph on languages is in the draft, #607)
+  (the maintainer, 2026-12-28: more languages, made that way;
   the method and what it found: `docs/roadmap.md`, 2026-12-29). Such a
   language quotes a system's own label only where that label was read
   at the system's own strings in that language; elsewhere its sentence
