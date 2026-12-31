@@ -9729,43 +9729,129 @@ fn every_info_tree(system: System, locale: Locale) -> Vec<Tree> {
 }
 
 /// Each message of [`DRAWN_ABOUT`] is carried by a node of one of the
-/// three screens or of Settings, in some state, in English and Korean, on
-/// every system (the automatic sentence and the line under it only on
-/// macOS, the only system that draws them; the log folder's sentence and
-/// link only on Windows, likewise); the texts that must not
-/// change are as frozen; and the version (on 버전, without and with the update check),
-/// the licence's identifier (in Settings), the homepage and the e-mail
-/// address (on 만든이) and the releases address (on 버전 with a newer
-/// release) are painted where they stand.
-#[test]
-fn every_listed_about_message_is_drawn_on_an_info_screen_or_in_settings() {
+/// three screens or of Settings, in some state, in `locale`, on every
+/// system (the automatic sentence and the line under it only on macOS,
+/// the only system that draws them; the log folder's sentence and link
+/// only on Windows, likewise); and the version (on 버전, without and with
+/// the update check), the licence's identifier (in Settings), the
+/// homepage and the e-mail address (on 만든이) and the releases address
+/// (on 버전 with a newer release) are painted where they stand.
+fn about_messages_drawn_in(locale: Locale) {
     let macos_only = [
         "about-update-sentence-automatic",
         "about-update-not-automatic",
     ];
     let windows_only = ["about-log-folder-sentence", "about-log-folder-open"];
     for system in SYSTEMS {
-        for locale in Locale::SHIPPED {
-            let trees = every_info_tree(system, locale);
-            let drawn = |text: &str| trees.iter().any(|tree| showing(tree, text).is_some());
-            let strings = Strings::for_system(locale, system);
-            for id in DRAWN_ABOUT {
-                if system != System::Macos && macos_only.contains(&id) {
-                    continue;
-                }
-                if system != System::Windows && windows_only.contains(&id) {
-                    continue;
-                }
-                let text = if id == crate::i18n::UPDATE_NEWER_ID {
-                    strings.update_newer(&newer_version(), "2026-12-31")
-                } else {
-                    strings.label(id)
-                };
-                assert!(drawn(&text), "{system:?} {locale:?}: {id} not drawn");
+        let trees = every_info_tree(system, locale);
+        let drawn = |text: &str| trees.iter().any(|tree| showing(tree, text).is_some());
+        let strings = Strings::for_system(locale, system);
+        for id in DRAWN_ABOUT {
+            if system != System::Macos && macos_only.contains(&id) {
+                continue;
             }
-            assert_values_painted(system, locale);
+            if system != System::Windows && windows_only.contains(&id) {
+                continue;
+            }
+            let text = if id == crate::i18n::UPDATE_NEWER_ID {
+                strings.update_newer(&newer_version(), "2026-12-31")
+            } else {
+                strings.label(id)
+            };
+            assert!(drawn(&text), "{system:?} {locale:?}: {id} not drawn");
+        }
+        assert_values_painted(system, locale);
+    }
+}
+
+/// Settings has the licence row, a link described by the licence's
+/// identifier, with its note and copyright line as labels under it, and
+/// no diagnostics row, in `locale` on every system; a click on the note
+/// or the copyright line asks for nothing and moves nothing.
+fn licence_link_and_no_diagnostics_row_in(locale: Locale) {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
+        let asked = opener_on(&mut app);
+        let tree = pass_of(&ctx, &mut app);
+        let roles = [Role::Link, Role::Label, Role::Label];
+        for (text, role) in licences_texts(&app).into_iter().zip(roles) {
+            assert_ne!(text, "", "{system:?} {locale:?}");
+            let nodes: Vec<&Node> = tree.nodes.iter().filter(|n| shows(n, &text)).collect();
+            assert_eq!(nodes.len(), 1, "{system:?} {locale:?} {text}");
+            assert_eq!(nodes[0].role(), role, "{system:?} {locale:?} {text}");
+        }
+        let row = showing(&tree, LICENCE).expect("no identifier");
+        assert_eq!(row.role(), Role::Link, "{system:?} {locale:?}");
+        for screen in SUB_SCREENS {
+            let (ctx, mut other) = on_screen(screen, system, locale);
+            for text in pass_of(&ctx, &mut other).texts() {
+                let lower = text.to_lowercase();
+                for absent in ["문제 진단", "diagnos"] {
+                    assert!(!lower.contains(absent), "{system:?} {locale:?}: {text}");
+                }
+            }
+        }
+        for text in licences_texts(&app).into_iter().skip(1) {
+            wheel_until_shown_inside(&ctx, &mut app, &text);
+            let tree = pass_of(&ctx, &mut app);
+            let at = bounds(showing(&tree, &text).expect("no node")).center();
+            let trees = click_all(&ctx, &mut app, at);
+            assert_eq!(opened(&trees), Vec::<String>::new(), "{system:?} {text}");
+            assert!(asked.borrow().is_empty(), "{system:?} {locale:?} {text}");
+            assert_eq!(app.screen, Screen::Settings, "{system:?} {text}");
+            let focus = trees.last().and_then(|tree| tree.focus.clone());
+            let focus = focus.filter(|node| node.role() != Role::Window);
+            assert!(focus.is_none(), "{system:?} {text}: {focus:?}");
         }
     }
+}
+
+/// One test per shipped language for the checks that sweep every system
+/// in a language: all languages in one test run for half a minute and
+/// more on one thread; per language the runner spreads them. The list is
+/// held equal to `Locale::SHIPPED` by
+/// `every_shipped_language_has_its_per_language_tests`.
+macro_rules! per_language {
+    ($($module:ident => $locale:expr;)+) => {
+        /// The languages `per_language!` made tests for, in its order.
+        const PER_LANGUAGE: &[Locale] = &[$($locale),+];
+        mod per_language {
+            $(
+                mod $module {
+                    use super::super::*;
+
+                    #[test]
+                    fn every_listed_about_message_is_drawn_on_an_info_screen_or_in_settings() {
+                        about_messages_drawn_in($locale);
+                    }
+
+                    #[test]
+                    fn settings_has_a_licence_link_and_no_diagnostics_row() {
+                        licence_link_and_no_diagnostics_row_in($locale);
+                    }
+                }
+            )+
+        }
+    };
+}
+
+per_language! {
+    id => Locale::Id; de => Locale::De; en => Locale::En; es => Locale::Es;
+    fr => Locale::Fr; pl => Locale::Pl; pt_br => Locale::PtBr; tr => Locale::Tr;
+    ru => Locale::Ru; uk => Locale::Uk; ja => Locale::Ja; ko => Locale::Ko;
+}
+
+/// The languages listed in `per_language!` are `Locale::SHIPPED`, each
+/// once and in its order. It cannot see a module named for one language
+/// that runs another; reading the list catches that.
+#[test]
+fn every_shipped_language_has_its_per_language_tests() {
+    assert_eq!(PER_LANGUAGE, Locale::SHIPPED);
+}
+
+/// The texts that must not change, in Korean and English, are as frozen.
+#[test]
+fn the_frozen_about_texts_are_as_frozen() {
     let (korean, english) = (
         Strings::for_system(Locale::Ko, System::Macos),
         Strings::for_system(Locale::En, System::Macos),
@@ -9921,51 +10007,6 @@ fn wheel_until_shown_inside(ctx: &egui::Context, app: &mut App, text: &str) {
         frame(ctx, wheel(-120.0), |ui| app.both(ui));
     }
     panic!("{text} never came inside the window");
-}
-
-/// Settings has the licence row, a link described by the licence's
-/// identifier, with its note and copyright line as labels under it, and
-/// no diagnostics row; a click on the note or the copyright line asks for
-/// nothing and moves nothing.
-#[test]
-fn settings_has_a_licence_link_and_no_diagnostics_row() {
-    for system in SYSTEMS {
-        for locale in Locale::SHIPPED {
-            let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
-            let asked = opener_on(&mut app);
-            let tree = pass_of(&ctx, &mut app);
-            let roles = [Role::Link, Role::Label, Role::Label];
-            for (text, role) in licences_texts(&app).into_iter().zip(roles) {
-                assert_ne!(text, "", "{system:?} {locale:?}");
-                let nodes: Vec<&Node> = tree.nodes.iter().filter(|n| shows(n, &text)).collect();
-                assert_eq!(nodes.len(), 1, "{system:?} {locale:?} {text}");
-                assert_eq!(nodes[0].role(), role, "{system:?} {locale:?} {text}");
-            }
-            let row = showing(&tree, LICENCE).expect("no identifier");
-            assert_eq!(row.role(), Role::Link, "{system:?} {locale:?}");
-            for screen in SUB_SCREENS {
-                let (ctx, mut other) = on_screen(screen, system, locale);
-                for text in pass_of(&ctx, &mut other).texts() {
-                    let lower = text.to_lowercase();
-                    for absent in ["문제 진단", "diagnos"] {
-                        assert!(!lower.contains(absent), "{system:?} {locale:?}: {text}");
-                    }
-                }
-            }
-            for text in licences_texts(&app).into_iter().skip(1) {
-                wheel_until_shown_inside(&ctx, &mut app, &text);
-                let tree = pass_of(&ctx, &mut app);
-                let at = bounds(showing(&tree, &text).expect("no node")).center();
-                let trees = click_all(&ctx, &mut app, at);
-                assert_eq!(opened(&trees), Vec::<String>::new(), "{system:?} {text}");
-                assert!(asked.borrow().is_empty(), "{system:?} {locale:?} {text}");
-                assert_eq!(app.screen, Screen::Settings, "{system:?} {text}");
-                let focus = trees.last().and_then(|tree| tree.focus.clone());
-                let focus = focus.filter(|node| node.role() != Role::Window);
-                assert!(focus.is_none(), "{system:?} {text}: {focus:?}");
-            }
-        }
-    }
 }
 
 #[test]
