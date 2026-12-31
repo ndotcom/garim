@@ -25,9 +25,9 @@ use garim_capture::helper_roles::{
     CHILD_ALREADY_GONE, CHILD_JOINED, CHILD_MAPPED_NOTHING, CHILD_NOT_ADMITTED, CHILD_REFUSED,
     CHILD_WRITTEN, END_BY_ITSELF, FDS_PREFIX, FRAMES_CROSSED, HOST_ADMITTED, HOST_NOBODY_CAME,
     IDENTITY_PREFIX, INTERRUPTED_BUSY, OPEN_NOT_STARTED, OPEN_TIMED_OUT, OPENED, PATTERN_SEEN,
-    PID_PREFIX, READ_END_BLOCKING, READ_END_NOT_BLOCKING, RELAY_PREFIX, SECOND_TAKE_REFUSED,
-    STARTED, STATUS_EXITED_1, STATUS_EXITED_2, STATUS_EXITED_3, STATUS_KILLED, UNCHECKED_ANSWERED,
-    VALUE_TAKEN, VALUE_UNREAD, still_there, wait_gone,
+    PID_PREFIX, READ_END_BLOCKING, READ_END_NOT_BLOCKING, RELAY_PREFIX, RESPONSIBLE_ITSELF,
+    SECOND_TAKE_REFUSED, STARTED, STATUS_EXITED_1, STATUS_EXITED_2, STATUS_EXITED_3, STATUS_KILLED,
+    UNCHECKED_ANSWERED, VALUE_TAKEN, VALUE_UNREAD, still_there, wait_gone,
 };
 
 const HELPER: &str = env!("CARGO_BIN_EXE_capture-helper");
@@ -506,6 +506,22 @@ fn the_inherited_ends_are_taken_only_once() {
     );
     assert!(
         has(&lines, &format!("{RELAY_PREFIX}{SECOND_TAKE_REFUSED}")),
+        "{lines:?}"
+    );
+}
+
+/// A child of the spawn is its own responsible process: the system judges
+/// its use of the camera by its own code, not by the grant of the process
+/// that started it. Any other line the child writes is in the message.
+#[test]
+fn a_spawned_child_is_its_own_responsible_process() {
+    let lines = run_words(
+        helper(),
+        "macos-relay-host",
+        &[helper_text(), "macos-responsible"],
+    );
+    assert!(
+        has(&lines, &format!("{RELAY_PREFIX}{RESPONSIBLE_ITSELF}")),
         "{lines:?}"
     );
 }

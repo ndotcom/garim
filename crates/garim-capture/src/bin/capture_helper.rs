@@ -56,6 +56,8 @@ fn main() -> ExitCode {
         Some("macos-inherit-twice") => helper_roles::inherit_twice(rest, &mut out),
         #[cfg(target_os = "macos")]
         Some("macos-bare-spawn") => helper_roles::bare_spawn(rest, &mut out),
+        #[cfg(target_os = "macos")]
+        Some("macos-responsible") => helper_roles::responsible(rest, &mut out),
         #[cfg(windows)]
         Some("windows-child-silent") => windows_helper_roles::child_silent(rest, &mut out),
         #[cfg(windows)]
