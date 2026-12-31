@@ -1142,8 +1142,8 @@ where
     ///
     /// [`GIVEN_UP`] (capture `Other`) when `wanted` says no at one of the
     /// source's own asks; the capture's error when it says no inside
-    /// `open_while`. Before any camera opens: the detector source's error, or stage
-    /// `Detect`, `Fatal`, when the runtime library or the model is not a
+    /// `open_while`. Before any camera opens: the detector source's error, or
+    /// stage `Detect`, `Fatal`, when the runtime library or the model is not a
     /// file or the library's path is not absolute; the detector check's
     /// error; capture `Permission` (`WaitForUser`) when camera access is
     /// pending or refused, before any device is listed

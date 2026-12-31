@@ -25,14 +25,6 @@
 //! anything). Neither half retries; every bound is a count of receives and
 //! the kernel's per-call timeout, so no clock is read. Nothing is logged.
 
-#![cfg_attr(
-    not(any(test, feature = "helper")),
-    expect(
-        dead_code,
-        reason = "the host's side, unused until the product's capture starts children (ADR-0032)"
-    )
-)]
-
 use std::ffi::{CStr, CString};
 use std::time::Duration;
 

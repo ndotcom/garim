@@ -2,20 +2,33 @@
 //! The arguments the host gives its child: the leading ones, then one
 //! argument of the prefix directly followed by the endpoint's name, read
 //! back by the capture start's own parser; and the child's camera system,
-//! whose report reaches the host's end of the pipe.
+//! whose report reaches the host's end of the pipe. Then the product's
+//! backend: where a start reads the executable from, and the bounds. A
+//! start here reaches the spawn only with a path that names no file, so
+//! no child is ever made.
 
 use std::ffi::{CStr, CString, OsStr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use garim_core::FrameSize;
+
+use super::capture::{both_line_ends, item};
+use crate::capture::{DeviceId, WhenGone};
 use crate::capture_process::{ARGUMENT, requested};
 use crate::macos::ChildAvFoundation;
-use crate::macos::backend::child_arguments;
+use crate::macos::backend::{
+    ExeSource, MacBackend, OPEN_BOUND, PolicyMaker, READY_BOUND, START_PATIENCE, child_arguments,
+};
 use crate::macos::pipe::{self, FrameNotify};
+use crate::macos::policy::MacPolicy;
 use crate::macos::rendezvous::endpoint_name_of;
 use crate::process::child::{ChildSide, Ender, Exit};
 use crate::process::fake::FakeRegion;
+use crate::process::policy::ReopenPolicy;
 use crate::process::records::{ChildState, Decoded, Decoder, Record};
-use crate::process::seams::Receiver;
+use crate::process::seams::{Backend, Receiver, StartError};
 
 fn a_name() -> CString {
     CString::new(endpoint_name_of(&[0x5A; 16])).unwrap()
@@ -95,4 +108,127 @@ fn the_child_systems_report_reaches_the_sink() {
         decoder.next(|into| from_child.take(into).ok()),
         Decoded::Nothing
     ));
+}
+
+fn mac_policy() -> PolicyMaker {
+    Box::new(|device: &DeviceId, when_gone: WhenGone| {
+        Box::new(MacPolicy::new(device, when_gone)) as Box<dyn ReopenPolicy>
+    })
+}
+
+/// A source that counts its calls and answers `answer` each time.
+fn counting(answer: Option<&'static CStr>) -> (ExeSource, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let source: ExeSource = Box::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        answer.map(CStr::to_owned)
+    });
+    (source, asked)
+}
+
+fn backend_over(source: ExeSource) -> MacBackend {
+    MacBackend::from_source(source, Vec::new(), ARGUMENT, mac_policy(), START_PATIENCE)
+}
+
+fn size() -> FrameSize {
+    FrameSize::new(64, 48).unwrap()
+}
+
+/// Under `/var/empty`, which the system keeps empty and owned by root.
+const NO_SUCH_EXECUTABLE: &CStr = c"/var/empty/garim-capture-test-no-such-executable";
+
+#[test]
+fn the_products_backend_reads_the_executable_at_every_start() {
+    let (source, asked) = counting(Some(NO_SUCH_EXECUTABLE));
+    let backend = backend_over(source);
+    for _ in 0..2 {
+        // Asked at every start. Where this binary can make its own
+        // identity and the endpoint, the start goes on to the spawn, which
+        // fails: no file, no child.
+        assert!(matches!(backend.start(size(), &|_| {}), Err(StartError)));
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_start_whose_executable_cannot_be_read_is_not_started() {
+    let (source, asked) = counting(None);
+    let backend = backend_over(source);
+    let initialised = AtomicU64::new(0);
+    let result = backend.start(size(), &|_| {
+        initialised.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(matches!(result, Err(StartError)));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // No region was made: its header is written before anything else.
+    assert_eq!(initialised.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_products_backend_passes_the_capture_argument_and_no_leading_word() {
+    let backend = MacBackend::product();
+    assert!(backend.leading().is_empty());
+    assert_eq!(backend.prefix(), ARGUMENT);
+    let patience = backend.patience();
+    assert_eq!(patience.each, START_PATIENCE.each);
+    assert_eq!(patience.messages, START_PATIENCE.messages);
+}
+
+#[test]
+fn the_ready_bound_is_the_opens_bound() {
+    assert_eq!(READY_BOUND, OPEN_BOUND);
+    assert_eq!(OPEN_BOUND, Duration::from_secs(10));
+}
+
+const BACKEND: &str = include_str!("../backend.rs");
+const HELPER_ROLES: &str = include_str!("../helper_roles.rs");
+
+#[test]
+fn the_products_backend_is_the_running_executable_the_capture_argument_and_the_mac_policy() {
+    for text in both_line_ends(BACKEND) {
+        let body = item(&text, "pub(crate) fn product()").join("\n");
+        for named in ["current_exe", "capture_process::ARGUMENT", "MacPolicy::new"] {
+            assert!(body.contains(named), "{named}: {body}");
+        }
+    }
+}
+
+#[test]
+fn a_start_asks_for_the_executable_before_it_makes_anything() {
+    for text in both_line_ends(BACKEND) {
+        let body = item(&text, "fn start(");
+        let first = |needle: &str| {
+            body.iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("`{needle}` is not in `start`"))
+        };
+        let asked = first("(self.exe)()");
+        for made in [
+            "MacBackend::region(",
+            "OwnIdentity::of_this_process()",
+            "Endpoint::open()",
+            "spawn(&plan)",
+        ] {
+            assert!(asked < first(made), "{made} comes before the executable");
+        }
+    }
+}
+
+#[test]
+fn the_helper_uses_the_products_ready_bound() {
+    for text in both_line_ends(HELPER_ROLES) {
+        let code: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        assert!(
+            !code.iter().any(|line| line.contains("const READY_BOUND")),
+            "the helper defines its own ready bound"
+        );
+        assert!(
+            code.iter()
+                .any(|line| line.contains("backend::READY_BOUND"))
+        );
+    }
 }

@@ -464,8 +464,6 @@ const PICTURE_TIMES: [Duration; 3] = [
     Duration::from_secs(3),
 ];
 const HOST_START: Duration = Duration::from_secs(1000);
-/// The host's ready bound, as in the product.
-const READY_BOUND: Duration = Duration::from_secs(15);
 /// What the host's clock moves on every read under `host:step`, so that
 /// the ready bound passes after a few reads.
 const LARGE_STEP: Duration = Duration::from_secs(1);
@@ -886,7 +884,12 @@ fn host_process(args: &[String], out: &mut dyn Write) -> Result<(), Failed> {
     if asked.stop_after_start || asked.ask_after_start {
         return start_and_hold(&backend, asked.ask_after_start, out);
     }
-    let capture = ProcessCapture::new(backend, FakeSystem::new(), clock.as_clock(), READY_BOUND);
+    let capture = ProcessCapture::new(
+        backend,
+        FakeSystem::new(),
+        clock.as_clock(),
+        backend::READY_BOUND,
+    );
     if asked.hold {
         return open_and_hold(capture, asked.gated, out);
     }

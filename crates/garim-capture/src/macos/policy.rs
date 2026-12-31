@@ -2,13 +2,6 @@
 //! The macOS reopen policy of the capture process (ADR-0032): the
 //! in-process backend's rules (`reopen.rs`: `reopen_acts`, `reopening`,
 //! `rank`, `WARM_UP`), used as they are, as data under the host's lock.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the host's side, unused until the product's capture starts children (ADR-0032)"
-    )
-)]
 
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU64};

@@ -60,7 +60,7 @@ mod open_guard;
     not(test),
     expect(
         dead_code,
-        reason = "no product path uses some parts of the capture process yet (the child's state sink and logger, the ring's counter; on macOS and Linux the host as well) (ADR-0032)"
+        reason = "no product path uses some parts of the capture process yet (the child's logger, on Windows its state sink too, the host's unstarted open, the ring's counter, and under a feature the fakes; on Linux the host as well) (ADR-0032)"
     )
 )]
 mod process;
@@ -115,19 +115,22 @@ pub use handoff::{FrameReceiver, PooledFrame, output_for};
 // Each system exports the same names: `SystemCapture`, `camera_diagnostics`,
 // `serve_main_thread_until` and `capture_now` (the one clock reading its
 // backend stamps frames with, ADR-0017), so the product needs no
-// `cfg(target_os)`. On Windows `SystemCapture` opens its cameras in a
-// capture process (ADR-0032) while `camera_diagnostics` takes the in-process
-// backend's camera (`MediaFoundationCamera`): a caller that needs both, such
-// as the spike, names `MediaFoundation` under `cfg(windows)`.
+// `cfg(target_os)`. On Windows and macOS `SystemCapture` opens its cameras
+// in a capture process (ADR-0032) while `camera_diagnostics` takes the
+// in-process backend's camera (`MediaFoundationCamera`,
+// `AvFoundationCamera`): a caller that needs both, such as the spike, names
+// `MediaFoundation` under `cfg(windows)` and `AvFoundation` under
+// `cfg(target_os = "macos")`.
 #[cfg(target_os = "linux")]
 pub use linux::{
     V4l2, V4l2 as SystemCapture, V4l2Camera, camera_diagnostics, capture_now,
     serve_main_thread_until,
 };
 #[cfg(target_os = "macos")]
+pub use macos::MacCapture as SystemCapture;
+#[cfg(target_os = "macos")]
 pub use macos::{
-    AvFoundation, AvFoundation as SystemCapture, AvFoundationCamera, camera_diagnostics,
-    capture_now, serve_main_thread_until,
+    AvFoundation, AvFoundationCamera, camera_diagnostics, capture_now, serve_main_thread_until,
 };
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use no_backend::{

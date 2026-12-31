@@ -362,7 +362,9 @@ fn read_requests(receiver: &mut impl Receiver, wake: &mut impl Wake, ender: &End
 /// and `run_with`'s returns, each through the [`Ender`]) carries the one
 /// first decided. Not covered: the host may end the child from outside
 /// first (its own terminate, or its letting go in answer to a record the
-/// child sent, such as `Failed`, before this function has returned); a
+/// child sent, such as `Failed`, before this function has returned: then
+/// the channel thread, or the state sink when the camera reports while it
+/// is dropped, can end the child with 1 first); a
 /// panic that aborts inside a system callback ends the process with the
 /// system's own status (on macOS the fatal-signal handler's); and a panic
 /// in the drops after the mark (a backend wrapper's own code) is not seen

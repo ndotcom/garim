@@ -187,13 +187,17 @@ given up (for instance: the window was hidden or the screen locked while
 it started, with no application reading Garim Camera; a quit gives a start
 up too) nothing else is shown: no start
 error is kept, and the next time the window is shown the start is made
-again. With the capture process, "Closing the camera" is shown for at
+again. On macOS a window that another window covers completely is not
+shown in this sense (ADR-0012): the camera stops, or a start is given up,
+and the start is made again when the window is uncovered; the covered
+window keeps its last drawn row meanwhile. On Windows a covered window
+counts as shown. With the capture process, "Closing the camera" is shown for at
 least one of the keeper's turns after a start whose capture process had
 not exited when the start returned (ADR-0032's amendment of 2026-12-31).
-A limit where the camera is opened in Garim's own process (macOS and
-Linux at this writing; on Windows it is in a capture process since
-#1112): a camera that Garim itself still holds can still be reported as
-"another app may be using it" at the next open.
+A limit where the camera is opened in Garim's own process (Linux; on
+Windows it is in a capture process since #1112, on macOS since #1130): a
+camera that Garim itself still holds can still be reported as "another
+app may be using it" at the next open.
 Wording to be reviewed by the maintainer.)
 (Row 6a entered by the coordinator on 2026-12-11: with the window hidden
 the tray is the status line, so a frame that goes out without a matte is

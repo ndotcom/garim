@@ -19,16 +19,9 @@
 //! camera cannot be opened before the neutral loop's channel thread
 //! exists, which from then on ends the process at the channel's end.
 
-#![cfg_attr(
-    not(any(test, feature = "helper")),
-    expect(
-        dead_code,
-        reason = "the host's side, unused until the product's capture starts children (ADR-0032)"
-    )
-)]
-
 use std::ffi::{CStr, CString};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStringExt;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,9 +29,11 @@ use std::time::{Duration, Instant};
 use garim_core::FrameSize;
 
 use crate::capture::{Capture, DeviceId, WhenGone};
+use crate::capture_process;
 use crate::macos::mach::{Mapping, MemoryEntry};
 use crate::macos::peer::OwnIdentity;
 use crate::macos::pipe::{self, FrameNotify, PipeReceiver, PipeSender, PipeWake};
+use crate::macos::policy::MacPolicy;
 use crate::macos::rendezvous::{Endpoint, Patience, SpawnValue, join};
 use crate::macos::spawn::{SpawnPlan, exit_now, spawn};
 use crate::process::child::{
@@ -68,6 +63,27 @@ const _: () = assert!(
     START_PATIENCE.each.as_millis() * START_PATIENCE.messages as u128 == START_BOUND.as_millis()
 );
 
+/// How long a capture child's own open may take: the host's wait from its
+/// ask to the child's `Opened`. In process `startRunning` has no bound; a
+/// capture process exists so that no camera call can hold the host
+/// without end. 10 s, as the Windows open's own bound and as Chromium's
+/// `kCaptureStartTimeout` (Blink's `video_capture_impl.h`: the renderer's
+/// timer from its start request to "started"; `video_capture_service_impl.cc`
+/// launches the capture service with no timer of its own, so the launch
+/// falls inside those 10 s). Firefox (`video_capture_avfoundation.mm`
+/// waits on a monitor with no deadline), OBS (`OBSAVCapture.m`:
+/// `startRunning` on its session queue, no timer) and WebKit
+/// (`AVVideoCaptureSource.mm`: `startRunning` with no deadline) wait
+/// without one. Garim allows the meeting its own [`START_BOUND`] besides.
+pub(crate) const OPEN_BOUND: Duration = Duration::from_secs(10);
+
+/// The host's ready bound. On macOS the child's coming-up (the loader,
+/// the hardening, the entry's checks, the meeting and both validations)
+/// is waited for inside `start`, by [`START_BOUND`]; what is left for this
+/// wait is the open itself. So the start allowance plus the open's bound,
+/// which is one constant on Windows, is [`START_BOUND`] and then this.
+pub(crate) const READY_BOUND: Duration = OPEN_BOUND;
+
 /// The longest the child waits for its spawn value.
 pub(crate) const VALUE_BOUND: Duration = Duration::from_secs(5);
 
@@ -78,7 +94,7 @@ pub(crate) const JOIN_PATIENCE: Patience = Patience {
 };
 
 /// The shared memory as one process maps it.
-pub(crate) struct MacRegion {
+pub struct MacRegion {
     mapping: Mapping,
     words: usize,
 }
@@ -108,9 +124,25 @@ impl Region for MacRegion {
 pub(crate) type PolicyMaker =
     Box<dyn Fn(&DeviceId, WhenGone) -> Box<dyn ReopenPolicy> + Send + Sync>;
 
-/// Starts capture children of one executable.
-pub(crate) struct MacBackend {
-    exe: CString,
+/// Where a start reads the child's executable from: asked at every start,
+/// `None` when it cannot be read.
+pub(crate) type ExeSource = Box<dyn Fn() -> Option<CString> + Send + Sync>;
+
+/// The running executable's path as the system gives it, `None` when it
+/// cannot be read or holds a NUL. Read at every start, as the Windows
+/// backend reads it, so no constructor can fail on it. A path read later
+/// names the same file or one put in its place; a start of a replaced
+/// file fails closed, on the host's own validity check or at the meeting,
+/// where each side demands its own code hash of the other.
+fn current_exe() -> Option<CString> {
+    let path = std::env::current_exe().ok()?;
+    CString::new(path.into_os_string().into_vec()).ok()
+}
+
+/// The capture process's backend on macOS: starts capture children of one
+/// executable.
+pub struct MacBackend {
+    exe: ExeSource,
     /// The child's arguments before the one that carries the endpoint's
     /// name.
     leading: Vec<CString>,
@@ -127,8 +159,28 @@ impl MacBackend {
     /// `patience` (the product's is [`START_PATIENCE`]), whose cameras'
     /// reopen policies `policy` makes. A `prefix` with a NUL fails every
     /// start before anything is spawned.
+    #[cfg_attr(
+        not(feature = "helper"),
+        expect(
+            dead_code,
+            reason = "only the capture helper's roles start children of a fixed path"
+        )
+    )]
     pub(crate) fn new(
         exe: CString,
+        leading: Vec<CString>,
+        prefix: &str,
+        policy: PolicyMaker,
+        patience: Patience,
+    ) -> MacBackend {
+        let exe: ExeSource = Box::new(move || Some(exe.clone()));
+        MacBackend::from_source(exe, leading, prefix, policy, patience)
+    }
+
+    /// As [`MacBackend::new`], with the executable asked of `exe` at every
+    /// start; a `None` fails that start before anything is made.
+    pub(crate) fn from_source(
+        exe: ExeSource,
         leading: Vec<CString>,
         prefix: &str,
         policy: PolicyMaker,
@@ -141,6 +193,40 @@ impl MacBackend {
             policy,
             patience,
         }
+    }
+
+    /// The product's backend: children of the running executable, with no
+    /// leading argument and `capture_process::ARGUMENT`, met with
+    /// [`START_PATIENCE`], each camera under [`MacPolicy`]. Reads nothing.
+    pub(crate) fn product() -> MacBackend {
+        let policy: PolicyMaker = Box::new(|device: &DeviceId, when_gone: WhenGone| {
+            Box::new(MacPolicy::new(device, when_gone)) as Box<dyn ReopenPolicy>
+        });
+        MacBackend::from_source(
+            Box::new(current_exe),
+            Vec::new(),
+            capture_process::ARGUMENT,
+            policy,
+            START_PATIENCE,
+        )
+    }
+
+    /// Its leading arguments, for the test that pins the product's.
+    #[cfg(test)]
+    pub(crate) fn leading(&self) -> &[CString] {
+        &self.leading
+    }
+
+    /// Its prefix, for the test that pins the product's.
+    #[cfg(test)]
+    pub(crate) fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Its patience, for the test that pins the product's.
+    #[cfg(test)]
+    pub(crate) fn patience(&self) -> Patience {
+        self.patience
     }
 
     /// The region for `size`, its header written by `init`.
@@ -165,13 +251,15 @@ impl Backend for MacBackend {
     type Wake = PipeWake;
 
     /// Waits at most [`START_BOUND`] (the patience given), in the
-    /// rendezvous only. Any failure after the spawn terminates the child;
-    /// dropping it reaps it.
+    /// rendezvous only. The executable is asked first: when it cannot be
+    /// read nothing is made. Any failure after the spawn terminates the
+    /// child; dropping it reaps it.
     fn start(
         &self,
         size: FrameSize,
         init: &dyn Fn(&[AtomicU64]),
     ) -> Result<Started<Self>, StartError> {
+        let exe = (self.exe)().ok_or(StartError)?;
         let (region, entry) = MacBackend::region(size, init)?;
         // Made for each start: Security's requirement object is not
         // `Send`, so a backend shared between threads cannot keep it.
@@ -187,7 +275,7 @@ impl Backend for MacBackend {
         let child = {
             let args: Vec<&CStr> = arguments.iter().map(CString::as_c_str).collect();
             let plan = SpawnPlan {
-                exe: &self.exe,
+                exe: &exe,
                 args: &args,
                 to_child: child_read.as_raw_fd(),
                 from_child: child_write.as_raw_fd(),
