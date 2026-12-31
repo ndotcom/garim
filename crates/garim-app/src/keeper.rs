@@ -58,6 +58,17 @@
 //! reader is left open by ADR-0012's amendment on a reader's demand;
 //! removing this guard needs that decision.
 //!
+//! Only a START for a reader needs reader starts to be allowed. A loop that
+//! runs is kept for a counted reader after the window is hidden, with or
+//! without a tray (`kept_by_a_reader`, `reader_keeps`), while it feeds or
+//! is within its start allowance, because taking it away at the hide would
+//! cut an application's video in a call (ADR-0012's amendment of
+//! 2026-12-31); one that has fed nothing for longer than the allowance
+//! while the window is not shown is released (`release`). A start under way
+//! follows the same rule (`give_up_rule`): it is not given up while a
+//! reader was counted at its turn. What is sent meanwhile is bounded by the
+//! rules for a window that is not shown.
+//!
 //! The lock: when the screen locks ([`Keeper::set_locked`], the word of
 //! the app's platform watcher; a watcher that cannot tell for three looks
 //! in a row reports "not locked", and fewer keep what was last reported),
