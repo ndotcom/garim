@@ -1187,7 +1187,7 @@ The wording is to be reviewed by the maintainer.
   switch-on is noticed only by the system's push (seen for a replacement on macOS 26 on 2026-12-09: the driver logged the system's notice three times within 0.4 s of replacing the extension; not yet seen for a switch-on in System Settings or a first approval) or when the window is shown again;
   until then a reader gets no picture, and a reader's attempt to start
   Garim does not show the window. The window's 5 s `refresh()` runs while the window
-  runs passes, which macOS may slow for a covered window (not measured).
+  runs passes, which macOS stops for a fully covered window (measured 2026-12-04).
   The limit on a running step sees only the driver's own step. A copy switched off within
   the settle's length after an approval reads as in place for that long.
   A first approval on a clean machine is not yet measured: route (a) is
