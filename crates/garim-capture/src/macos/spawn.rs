@@ -7,10 +7,15 @@
 //! actions make: `/dev/null` on 0, 1 and 2, the read end of the host's
 //! pipe at [`CHILD_READS`] and the write end of its own at
 //! [`CHILD_WRITES`] (Apple's `posix_spawnattr_setflags(3)`: a descriptor a
-//! file action makes stays open). It is not disclaimed, so it runs under
-//! the host's camera grant, and it stays in the host's process group and
-//! session. Chromium starts its children the same way
-//! (`base/process/launch_mac.cc`).
+//! file action makes stays open). It stays in the host's process group and
+//! session. Chromium starts its children with `posix_spawn` under the same
+//! close-on-exec default and keeps them in the launcher's process group
+//! and session (`base/process/launch_mac.cc`). The child is also
+//! disclaimed, so it is its own responsible process and the system judges
+//! its use of the camera by its own code, not by the host's grant: as
+//! Chromium does for a child that must be judged by its own code
+//! (`LaunchOptions::disclaim_responsibility`, set for its native messaging
+//! hosts), not for its ordinary helpers.
 //!
 //! One [`ChildProcess`] owns the pid: it alone signals and reaps it, under
 //! one lock, so a pid that was reaped (and may now name another process)
@@ -528,8 +533,53 @@ impl Attributes {
         let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT as libc::c_short;
         // SAFETY: `attributes.0` was initialised.
         checked(unsafe { libc::posix_spawnattr_setflags(&mut attributes.0, flags) })?;
+        disclaim(&mut attributes.0)?;
         Ok(attributes)
     }
+}
+
+/// The function `name` exported by an image already loaded in this
+/// process; `None` when none exports it.
+pub(super) fn system_function(name: &CStr) -> Option<*mut libc::c_void> {
+    // SAFETY: `name` is NUL-terminated; `RTLD_DEFAULT` searches the images
+    // already loaded and loads nothing.
+    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    (!symbol.is_null()).then_some(symbol)
+}
+
+/// The system call that makes a spawn's child its own responsible process
+/// (`libquarantine`, re-exported by libSystem).
+const DISCLAIM: &CStr = c"responsibility_spawnattrs_setdisclaim";
+
+/// Makes the process these attributes spawn its own responsible process,
+/// so that the system judges what it may use (the camera) by the child's
+/// own code and not by this process's grant. The call is exported by the
+/// system's libraries and declared in no SDK header, so it is looked up at
+/// run time: on a system without it this fails, and with it the spawn.
+/// There is no spawn without it.
+fn disclaim(attributes: &mut libc::posix_spawnattr_t) -> io::Result<()> {
+    type Disclaim = unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int;
+    let Some(symbol) = system_function(DISCLAIM) else {
+        tracing::warn!("the spawn's disclaim call is missing");
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    };
+    // SAFETY: the symbol of this name has this signature: a pointer to the
+    // attributes and an int, returning an error number, as Chromium's
+    // `base/process/launch_mac.cc`, Firefox's `process_util_mac.mm` and
+    // LLDB's `PosixSpawnResponsible.h` call it (Chromium and Firefox
+    // declare the first parameter as `posix_spawnattr_t` and pass its
+    // address; LLDB declares a pointer); it is not null (checked by the
+    // lookup), and a data pointer from `dlsym` and a function pointer have
+    // the same size here.
+    let disclaim = unsafe { std::mem::transmute::<*mut libc::c_void, Disclaim>(symbol) };
+    // SAFETY: `attributes` was initialised by `posix_spawnattr_init`; the
+    // second parameter is `int` in Chromium and Firefox and `bool` in
+    // LLDB, and 1 is valid for both.
+    let refused = checked(unsafe { disclaim(attributes, 1) });
+    if refused.is_err() {
+        tracing::warn!("the spawn's disclaim call refused");
+    }
+    refused
 }
 
 impl Drop for Attributes {
@@ -546,7 +596,8 @@ impl Drop for Attributes {
 /// caller closes the originals once this returns: a copy left open would
 /// keep the host from ever seeing the child's end of file. The child gets
 /// the host's environment. Fails with the system's error when anything
-/// cannot be set up or the spawn itself fails.
+/// cannot be set up or the spawn itself fails, and, before any process is
+/// made, when the system's disclaim call is missing or refuses.
 pub(crate) fn spawn(plan: &SpawnPlan<'_>) -> io::Result<ChildProcess> {
     let reads = above_targets(plan.to_child)?;
     let writes = above_targets(plan.from_child)?;

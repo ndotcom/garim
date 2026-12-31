@@ -39,6 +39,7 @@ use crate::macos::rendezvous::{
     Endpoint, NAME_PREFIX, Patience, REQUEST_ID, RendezvousError, SpawnValue, answer_with_memory,
     join,
 };
+use crate::macos::responsible;
 use crate::macos::spawn::{self, ChildProcess, SpawnPlan};
 use crate::process::child::{EXIT_CHANNEL_ENDED, EXIT_REFUSED, StateSink};
 use crate::process::fake::{FakeBackend, FakeClock, FakeSystem};
@@ -441,6 +442,14 @@ pub const VALUE_TAKEN: &str = "bare: the pipe does not hold the 16 bytes";
 pub const READ_END_BLOCKING: &str = "bare: the child's reading end is still blocking";
 /// The child's reading end was made non-blocking: it took its ends.
 pub const READ_END_NOT_BLOCKING: &str = "bare: the child's reading end is not blocking";
+/// The system holds the child responsible for itself: it was disclaimed.
+pub const RESPONSIBLE_ITSELF: &str = "responsible: itself";
+/// The system holds another process responsible for the child.
+pub const RESPONSIBLE_ANOTHER: &str = "responsible: another process";
+/// The system's query of the responsible process answered no process.
+pub const RESPONSIBLE_FAILED: &str = "responsible: the query failed";
+/// No loaded image exports the query of the responsible process.
+pub const RESPONSIBLE_MISSING: &str = "responsible: no such call";
 
 /// The capture child role's own failure before the entry: a code no path
 /// of the capture mode uses.
@@ -1137,6 +1146,25 @@ pub fn inherit_twice(_args: &[String], out: &mut dyn Write) -> ExitCode {
                 SECOND_TAKE_REFUSED
             } else {
                 SECOND_TAKE_GIVEN
+            };
+            (sender.put(line.as_bytes()) == Put::Done)
+                .then_some(())
+                .ok_or(Failed)
+        },
+    );
+    ended(out, outcome)
+}
+
+/// `macos-responsible`: takes its inherited ends and writes to its pipe
+/// which process the system holds responsible for it.
+pub fn responsible(_args: &[String], out: &mut dyn Write) -> ExitCode {
+    let outcome = pipe::inherited_for_helper().map_err(Failed::from).and_then(
+        |(mut sender, _receiver, _wake)| {
+            let line = match responsible::responsible_of_this_process() {
+                responsible::Responsible::Itself => RESPONSIBLE_ITSELF,
+                responsible::Responsible::Another => RESPONSIBLE_ANOTHER,
+                responsible::Responsible::Failed => RESPONSIBLE_FAILED,
+                responsible::Responsible::Missing => RESPONSIBLE_MISSING,
             };
             (sender.put(line.as_bytes()) == Put::Done)
                 .then_some(())
