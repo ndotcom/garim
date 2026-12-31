@@ -2,10 +2,11 @@
 //! Measurement tool for spike S3 on the capture trait (ADR-0013): opens one
 //! camera through `SystemCapture` and prints, one `key=value` line per fact,
 //! how long each call took, how evenly 300 frames arrived and what the
-//! backend saw. On Windows it goes through the in-process backend,
-//! `MediaFoundation`, which is what the capture process itself runs: the
-//! spike never starts a capture process (it would start itself as the
-//! child). `scripts/run_spike_s3.sh` runs it under its guards.
+//! backend saw. On Windows and macOS it goes through the in-process
+//! backend, `MediaFoundation` and `AvFoundation`, which is what the capture
+//! process itself runs: the spike never starts a capture process (it would
+//! start itself as the child). `scripts/run_spike_s3.sh` runs it under its
+//! guards.
 //!
 //! ```text
 //! spike_s3 list
@@ -44,9 +45,11 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "macos")]
+use garim_capture::AvFoundation;
 #[cfg(windows)]
 use garim_capture::MediaFoundation;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use garim_capture::SystemCapture;
 use garim_capture::{
     Access, Capture, CaptureRequest, DeviceId, Diagnostics, FrameReceiver, WhenGone,
@@ -659,10 +662,12 @@ fn run<S: Capture>(
 /// Every camera has been dropped, so closed, by the time this returns.
 fn run_to_status(args: &[String], consent: Option<&OsStr>) -> u8 {
     let tool = Tool {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         capture: SystemCapture,
         #[cfg(windows)]
         capture: MediaFoundation,
+        #[cfg(target_os = "macos")]
+        capture: AvFoundation,
         diagnostics: camera_diagnostics,
     };
     let mut out = io::stdout().lock();

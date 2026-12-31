@@ -18,14 +18,6 @@
 //! Every check passes `kSecCSNoNetworkAccess` (no revocation or
 //! notarization lookup): only the updater may open a connection.
 
-#![cfg_attr(
-    not(any(test, feature = "helper")),
-    expect(
-        dead_code,
-        reason = "the host's side, unused until the product's capture starts children (ADR-0032)"
-    )
-)]
-
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::str::FromStr;
@@ -92,6 +84,10 @@ pub(crate) enum PeerError {
 /// The requirement every peer must meet.
 pub(crate) struct OwnIdentity {
     requirement: SecRequirement,
+    #[cfg_attr(
+        not(any(test, feature = "helper")),
+        expect(dead_code, reason = "read by the capture helper's roles and the tests")
+    )]
     code_hash_hex: String,
 }
 
@@ -164,6 +160,10 @@ impl OwnIdentity {
     }
 
     /// This build's code-directory hash in lower-case hex.
+    #[cfg_attr(
+        not(any(test, feature = "helper")),
+        expect(dead_code, reason = "used by the capture helper's roles and the tests")
+    )]
     pub(crate) fn code_hash_hex(&self) -> &str {
         &self.code_hash_hex
     }
