@@ -716,8 +716,8 @@ that weakens one needs an ADR and explicit user approval.
   cannot be started, it dies, a frame's header does not fit) gives the
   neutral frame. (maintainer, 2026-12-29: "승인함"; entered by the
   coordinator; wording to be reviewed by them; built on Windows by
-  #1112, where the product opens its camera in that process; not built
-  on macOS at this writing.)
+  #1112 and on macOS by #1130: on both the product opens its camera in
+  that process; not on Linux.)
 - ONNX Runtime's own telemetry is off: the one function that may
   initialise it (the CI control `scripts/ort_create_env.py` aside,
   ADR-0007) loads the library only when `ORT_DISABLE_TELEMETRY` and
