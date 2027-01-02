@@ -227,7 +227,8 @@ affected.
 Run by hand on a test machine with the runtime present, before a
 release: the page in English, Korean and German (first page, button Install,
 no Back, the text wrapped, nothing selected and nothing cut, at 100 % and
-150 % scaling, and again with Windows in dark mode, the text readable on
+150 % scaling (at 150 % on a screen at least 850 pixels high: below),
+and again with Windows in dark mode, the text readable on
 its background), and Install installing; with the runtime missing, the
 page saying Next, the runtime page following with Back and Install, Back
 returning to the page, and Back, Next and Cancel off during a pressed
@@ -235,6 +236,45 @@ download and Microsoft's installer; a refusal (Garim Camera held by a
 browser) showing its sentence and Back, then Back, the browser closed and
 Install installing; a windowed upgrade over an installed Garim showing
 the page again; `/SILENT` and `/VERYSILENT` showing no page.
+
+A limit of the window's size (issue #1144). The window is as large as
+Inno Setup makes it by default under the modern style (`WizardSizePercent`
+120,120), and Inno Setup does not fit a window to the screen. At 150 %
+scaling the window is 1016x776 pixels, so the screen must be at least 850
+pixels high for Setup's buttons to show (the window and the taskbar). On
+a screen 768 pixels high (1366x768 or 1024x768) at 150 % the window is
+taller than the screen and the buttons are under the taskbar: Enter
+installs and Esc cancels. At 125 % (814x623) and at 100 % (612x471) the
+buttons show. A lower window would take its height from this page's box
+and put the privacy statement's address under the box's edge in every
+language.
+
+How full the box is. It holds 20 lines at 100 %, 125 % and 150 % scaling
+(305, 408 and 511 pixels of lines 15, 20 and 25 pixels high), and the
+page opens with the address in view only while the text is no longer
+than that. The lines of each language's text, counted in Setup on a
+Windows 11 Arm64 guest on 2027-01-02 by asking the box for its line
+count (a dash: not counted):
+
+| Language | 100 % | 125 % | 150 % |
+| --- | --- | --- | --- |
+| `en` | 19 | 17 | 17 |
+| `ko` | 19 | - | - |
+| `de` | 20 | 19 | 19 |
+| `fr` | 20 | 19 | - |
+| `es` | 20 | 19 | 19 |
+| `pt-BR` | 19 | - | - |
+| `pl` | 20 | 20 | 19 |
+| `tr` | 18 | 19 | - |
+| `ru` | 20 | 20 | 19 |
+
+Turkish at 100 % was counted from a picture. Japanese and Ukrainian were
+seen to fit at 100 % in pictures and not counted. Five languages fill the
+box to its last line at 100 %, with 4 pixels to spare, and two at 125 %,
+with 7. No test counts lines: CI holds the text's length only. So after a
+change to an `installer-does-*` sentence, and for a new language, the
+page is counted again at the three scalings: one line more in a 20-line
+language puts the address under the edge.
 
 ## Languages
 
