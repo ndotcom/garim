@@ -376,6 +376,32 @@ fn a_child_whose_host_is_killed_exits() {
     assert!(child_goes_with_its_killed_host(&before_records, STARTED));
 }
 
+/// The host ends itself at its start's first ask, which comes after the
+/// spawn and the value's write and before the meeting's first receive:
+/// the child it left, in its meeting with no host, goes. Which instant of
+/// the child's own coming-up the host left at is not controlled (it may
+/// not have read its value yet, or may be asking), and no status is
+/// asserted: the child is no longer this test's to reap. The child's
+/// side with a living host is shown by
+/// `the_real_entry_passes_its_checks_and_ends_at_the_pipes_end`,
+/// `the_real_entry_with_a_value_fails_the_meeting` and
+/// `a_child_whose_host_is_killed_exits`. The one line is the pid: a host
+/// that did not leave at the ask would go on to say more.
+#[test]
+fn a_child_whose_host_leaves_inside_the_meeting_is_gone() {
+    let lines = run_words(
+        helper(),
+        "macos-process-host",
+        &[
+            helper_text(),
+            "host:leave-in-the-meeting",
+            "macos-capture-child",
+        ],
+    );
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(wait_gone(pid_in(&lines), LONG), "{lines:?}");
+}
+
 /// An unhardened child exits 2 before it reads its pipe: the 16 bytes
 /// its starter wrote are still there after its exit, and its reading end
 /// was not made non-blocking.
