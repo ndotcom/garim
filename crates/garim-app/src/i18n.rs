@@ -1963,6 +1963,36 @@ mod tests {
         }
     }
 
+    /// Russian's update paragraph of Setup's "What Setup does" page, as the
+    /// translator gave it, with its draft mark on the line directly above.
+    /// It is held to the letter because Setup's box shows twenty lines and
+    /// this page fills them: a longer sentence here puts the privacy
+    /// statement's address under the box's edge. It still says that
+    /// automatic updates start switched on, which ADR-0027 asks of the page.
+    /// What this test cannot see: the line count itself, where the address
+    /// falls, and the page's other four paragraphs (a longer one of those
+    /// tips the page as well); all of that is held only by a count in Setup
+    /// itself. Read by lines from text with either line ending.
+    #[test]
+    fn the_russian_setup_page_update_paragraph_is_the_draft_given() {
+        const ID: &str = "installer-does-update";
+        const MARK: &str = "# draft (Windows installer): not yet confirmed by the maintainer";
+        const TEXT: &str = "Когда автоматические обновления включены (так по умолчанию), Garim спрашивает GitHub, есть ли новая версия, вскоре после запуска и затем примерно раз в день, пока работает. Новую версию он скачивает сам и, сообщив об этом в своем окне, запускает программу установки этой версии. Затем Windows запросит разрешение.";
+        let expected = format!("{ID} = {TEXT}");
+        for ending in ["\n", "\r\n"] {
+            let text = RU_INSTALLER.replace("\r\n", "\n").replace('\n', ending);
+            let lines: Vec<&str> = text.lines().collect();
+            let at = lines.iter().position(|line| scanned_id(line) == Some(ID));
+            assert_eq!(
+                at.map(|at| lines[at]),
+                Some(expected.as_str()),
+                "{ending:?}"
+            );
+            let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+            assert_eq!(mark, Some(MARK), "{ending:?}");
+        }
+    }
+
     /// The stopped row's sentence after a start in which the capture
     /// process could not start, as written in English and Korean; in every
     /// language's file its draft mark stands directly above it and the
