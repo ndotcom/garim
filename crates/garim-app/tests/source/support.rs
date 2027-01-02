@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use garim_app::artwork::{self, BundledArtwork};
 use garim_app::install::YUNET_SHA256;
@@ -20,8 +20,8 @@ use garim_app::settings::UserSettings;
 use garim_app::source::Source;
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout};
 use garim_capture::{
-    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, FrameReceiver, OnArrival,
-    ReopenCause, Reopener, capture_now,
+    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, EndState, Ending, Ends,
+    FrameReceiver, Haste, How, OnArrival, ReopenCause, Reopener, WhenGone, capture_now,
 };
 use garim_core::{FrameSize, StageError};
 use garim_vcam::fake::FakeCamera as Transport;
@@ -160,13 +160,27 @@ pub struct TestCapture {
 }
 
 /// Holds the shared camera open; its drop closes it and counts the close.
-pub struct Held(Record);
+/// `None` once `end` has taken the camera: an end is not a close.
+pub struct Held(Option<Record>);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let camera = lock(&self.0.camera).take();
-        drop(camera);
-        self.0.closes.fetch_add(1, Ordering::SeqCst);
+        if let Some(record) = self.0.take() {
+            let camera = lock(&record.camera).take();
+            drop(camera);
+            record.closes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Forwards to the fake's camera, which counts the end.
+impl Ends for Held {
+    fn end(mut self: Box<Self>, haste: Haste, now: Instant) -> Box<dyn Ending> {
+        let camera = self.0.take().and_then(|record| lock(&record.camera).take());
+        match camera {
+            Some(camera) => Box::new(camera).end(haste, now),
+            None => Box::new(()).end(haste, now),
+        }
     }
 }
 
@@ -199,7 +213,7 @@ impl Capture for TestCapture {
         lock(&self.record.requests).push((device.clone(), request));
         let (camera, receivers) = self.inner.open(&FakeCapture::device(), request)?;
         *lock(&self.record.camera) = Some(camera);
-        let held = Held(self.record.clone());
+        let held = Held(Some(self.record.clone()));
         if self.no_receiver {
             return Ok((held, Vec::new()));
         }
@@ -331,4 +345,28 @@ pub fn camera_picture() -> FakePicture {
 /// and one more delivery; nothing is reset.
 pub fn wait(started: &Started, until: impl FnMut(&Status) -> bool, changes: u64) -> Option<Status> {
     started.pipeline.wait_for_status(until, GUARD, changes)
+}
+
+/// An end of `Held` reaches the fake's camera, frees the device and is not
+/// counted as a close.
+#[test]
+fn held_forwards_an_end_and_counts_no_close() {
+    let system = capture();
+    let request = CaptureRequest {
+        output_size: FrameSize::new(64, 64).unwrap(),
+        fps: std::num::NonZeroU32::new(30).unwrap(),
+        consumers: std::num::NonZeroU8::MIN,
+        when_gone: WhenGone::OpenDefault,
+    };
+    let (held, _receivers) = system.open(&FakeCapture::device(), request).unwrap();
+    // An arbitrary origin; no assertion rests on the clock.
+    let now = Instant::now();
+    let mut ending = Box::new(held).end(Haste::Ordinary, now);
+    assert_eq!(ending.state(now), EndState::Ended(How::ByItself));
+    assert_eq!(system.inner.ends(), 1);
+    assert_eq!(system.record.closes(), 0);
+    // The device is free again, and a later camera's drop is a close.
+    let (held, _receivers) = system.open(&FakeCapture::device(), request).unwrap();
+    drop(held);
+    assert_eq!(system.record.closes(), 1);
 }

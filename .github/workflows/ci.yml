@@ -112,7 +112,7 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         # The same list as TEST_ONLY_FEATURES in crates/garim-core/tests/repo_conventions.rs.
         run: |
-          for spec in garim-core:test-support garim-vcam:fake garim-capture:fake garim-capture:dev-hide-modes garim-vision:test-hooks garim-render:test-hooks; do
+          for spec in garim-core:test-support garim-vcam:fake garim-capture:fake garim-capture:dev-hide-modes garim-capture:helper garim-vision:test-hooks garim-render:test-hooks; do
             crate="${spec%%:*}"
             feature="${spec#*:}"
             tree="$(cargo tree --locked --target all -e normal,build -i "$crate" -f '{p} {f}')"
@@ -153,12 +153,24 @@ jobs:
           - { os: windows-2022, rid: win-x64 }
           - { os: windows-11-arm, rid: win-arm64 }
     runs-on: ${{ matrix.os }}
-    # One limit for the whole job, so a hung step fails in 30 minutes
-    # instead of GitHub's default of 360; it covers the camera extension's
-    # steps on macOS too. macOS gets 40: its scripts' tests alone may take
-    # their step's 20 minutes (eight scripts, 381 to 586 s on the
-    # development Mac) after about 11 minutes of the other steps.
-    timeout-minutes: ${{ matrix.os == 'macos-26' && 40 || 30 }}
+    # One limit for the whole job, so a hung step fails long before
+    # GitHub's default of 360 minutes; it covers the camera extension's
+    # steps on macOS too. Each limit follows a rule: the longest ordinary
+    # time of the whole job, post-steps included, times four thirds,
+    # rounded up to five minutes. macOS: 48 min 45 s on 2026-12-29
+    # (nextest about 21, the release harden tests about 6, the
+    # crash-report check about 1.5, the scripts' tests 14 to 17), so 65;
+    # it comes back down when the scripts' tests are faster. The other
+    # systems share one number, the slowest leg's: about 34 minutes on
+    # windows-latest with nothing restored from the build cache
+    # (2026-12-30: Media Foundation's install about 3, nextest about 25,
+    # the runtime check about 2, the post-steps about 2.5; estimated
+    # from runs whose nextest step had passed by minute 29; the other
+    # Windows legs and Linux were not measured cold and take less with
+    # a cache), so 50. The cold build is the one to fit: a job cut by
+    # its limit saves no cache, so the next one is cold again. Issue
+    # #1071.
+    timeout-minutes: ${{ matrix.os == 'macos-26' && 65 || 50 }}
     # As in the clippy job: the Windows legs repeat .cargo/config.toml's
     # +crt-static, which the environment's RUSTFLAGS would otherwise replace.
     env:
@@ -261,6 +273,52 @@ jobs:
         env:
           GARIM_REQUIRE_COREML: ${{ runner.os == 'macOS' && '1' || '0' }}
         run: cargo nextest run --locked --workspace --all-features --profile ci
+      # ADR-0018's amendment: with `harden`'s signal step a process that
+      # faults leaves no crash report; without it the same fault leaves
+      # one. Two copies of garim-app's test binary, so that a report's name
+      # says which run made it (a report is named by the executable's file
+      # name). The measured case runs first, so that the wait for the
+      # control's report is also long enough for a report of the measured
+      # case, had one been written. The wait is kitty's for a killed process
+      # (its ci.py: 2 s, then each second up to 90, then 1 more). If the
+      # test's name changes, `--exact` matches nothing, the status is 0 and
+      # the step fails: intended.
+      - name: a hardened process leaves no crash report
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.nextest.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          t=$(mktemp -d)
+          cargo test --locked -p garim-app --lib --all-features --no-run --message-format=json > "$t/build.json"
+          python3 -I -c 'import json, sys; [print(m["executable"]) for m in map(json.loads, open(sys.argv[1])) if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "garim_app" and m["profile"]["test"] and m.get("executable")]' "$t/build.json" > "$t/binaries"
+          if [ "$(wc -l < "$t/binaries" | tr -d ' ')" != 1 ]; then
+            echo "::error::expected one lib test binary of garim-app"; cat "$t/binaries"; exit 1
+          fi
+          bin=$(cat "$t/binaries")
+          if [ ! -x "$bin" ]; then echo "::error::not an executable: '$bin'"; exit 1; fi
+          cp "$bin" "$t/garim-harden-measured"
+          cp "$bin" "$t/garim-harden-control"
+          reports() { find "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports -name "$1-*.ips" 2>/dev/null || true; }
+          run() { status=0; GARIM_FATAL_SIGNAL_CASE=$2 "$t/$1" --exact harden::tests::fatal_signals::fatal_signal_case --nocapture --test-threads=1 2>"$t/$1.err" || status=$?; }
+          run garim-harden-measured overflow
+          if [ "$status" -ne 70 ] || ! grep -q 'garim: fatal signal, exiting without a crash report' "$t/garim-harden-measured.err"; then
+            echo "::error::the hardened case ended with status $status, not 70 with its line"; cat "$t/garim-harden-measured.err"; exit 1
+          fi
+          run garim-harden-control control-overflow
+          if [ "$status" -le 128 ] || ! grep -q 'has overflowed its stack' "$t/garim-harden-control.err"; then
+            echo "::error::the control ended with status $status, not by a signal after its overflow"; cat "$t/garim-harden-control.err"; exit 1
+          fi
+          echo "the control died by signal $((status - 128))"
+          sleep 2
+          for _ in $(seq 90); do [ -n "$(reports garim-harden-control)" ] && break; sleep 1; done
+          if [ -z "$(reports garim-harden-control)" ]; then
+            echo "::error::the control left no crash report: this check can no longer see them"; exit 1
+          fi
+          sleep 1
+          reports garim-harden-control
+          if [ -n "$(reports garim-harden-measured)" ]; then
+            echo "::error::the hardened case left a crash report"; reports garim-harden-measured; exit 1
+          fi
       # The host links the C runtime statically (.cargo/config.toml), so the
       # installer ships no Visual C++ redistributable: the host the nextest
       # step built (garim-app's tests run CARGO_BIN_EXE_garim-app) must
@@ -291,9 +349,11 @@ jobs:
           ./scripts/check_no_vc_runtime.ps1 $lib[0]
           if ($LASTEXITCODE -ne 0) { exit 1 }
       # A release build is the only one that makes the process not dumpable
-      # (ADR-0018), and no other job runs tests in that profile.
-      - if: matrix.os == 'ubuntu-24.04'
-        run: cargo test --locked --release -p garim-app --lib harden
+      # on Linux and installs the fatal-signal handlers on macOS (ADR-0018),
+      # and no other job runs tests in that profile. Under nextest each
+      # test has its own process, which the macOS handler tests need.
+      - if: matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-26'
+        run: cargo nextest run --locked --release -p garim-app --lib -E 'test(harden)'
       - run: cargo test --locked --workspace --doc
       # ADR-0007: ONNX Runtime loads only with ORT_DISABLE_TELEMETRY=1 and
       # ORT_RUNNING_UNIT_TESTS=1 (set for the whole workflow above), and the
@@ -828,9 +888,18 @@ jobs:
       # no standard input; the step fails at the end if any failed, and when
       # none is found. A script that prints `::error::` while exiting 0
       # annotates the run but does not fail it.
+      # The scripts run at the same time (run-all.sh starts all of them at
+      # once and prints each one's output whole, in name order): a script
+      # must share nothing with another (no fixed path, port, volume name or
+      # global setting), and a bound on elapsed time in one must hold with
+      # the others running. INT and QUIT are ignored on entry to a script
+      # and to what it starts (a shell script cannot trap them), so a test
+      # that stops a process sends TERM or HUP.
+      # Its limit follows the job's rule: 17 minutes on 2026-12-29, so 25
+      # (issue #1071).
       - name: the macOS scripts' tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
-        timeout-minutes: 20
+        timeout-minutes: 25
         # The base the extension's version is compared with: the commit
         # before this one, which the checkout above fetched.
         env:
@@ -967,14 +1036,16 @@ jobs:
           docker run --rm --network none -v "$PWD:/mnt:ro" -w /mnt \
             koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb \
             "${files[@]}"
-      # The usage description's reader on the two real files, on every
-      # run: the macOS job reads them only when it assembles a bundle.
+      # The usage description's reader on the real file of every bundled
+      # language (the list `languages.sh` gives the bundle), on every run:
+      # the macOS job reads them only when it assembles a bundle.
       - name: the usage descriptions are readable
         run: |
-          for language in en ko; do
+          tags=$(platform/macos/scripts/languages.sh i18n)
+          while IFS= read -r language; do
             platform/macos/scripts/usage-string.sh "i18n/$language/macos.ftl" > /dev/null
             echo "i18n/$language/macos.ftl: accepted"
-          done
+          done <<<"$tags"
           platform/macos/scripts/usage-string.sh --message extension-usage-description i18n/en/macos-extension.ftl > /dev/null
 
   model-licenses:

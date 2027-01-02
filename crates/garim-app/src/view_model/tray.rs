@@ -6,8 +6,9 @@
 //! - Pure, as the rest of [`crate::view_model`]: the caller passes the facts
 //!   in and draws the result.
 //! - The tray reads the same row as the window ([`window_view`]); its
-//!   states of its own are the two clauses of rule 4 of [`tray_view`]: the
-//!   resting rule, and "nobody reads" while the window shows a picture.
+//!   states of its own are rules 4 to 6 of [`tray_view`]: the camera's end
+//!   awaited or overdue, previewing while nobody reads a live picture, and
+//!   resting.
 //! - A bare face, or a frame planned with covering off, that is sent, may
 //!   be held by a reader, or is shown never gets a mask glyph, and its
 //!   sentence is the window's bare-face warning. One exception, by the
@@ -19,8 +20,8 @@
 use garim_core::CaptureErrorKind;
 
 use super::{
-    BackgroundFault, BackgroundNote, DriverStep, Facts, Liveness, Message, Readers, Row, SetupStep,
-    badge_for, window_view,
+    BackgroundFault, BackgroundNote, CameraEnd, DriverStep, Facts, Liveness, Message, Readers, Row,
+    SetupStep, StateView, badge_for, window_view,
 };
 
 /// The tray's four glyphs (ui-spec section 3).
@@ -71,32 +72,49 @@ pub struct TrayView {
 ///    frame ([`SetupStep::Checking`]) and the finding frame
 ///    ([`DriverStep::Finding`]), which ask nothing of the user, read as
 ///    getting ready instead, [`Glyph::HollowMask`] with the "preparing"
-///    badge.
-/// 4. Resting by rule: nothing wants a loop, the loop is not live, no
-///    camera-permission error is kept, no app is known to read the Garim
-///    Camera and the keeper waits for none ([`Facts::reader_lately`]); or
-///    nobody reads ([`nobody_reads`]): a known count of none, none the
-///    keeper waits for, and the window's row only says what its own picture
-///    is. Either gives [`Glyph::HollowMask`] with the resting badge. A count
-///    that is not known never matches the second clause, so a shown window
+///    badge. A set-up step outranks rule 4: the step needs the user first.
+/// 4. A stop waits for its camera's end, or a start that failed or was
+///    given up for a capture process it left behind ([`Facts::camera_end`]):
+///    once the wait is overdue, [`Glyph::MaskWithDot`] with the not-released
+///    sentence; before, [`Glyph::HollowMask`] with "closing the camera".
+/// 5. Previewing ([`nobody_reads`]): a known count of none, none the keeper
+///    waits for, and the window's row says what a live loop's own picture
+///    is: [`Glyph::HollowMask`] with the previewing badge, whether or not
+///    the window still asks for the loop (after it stops asking, the loop
+///    lives on until the keeper's turn stops it, and the camera is on until
+///    then). A count that is not known never matches, so a shown window
 ///    with a covered picture then gives the solid mask (ui-spec section 3).
-/// 5. [`Row::FaceCovered`], [`Row::NoPerson`] or
+/// 6. Resting: nothing wants a loop, the loop is not live, none exists or
+///    starts ([`Facts::loop_exists_or_starting`]), no camera-permission
+///    error is kept, no app is known to read the Garim Camera and the
+///    keeper waits for none ([`Facts::reader_lately`]): [`Glyph::HollowMask`]
+///    with the resting badge.
+/// 7. [`Row::FaceCovered`], [`Row::NoPerson`] or
 ///    [`Row::FaceNotFoundBlurred`] with a background note
 ///    ([`Facts::background_note`]): the note's sentence, with
 ///    [`Glyph::MaskWithDot`] when the effect cannot run and the row's own
 ///    glyph while it waits. The tray says no mask note, but it says this
 ///    one: what goes out is not the person with the effect, and with the
-///    window hidden the tray is the status line (ADR-0028).
-/// 6. Otherwise the row's glyph, with the window's badge as the sentence.
+///    window hidden the tray is the status line (ADR-0028). Otherwise the
+///    row's glyph, with the window's badge as the sentence; so a start under
+///    way that nothing wants shows the window row's own "getting ready".
 ///
-/// Why rule 4 exists: with no loop, the keeper reports an unknown reader
+/// What Resting claims: no loop runs or starts, the ending of the last
+/// loop's camera handle has returned, and no capture process a start left
+/// behind is known to be alive (the keeper publishes a start's leftover in
+/// the same announcement as its outcome, so the first word after such a
+/// start is never Resting). That is all Garim knows: on Windows
+/// the handle's drop can return at its own bound before the device is
+/// released, and Garim does not see the camera's light.
+///
+/// Why rule 6 exists: with no loop, the keeper reports an unknown reader
 /// count and either "not started" or a start error it kept, which the
 /// window's table reads as starting or stopped. That is right for a window
 /// that asks for a picture and wrong for the tray, whose normal state is
 /// that nothing is wanted. An unknown reader count rests here, a deliberate
 /// exception to [`Readers::Unknown`]'s "never treated as no reader": it is
 /// safe because rule 1 counts an unknown count as a possible reader, so a
-/// bare face that may be held is said before rule 4 is reached.
+/// bare face that may be held is said before rule 6 is reached.
 ///
 /// A bare-face or not-covering row never gets a mask glyph and never reads
 /// covered or resting: with the window hidden, the tray is the status line
@@ -129,20 +147,35 @@ pub fn tray_view(facts: &Facts, wanted: bool, setup: Option<SetupStep>) -> TrayV
             Glyph::MaskWithDot,
             Message::plain("state-badge-setup-needed"),
         ),
-        _ if resting_by_rule(facts, wanted) || nobody_reads(facts, view.row) => {
-            (Glyph::HollowMask, badge_for(Row::Resting, facts))
-        }
+        _ => without_a_step(facts, wanted, view),
+    };
+    TrayView { glyph, sentence }
+}
+
+/// Rules 4 to 7 of [`tray_view`], once no bare face, normal camera or
+/// setup step has decided.
+fn without_a_step(facts: &Facts, wanted: bool, view: StateView) -> (Glyph, Message) {
+    match view.row {
+        _ if facts.camera_end == CameraEnd::Overdue => (
+            Glyph::MaskWithDot,
+            Message::plain("state-strip-camera-not-released"),
+        ),
+        _ if facts.camera_end == CameraEnd::Awaited => (
+            Glyph::HollowMask,
+            Message::plain("state-badge-closing-camera"),
+        ),
+        row if nobody_reads(facts, row) => (Glyph::HollowMask, badge_for(Row::Previewing, facts)),
+        _ if resting_by_rule(facts, wanted) => (Glyph::HollowMask, badge_for(Row::Resting, facts)),
         row @ (Row::FaceCovered | Row::NoPerson | Row::FaceNotFoundBlurred)
             if facts.background_note.is_some() =>
         {
             background_said(row, facts.background_note, view.badge)
         }
         row => (glyph_for(row), view.badge),
-    };
-    TrayView { glyph, sentence }
+    }
 }
 
-/// Rule 5 of [`tray_view`]: the background note as the sentence, with the
+/// Rule 7 of [`tray_view`]: the background note as the sentence, with the
 /// dot when the effect cannot run and the row's own glyph while it waits.
 /// `fallback` keeps the function total for a note of `None`, which the
 /// caller's guard excludes.
@@ -159,10 +192,12 @@ fn background_said(row: Row, note: Option<BackgroundNote>, fallback: Message) ->
     }
 }
 
-/// Rule 4 of [`tray_view`], its second clause: no application reads the
-/// Garim Camera (a known count of none, and none until a moment ago), and
-/// the window's row only says what its own picture is. The tray then says
-/// that nothing is sent to anyone, whatever the window shows.
+/// Rule 5 of [`tray_view`]: no application reads the Garim Camera (a known
+/// count of none, and none until a moment ago), and the window's row says
+/// what a live loop's own picture is. The camera is then on and nothing is
+/// sent to an application, whatever the window shows. The neutral frame's
+/// row ([`Row::Preparing`]) is not one: a start under way is getting ready,
+/// never a preview.
 fn nobody_reads(facts: &Facts, row: Row) -> bool {
     facts.readers == Readers::NoReader
         && !facts.reader_lately
@@ -173,14 +208,14 @@ fn nobody_reads(facts: &Facts, row: Row) -> bool {
                 | Row::FaceNotFoundSolid
                 | Row::FaceNotFoundFrozen
                 | Row::NoPerson
-                | Row::Preparing
         )
 }
 
-/// Rule 4 of [`tray_view`], its first clause.
+/// Rule 6 of [`tray_view`]: nothing wants a loop and none exists or starts.
 fn resting_by_rule(facts: &Facts, wanted: bool) -> bool {
     !wanted
         && facts.liveness != Liveness::Live
+        && !facts.loop_exists_or_starting
         && facts.capture_error != Some(CaptureErrorKind::Permission)
         && facts.readers != Readers::Reading
         && !facts.reader_lately
@@ -207,12 +242,16 @@ fn glyph_for(row: Row) -> Glyph {
         | Row::NoCamera
         | Row::CameraFormatUnusable
         | Row::CoverNotStarted
-        | Row::InferenceUnavailable => Glyph::MaskWithDot,
+        | Row::InferenceUnavailable
+        | Row::CameraNotReleased => Glyph::MaskWithDot,
         // A permission prompt still up stays hollow (ui-spec section 3): it
         // is a camera being started, not something gone wrong.
-        Row::Starting | Row::CameraAccessAsking | Row::Preparing | Row::Resting => {
-            Glyph::HollowMask
-        }
+        Row::Starting
+        | Row::CameraAccessAsking
+        | Row::Preparing
+        | Row::Resting
+        | Row::Previewing
+        | Row::ClosingCamera => Glyph::HollowMask,
         Row::FaceCovered
         | Row::FaceNotFoundBlurred
         | Row::FaceNotFoundSolid
@@ -302,6 +341,9 @@ mod tests {
         Row::NotCoveringShownHere,
     ];
     const RESTING: &str = "state-badge-resting";
+    const PREVIEWING: &str = "state-badge-previewing";
+    const CLOSING: &str = "state-badge-closing-camera";
+    const NOT_RELEASED: &str = "state-strip-camera-not-released";
 
     fn app(name: &str) -> AppName {
         AppName(name.to_owned())
@@ -347,6 +389,7 @@ mod tests {
             update_notice: None,
             replaced: crate::keeper::Replaced::default(),
             tray_unconfirmed: false,
+            camera_end: CameraEnd::NotAwaited,
         }
     }
 
@@ -370,11 +413,12 @@ mod tests {
             // No loop runs, so the session is unknown.
             session: SessionState::Unknown,
             garim_camera_app: None,
+            loop_exists_or_starting: false,
             ..facts()
         }
     }
 
-    const ALL_ROWS: [Row; 27] = [
+    const ALL_ROWS: [Row; 30] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -402,6 +446,9 @@ mod tests {
         Row::NotCoveringSent,
         Row::NotCoveringLastSent,
         Row::NotCoveringShownHere,
+        Row::Previewing,
+        Row::ClosingCamera,
+        Row::CameraNotReleased,
     ];
 
     /// No wildcard: a new row breaks the build here until it is listed.
@@ -434,6 +481,9 @@ mod tests {
             Row::NotCoveringSent => 24,
             Row::NotCoveringLastSent => 25,
             Row::NotCoveringShownHere => 26,
+            Row::Previewing => 27,
+            Row::ClosingCamera => 28,
+            Row::CameraNotReleased => 29,
         }
     }
 
@@ -505,10 +555,13 @@ mod tests {
                 inference_failed: true,
                 ..facts()
             },
-            Row::Resting => Facts {
+            Row::Resting => idle(),
+            Row::Previewing => Facts {
                 readers: Readers::NoReader,
                 ..facts()
             },
+            Row::ClosingCamera => stopping(CameraEnd::Awaited),
+            Row::CameraNotReleased => stopping(CameraEnd::Overdue),
             Row::FaceCovered => facts(),
             Row::FaceNotFoundBlurred => showing(BLUR),
             Row::FaceNotFoundSolid => showing(SOLID),
@@ -546,15 +599,32 @@ mod tests {
             | Row::NoCamera
             | Row::CameraFormatUnusable
             | Row::CoverNotStarted
-            | Row::InferenceUnavailable => Glyph::MaskWithDot,
-            Row::Starting | Row::CameraAccessAsking | Row::Preparing | Row::Resting => {
-                Glyph::HollowMask
-            }
+            | Row::InferenceUnavailable
+            | Row::CameraNotReleased => Glyph::MaskWithDot,
+            Row::Starting
+            | Row::CameraAccessAsking
+            | Row::Preparing
+            | Row::Resting
+            | Row::Previewing
+            | Row::ClosingCamera => Glyph::HollowMask,
             Row::FaceCovered
             | Row::FaceNotFoundBlurred
             | Row::FaceNotFoundSolid
             | Row::FaceNotFoundFrozen
             | Row::NoPerson => Glyph::SolidMask,
+        }
+    }
+
+    /// A loop being stopped, its camera's end `end`: the facts the window
+    /// builds from `Phase::Stopping` (shown liveness `Stopped`, no loop that
+    /// exists or starts), with a reader known.
+    fn stopping(end: CameraEnd) -> Facts {
+        Facts {
+            liveness: Liveness::Stopped,
+            picture: None,
+            loop_exists_or_starting: false,
+            camera_end: end,
+            ..facts()
         }
     }
 
@@ -666,6 +736,7 @@ mod tests {
             StartFailure::CameraUnavailable,
             StartFailure::CameraFormat,
             StartFailure::Detector,
+            StartFailure::CaptureProcess,
         ] {
             let input = Facts {
                 start_failed: true,
@@ -686,6 +757,7 @@ mod tests {
             StartFailure::CameraUnavailable,
             StartFailure::CameraFormat,
             StartFailure::Detector,
+            StartFailure::CaptureProcess,
         ] {
             let input = Facts {
                 published: Some(AS_IS),
@@ -765,16 +837,23 @@ mod tests {
         )
     }
 
-    /// [`Row::Resting`] is no window row: its facts (a covered picture
-    /// nobody reads) give the tray's resting reading.
+    /// [`Row::Resting`] and [`Row::Previewing`] are no window rows: their
+    /// facts (no loop and nothing wanted; a covered picture nobody reads)
+    /// give the tray's resting and previewing readings.
     #[test]
     fn every_row_has_its_glyph() {
         for row in ALL_ROWS {
             let input = facts_for(row);
             let shown = tray_view(&input, true, None);
             if row == Row::Resting {
+                let shown = tray_view(&input, false, None);
                 assert_eq!(shown.glyph, Glyph::HollowMask);
                 assert_eq!(shown.sentence, Message::plain(RESTING));
+                continue;
+            }
+            if row == Row::Previewing {
+                assert_eq!(shown.glyph, Glyph::HollowMask);
+                assert_eq!(shown.sentence, Message::plain(PREVIEWING));
                 continue;
             }
             assert_eq!(window_row(&input), row);
@@ -891,6 +970,9 @@ mod tests {
                 update_notice: None,
                 replaced: crate::keeper::Replaced::default(),
                 tray_unconfirmed: false,
+                // Rule 4 is pinned by its own table
+                // (`the_tray_rests_only_when_no_end_is_awaited_and_no_loop_exists_or_starts`).
+                camera_end: CameraEnd::NotAwaited,
             };
             (facts, pick(&[false, true], &mut i))
         })
@@ -940,7 +1022,7 @@ mod tests {
             let row = window_row(&input);
             let glyph = tray_view(&input, wanted, None).glyph;
             let solid = glyph == Glyph::SolidMask;
-            // A covered picture nobody reads rests in the tray.
+            // A covered picture nobody reads is a preview in the tray.
             let read = input.readers != Readers::NoReader || input.reader_lately;
             // A covered row whose background cannot run has the dot.
             let cannot_run = is_background_row(row)
@@ -1041,13 +1123,13 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_or_resting_tray_is_unchanged_by_a_background_note() {
+    fn a_setup_or_previewing_tray_is_unchanged_by_a_background_note() {
         let steps = [
             Some(SetupStep::Checking),
             Some(SetupStep::CameraAccess),
             Some(SetupStep::Driver(DriverStep::Finding)),
         ];
-        let resting = [nobody_reading(facts()), nobody_reading(showing(BLUR))];
+        let previewing = [nobody_reading(facts()), nobody_reading(showing(BLUR))];
         for note in every_note() {
             for row in [Row::FaceCovered, Row::NoPerson, Row::FaceNotFoundBlurred] {
                 let input = facts_for(row);
@@ -1060,14 +1142,14 @@ mod tests {
                     assert_eq!(tray_view(&with, true, setup), before, "{setup:?}");
                 }
             }
-            for input in &resting {
+            for input in &previewing {
                 let with = Facts {
                     background_note: Some(note),
                     ..input.clone()
                 };
                 for wanted in [false, true] {
                     let before = tray_view(input, wanted, None);
-                    assert_eq!(before.sentence, Message::plain(RESTING));
+                    assert_eq!(before.sentence, Message::plain(PREVIEWING));
                     assert_eq!(tray_view(&with, wanted, None), before, "{note:?}");
                 }
             }
@@ -1109,10 +1191,12 @@ mod tests {
             (Row::Starting, Liveness::NotStarted),
         ] {
             for readers in [Readers::NoReader, Readers::Unknown] {
+                // No loop exists or starts: a stopped or failed loop's facts.
                 let input = Facts {
                     liveness,
                     readers,
                     capture_error: None,
+                    loop_exists_or_starting: false,
                     ..facts()
                 };
                 assert_eq!(window_row(&input), row);
@@ -1699,8 +1783,8 @@ mod tests {
     }
 
     /// Once the reader is known to be gone, the window's row is the
-    /// policy's, and the tray rests, but for "as is" and covering switched
-    /// off, whose uncovered frame the tray still warns of.
+    /// policy's, and the tray says previewing, but for "as is" and covering
+    /// switched off, whose uncovered frame the tray still warns of.
     fn assert_gone_reader_reads_the_policy(gone: &Facts, policy: PolicyOutput) {
         assert_eq!(
             window_view(gone, false).row,
@@ -1718,7 +1802,7 @@ mod tests {
             assert_eq!(tray.sentence, Message::plain(warning), "{policy:?}");
         } else {
             assert_eq!(tray.glyph, Glyph::HollowMask, "{policy:?}");
-            assert_eq!(tray.sentence, Message::plain(RESTING), "{policy:?}");
+            assert_eq!(tray.sentence, Message::plain(PREVIEWING), "{policy:?}");
         }
     }
 
@@ -1865,9 +1949,12 @@ mod tests {
 
     #[test]
     fn without_a_step_the_tray_is_as_before() {
-        // `Row::Resting` is no window row; `every_row_has_its_glyph` reads
-        // its facts.
-        for row in ALL_ROWS.into_iter().filter(|row| *row != Row::Resting) {
+        // `Row::Resting` and `Row::Previewing` are no window rows;
+        // `every_row_has_its_glyph` reads their facts.
+        let window_rows = ALL_ROWS
+            .into_iter()
+            .filter(|row| !matches!(row, Row::Resting | Row::Previewing));
+        for row in window_rows {
             let input = facts_for(row);
             assert_eq!(window_row(&input), row, "premise");
             let shown = tray_view(&input, true, None);
@@ -1911,18 +1998,184 @@ mod tests {
         ]
     }
 
+    /// The rows of [`pictures_nobody_reads`] by which a live loop's window
+    /// shows its own picture: all but the neutral frame's, which is a start
+    /// under way.
+    fn previews() -> impl Iterator<Item = (Row, Facts)> {
+        pictures_nobody_reads()
+            .into_iter()
+            .filter(|(row, _)| *row != Row::Preparing)
+    }
+
+    /// The window shows a live picture nobody reads: the camera is on and
+    /// nothing is sent to an application.
     #[test]
-    fn the_tray_rests_while_the_window_shows_a_picture_nobody_reads() {
-        for (row, input) in pictures_nobody_reads() {
+    fn the_tray_says_previewing_for_the_windows_own_preview() {
+        for (row, input) in previews() {
             let view = window_view(&input, false);
             assert_eq!(view.row, row, "premise");
             assert!(matches!(view.picture, Picture::Preview { .. }));
+            let shown = tray_view(&input, true, None);
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{row:?}");
+            assert_eq!(shown.sentence, Message::plain(PREVIEWING), "{row:?}");
+        }
+    }
+
+    /// A pin: after the window stops asking, the loop lives on until the
+    /// keeper's turn stops it, its camera on and its picture sent to no
+    /// application: the tray says previewing, never that a face is covered
+    /// for a reader, nor resting.
+    #[test]
+    fn previewing_holds_while_the_loop_outlives_the_windows_ask() {
+        for (row, input) in previews() {
+            assert_eq!(input.liveness, Liveness::Live, "premise");
+            let shown = tray_view(&input, false, None);
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{row:?}");
+            assert_eq!(shown.sentence, Message::plain(PREVIEWING), "{row:?}");
+        }
+    }
+
+    /// A start under way (the window's row "getting ready", from the
+    /// neutral frame or before a loop runs) nobody reads is never rest and
+    /// never a preview on the tray, whether or not anything wants it.
+    #[test]
+    fn a_start_under_way_is_never_rest_on_the_tray() {
+        let neutral = nobody_reading(showing(PolicyOutput::Neutral));
+        let starting = Facts {
+            readers: Readers::NoReader,
+            loop_exists_or_starting: true,
+            ..idle()
+        };
+        for (row, input) in [(Row::Preparing, neutral), (Row::Starting, starting)] {
+            assert_eq!(window_row(&input), row, "premise");
             for wanted in [false, true] {
                 let shown = tray_view(&input, wanted, None);
                 assert_eq!(shown.glyph, Glyph::HollowMask, "{row:?} {wanted}");
-                let resting = Message::plain(RESTING);
-                assert_eq!(shown.sentence, resting, "{row:?} {wanted}");
+                let preparing = Message::plain("state-badge-preparing");
+                assert_eq!(shown.sentence, preparing, "{row:?} {wanted}");
             }
+        }
+    }
+
+    /// Rules 4 and 6 of [`tray_view`], by case: an end awaited or overdue,
+    /// a start under way that nothing wants, no loop, and the join that
+    /// follows the camera's end (nothing wanted, then the window asking).
+    /// A count that is not known keeps a live picture's own glyph and badge.
+    #[test]
+    fn the_tray_rests_only_when_no_end_is_awaited_and_no_loop_exists_or_starts() {
+        let joining = Facts {
+            readers: Readers::Unknown,
+            ..stopping(CameraEnd::NotAwaited)
+        };
+        let starting = Facts {
+            loop_exists_or_starting: true,
+            ..idle()
+        };
+        let unknown = Facts {
+            readers: Readers::Unknown,
+            ..facts()
+        };
+        let plain = Message::plain;
+        // (case, facts, wanted, glyph, sentence)
+        let table = [
+            (
+                "awaited",
+                stopping(CameraEnd::Awaited),
+                false,
+                Glyph::HollowMask,
+                plain(CLOSING),
+            ),
+            (
+                "overdue",
+                stopping(CameraEnd::Overdue),
+                false,
+                Glyph::MaskWithDot,
+                plain(NOT_RELEASED),
+            ),
+            (
+                "starting, unwanted",
+                starting,
+                false,
+                Glyph::HollowMask,
+                plain("state-badge-preparing"),
+            ),
+            ("no loop", idle(), false, Glyph::HollowMask, plain(RESTING)),
+            (
+                "the join",
+                joining.clone(),
+                false,
+                Glyph::HollowMask,
+                plain(RESTING),
+            ),
+            (
+                "the join, wanted",
+                joining,
+                true,
+                Glyph::MaskWithDot,
+                plain("state-badge-stopped"),
+            ),
+            (
+                "unknown count",
+                unknown.clone(),
+                true,
+                Glyph::SolidMask,
+                window_view(&unknown, false).badge,
+            ),
+        ];
+        for (case, input, wanted, glyph, sentence) in table {
+            let shown = tray_view(&input, wanted, None);
+            assert_eq!((shown.glyph, shown.sentence), (glyph, sentence), "{case}");
+        }
+    }
+
+    /// A frame a reader may hold that went out uncovered outranks the
+    /// camera's end, on the window and the tray alike.
+    #[test]
+    fn the_bare_face_warnings_outrank_closing_and_not_released() {
+        let last_sent = [
+            (Row::BareFaceLastSent, AS_IS),
+            (Row::NotCoveringLastSent, NOT_COVERING),
+        ];
+        for end in [CameraEnd::Awaited, CameraEnd::Overdue] {
+            for (row, published) in last_sent {
+                let input = Facts {
+                    published: Some(published),
+                    ..stopping(end)
+                };
+                assert_eq!(window_row(&input), row, "{end:?}");
+                for wanted in [false, true] {
+                    let shown = tray_view(&input, wanted, None);
+                    assert_eq!(shown.glyph, Glyph::Camera, "{row:?} {end:?}");
+                    let warning = Message::plain("state-strip-as-is-last-sent");
+                    assert_eq!(shown.sentence, warning, "{row:?} {end:?}");
+                }
+            }
+        }
+    }
+
+    /// Rules 2 and 3 of [`tray_view`] come before rule 4: a set-up step and
+    /// the normal camera in use are said while a camera's end is awaited or
+    /// overdue.
+    #[test]
+    fn a_setup_step_and_the_normal_camera_outrank_the_cameras_end() {
+        let preparing = Message::plain("state-badge-preparing");
+        for end in [CameraEnd::Awaited, CameraEnd::Overdue] {
+            let input = stopping(end);
+            let shown = tray_view(&input, false, STEP);
+            assert_eq!(shown.glyph, Glyph::MaskWithDot, "{end:?}");
+            assert_eq!(shown.sentence, Message::plain(SETUP), "{end:?}");
+            let shown = tray_view(&input, false, Some(SetupStep::Checking));
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{end:?}");
+            assert_eq!(shown.sentence, preparing, "{end:?}");
+            let camera = Facts {
+                normal_camera_in_use: true,
+                ..stopping(end)
+            };
+            assert_eq!(
+                tray_view(&camera, false, None).glyph,
+                Glyph::Camera,
+                "{end:?}"
+            );
         }
     }
 
@@ -1993,7 +2246,10 @@ mod tests {
     }
 
     /// The tray is the tray of `window_row` with its rule for no reader
-    /// (the oracle below) for every input but two classes: the one above,
+    /// (the oracle below) for every input but three classes: a live picture
+    /// nobody reads, where the oracle rested and the tray says previewing
+    /// (the neutral frame's row, a start under way, its own badge); the one
+    /// above,
     /// which `a_composed_as_is_frame_with_no_picture_warns_in_the_tray`
     /// pins; and a background note on one of its three rows once the first
     /// four rules of [`tray_view`] have passed it by (no bare face, no
@@ -2034,6 +2290,7 @@ mod tests {
     /// policy is `published`; asserts that each of them was checked.
     fn assert_tray_equals_the_old_tray(published: Option<PolicyOutput>) {
         let (mut compared, mut exempt, mut noted) = (0_usize, 0_usize, 0_usize);
+        let mut previewed = 0_usize;
         for (input, wanted) in inputs_published(&[published]) {
             let shown = tray_view(&input, wanted, None);
             let before = tray_with_the_resting_rule(&input, wanted, None);
@@ -2049,7 +2306,26 @@ mod tests {
                 continue;
             }
             let row = window_row(&input);
-            let resting = resting_by_rule(&input, wanted) || nobody_reads(&input, row);
+            // Where the old tray rested because nobody read a live picture,
+            // the tray says previewing; the neutral frame's row, a start
+            // under way, keeps its own badge.
+            let nobody = input.readers == Readers::NoReader && !input.reader_lately;
+            if nobody && (nobody_reads(&input, row) || row == Row::Preparing) {
+                assert_eq!(before.sentence, Message::plain(RESTING), "{input:?}");
+                let sentence = if row == Row::Preparing {
+                    window_view(&input, false).badge
+                } else {
+                    Message::plain(PREVIEWING)
+                };
+                let expected = TrayView {
+                    glyph: Glyph::HollowMask,
+                    sentence,
+                };
+                assert_eq!(shown, expected, "{input:?} {wanted}");
+                previewed += 1;
+                continue;
+            }
+            let resting = resting_by_rule(&input, wanted);
             if let Some(note) = input.background_note.filter(|_| is_background_row(row))
                 && !resting
             {
@@ -2069,13 +2345,13 @@ mod tests {
             assert_eq!(shown, before, "{input:?} {wanted}");
             compared += 1;
         }
-        assert!(compared > 0 && exempt > 0, "{published:?}");
+        assert!(compared > 0 && exempt > 0 && previewed > 0, "{published:?}");
         // A frame published as is or not covering, with a possible reader,
         // is a bare-face or not-covering row, never one the note is said on.
         let uncovered = matches!(published, Some(AS_IS | NOT_COVERING));
         assert_eq!(noted > 0, !uncovered, "{published:?}");
         assert_eq!(
-            compared + exempt + noted,
+            compared + exempt + noted + previewed,
             INPUTS_PER_PUBLISHED,
             "{published:?}"
         );

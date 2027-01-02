@@ -259,6 +259,18 @@ impl Drop for Closes {
     }
 }
 
+/// Closed at the call, so ended at once.
+impl garim_capture::Ends for Closes {
+    fn end(
+        self: Box<Self>,
+        haste: garim_capture::Haste,
+        now: Instant,
+    ) -> Box<dyn garim_capture::Ending> {
+        drop(self);
+        garim_capture::Ends::end(Box::new(()), haste, now)
+    }
+}
+
 /// The shared count, and whether an unknown count keeps the loop.
 struct CountSignals(Arc<Mutex<ReaderCount>>, bool);
 
@@ -1767,6 +1779,7 @@ fn covered_facts() -> Facts {
         update_notice: None,
         replaced: crate::keeper::Replaced::default(),
         tray_unconfirmed: false,
+        camera_end: crate::keeper::CameraEnd::NotAwaited,
     }
 }
 
@@ -9619,7 +9632,7 @@ fn the_maker_screen_shows_the_name_the_nickname_the_line_and_three_addresses() {
 
 /// A frozen list of `about.ftl` messages, each of which must be drawn
 /// somewhere.
-const DRAWN_ABOUT: [&str; 19] = [
+const DRAWN_ABOUT: [&str; 21] = [
     "about-author",
     "about-author-name",
     "about-author-line",
@@ -9636,6 +9649,8 @@ const DRAWN_ABOUT: [&str; 19] = [
     "about-update-failed",
     "about-update-cannot-read",
     "about-update-releases",
+    "about-log-folder-sentence",
+    "about-log-folder-open",
     "about-licences",
     "about-licences-note",
     "about-copyright",
@@ -9714,38 +9729,129 @@ fn every_info_tree(system: System, locale: Locale) -> Vec<Tree> {
 }
 
 /// Each message of [`DRAWN_ABOUT`] is carried by a node of one of the
-/// three screens or of Settings, in some state, in English and Korean, on
-/// every system (the automatic sentence and the line under it only on
-/// macOS, the only system that draws them); the texts that must not
-/// change are as frozen; and the version (on 버전, without and with the update check),
-/// the licence's identifier (in Settings), the homepage and the e-mail
-/// address (on 만든이) and the releases address (on 버전 with a newer
-/// release) are painted where they stand.
-#[test]
-fn every_listed_about_message_is_drawn_on_an_info_screen_or_in_settings() {
+/// three screens or of Settings, in some state, in `locale`, on every
+/// system (the automatic sentence and the line under it only on macOS,
+/// the only system that draws them; the log folder's sentence and link
+/// only on Windows, likewise); and the version (on 버전, without and with
+/// the update check), the licence's identifier (in Settings), the
+/// homepage and the e-mail address (on 만든이) and the releases address
+/// (on 버전 with a newer release) are painted where they stand.
+fn about_messages_drawn_in(locale: Locale) {
     let macos_only = [
         "about-update-sentence-automatic",
         "about-update-not-automatic",
     ];
+    let windows_only = ["about-log-folder-sentence", "about-log-folder-open"];
     for system in SYSTEMS {
-        for locale in Locale::SHIPPED {
-            let trees = every_info_tree(system, locale);
-            let drawn = |text: &str| trees.iter().any(|tree| showing(tree, text).is_some());
-            let strings = Strings::for_system(locale, system);
-            for id in DRAWN_ABOUT {
-                if system != System::Macos && macos_only.contains(&id) {
-                    continue;
-                }
-                let text = if id == crate::i18n::UPDATE_NEWER_ID {
-                    strings.update_newer(&newer_version(), "2026-12-31")
-                } else {
-                    strings.label(id)
-                };
-                assert!(drawn(&text), "{system:?} {locale:?}: {id} not drawn");
+        let trees = every_info_tree(system, locale);
+        let drawn = |text: &str| trees.iter().any(|tree| showing(tree, text).is_some());
+        let strings = Strings::for_system(locale, system);
+        for id in DRAWN_ABOUT {
+            if system != System::Macos && macos_only.contains(&id) {
+                continue;
             }
-            assert_values_painted(system, locale);
+            if system != System::Windows && windows_only.contains(&id) {
+                continue;
+            }
+            let text = if id == crate::i18n::UPDATE_NEWER_ID {
+                strings.update_newer(&newer_version(), "2026-12-31")
+            } else {
+                strings.label(id)
+            };
+            assert!(drawn(&text), "{system:?} {locale:?}: {id} not drawn");
+        }
+        assert_values_painted(system, locale);
+    }
+}
+
+/// Settings has the licence row, a link described by the licence's
+/// identifier, with its note and copyright line as labels under it, and
+/// no diagnostics row, in `locale` on every system; a click on the note
+/// or the copyright line asks for nothing and moves nothing.
+fn licence_link_and_no_diagnostics_row_in(locale: Locale) {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
+        let asked = opener_on(&mut app);
+        let tree = pass_of(&ctx, &mut app);
+        let roles = [Role::Link, Role::Label, Role::Label];
+        for (text, role) in licences_texts(&app).into_iter().zip(roles) {
+            assert_ne!(text, "", "{system:?} {locale:?}");
+            let nodes: Vec<&Node> = tree.nodes.iter().filter(|n| shows(n, &text)).collect();
+            assert_eq!(nodes.len(), 1, "{system:?} {locale:?} {text}");
+            assert_eq!(nodes[0].role(), role, "{system:?} {locale:?} {text}");
+        }
+        let row = showing(&tree, LICENCE).expect("no identifier");
+        assert_eq!(row.role(), Role::Link, "{system:?} {locale:?}");
+        for screen in SUB_SCREENS {
+            let (ctx, mut other) = on_screen(screen, system, locale);
+            for text in pass_of(&ctx, &mut other).texts() {
+                let lower = text.to_lowercase();
+                for absent in ["문제 진단", "diagnos"] {
+                    assert!(!lower.contains(absent), "{system:?} {locale:?}: {text}");
+                }
+            }
+        }
+        for text in licences_texts(&app).into_iter().skip(1) {
+            wheel_until_shown_inside(&ctx, &mut app, &text);
+            let tree = pass_of(&ctx, &mut app);
+            let at = bounds(showing(&tree, &text).expect("no node")).center();
+            let trees = click_all(&ctx, &mut app, at);
+            assert_eq!(opened(&trees), Vec::<String>::new(), "{system:?} {text}");
+            assert!(asked.borrow().is_empty(), "{system:?} {locale:?} {text}");
+            assert_eq!(app.screen, Screen::Settings, "{system:?} {text}");
+            let focus = trees.last().and_then(|tree| tree.focus.clone());
+            let focus = focus.filter(|node| node.role() != Role::Window);
+            assert!(focus.is_none(), "{system:?} {text}: {focus:?}");
         }
     }
+}
+
+/// One test per shipped language for the checks that sweep every system
+/// in a language: all languages in one test run for half a minute and
+/// more on one thread; per language the runner spreads them. The list is
+/// held equal to `Locale::SHIPPED` by
+/// `every_shipped_language_has_its_per_language_tests`.
+macro_rules! per_language {
+    ($($module:ident => $locale:expr;)+) => {
+        /// The languages `per_language!` made tests for, in its order.
+        const PER_LANGUAGE: &[Locale] = &[$($locale),+];
+        mod per_language {
+            $(
+                mod $module {
+                    use super::super::*;
+
+                    #[test]
+                    fn every_listed_about_message_is_drawn_on_an_info_screen_or_in_settings() {
+                        about_messages_drawn_in($locale);
+                    }
+
+                    #[test]
+                    fn settings_has_a_licence_link_and_no_diagnostics_row() {
+                        licence_link_and_no_diagnostics_row_in($locale);
+                    }
+                }
+            )+
+        }
+    };
+}
+
+per_language! {
+    id => Locale::Id; de => Locale::De; en => Locale::En; es => Locale::Es;
+    fr => Locale::Fr; pl => Locale::Pl; pt_br => Locale::PtBr; tr => Locale::Tr;
+    ru => Locale::Ru; uk => Locale::Uk; ja => Locale::Ja; ko => Locale::Ko;
+}
+
+/// The languages listed in `per_language!` are `Locale::SHIPPED`, each
+/// once and in its order. It cannot see a module named for one language
+/// that runs another; reading the list catches that.
+#[test]
+fn every_shipped_language_has_its_per_language_tests() {
+    assert_eq!(PER_LANGUAGE, Locale::SHIPPED);
+}
+
+/// The texts that must not change, in Korean and English, are as frozen.
+#[test]
+fn the_frozen_about_texts_are_as_frozen() {
     let (korean, english) = (
         Strings::for_system(Locale::Ko, System::Macos),
         Strings::for_system(Locale::En, System::Macos),
@@ -9901,51 +10007,6 @@ fn wheel_until_shown_inside(ctx: &egui::Context, app: &mut App, text: &str) {
         frame(ctx, wheel(-120.0), |ui| app.both(ui));
     }
     panic!("{text} never came inside the window");
-}
-
-/// Settings has the licence row, a link described by the licence's
-/// identifier, with its note and copyright line as labels under it, and
-/// no diagnostics row; a click on the note or the copyright line asks for
-/// nothing and moves nothing.
-#[test]
-fn settings_has_a_licence_link_and_no_diagnostics_row() {
-    for system in SYSTEMS {
-        for locale in Locale::SHIPPED {
-            let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
-            let asked = opener_on(&mut app);
-            let tree = pass_of(&ctx, &mut app);
-            let roles = [Role::Link, Role::Label, Role::Label];
-            for (text, role) in licences_texts(&app).into_iter().zip(roles) {
-                assert_ne!(text, "", "{system:?} {locale:?}");
-                let nodes: Vec<&Node> = tree.nodes.iter().filter(|n| shows(n, &text)).collect();
-                assert_eq!(nodes.len(), 1, "{system:?} {locale:?} {text}");
-                assert_eq!(nodes[0].role(), role, "{system:?} {locale:?} {text}");
-            }
-            let row = showing(&tree, LICENCE).expect("no identifier");
-            assert_eq!(row.role(), Role::Link, "{system:?} {locale:?}");
-            for screen in SUB_SCREENS {
-                let (ctx, mut other) = on_screen(screen, system, locale);
-                for text in pass_of(&ctx, &mut other).texts() {
-                    let lower = text.to_lowercase();
-                    for absent in ["문제 진단", "diagnos"] {
-                        assert!(!lower.contains(absent), "{system:?} {locale:?}: {text}");
-                    }
-                }
-            }
-            for text in licences_texts(&app).into_iter().skip(1) {
-                wheel_until_shown_inside(&ctx, &mut app, &text);
-                let tree = pass_of(&ctx, &mut app);
-                let at = bounds(showing(&tree, &text).expect("no node")).center();
-                let trees = click_all(&ctx, &mut app, at);
-                assert_eq!(opened(&trees), Vec::<String>::new(), "{system:?} {text}");
-                assert!(asked.borrow().is_empty(), "{system:?} {locale:?} {text}");
-                assert_eq!(app.screen, Screen::Settings, "{system:?} {text}");
-                let focus = trees.last().and_then(|tree| tree.focus.clone());
-                let focus = focus.filter(|node| node.role() != Role::Window);
-                assert!(focus.is_none(), "{system:?} {text}: {focus:?}");
-            }
-        }
-    }
 }
 
 #[test]
@@ -10558,9 +10619,10 @@ fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
 }
 
 /// Each information screen fits the window's one width and scrolls to its
-/// last line (the story's last paragraph, the e-mail row, the version) in
-/// every language; in the pseudo locale the story is taller than the
-/// window, so the scrolling is proved there.
+/// last line (the story's last paragraph, the e-mail row, and on Windows,
+/// where it runs, the version screen's log folder link) in every language;
+/// in the pseudo locale the story is taller than the window, so the
+/// scrolling is proved there.
 #[test]
 fn each_info_screen_fits_and_scrolls_to_its_last_line() {
     for (screen, locale) in INFO_SCREENS.into_iter().flat_map(|screen| {
@@ -10572,6 +10634,7 @@ fn each_info_screen_fits_and_scrolls_to_its_last_line() {
             Screen::Story => app.strings.label("about-readme-3"),
             Screen::Maker => info_view::EMAIL.to_owned(),
             Screen::Licences => app.strings.label("licences-rust-libraries-licence"),
+            Screen::Version => app.strings.label("about-log-folder-open"),
             _ => env!("CARGO_PKG_VERSION").to_owned(),
         };
         let inside = |tree: &Tree| {
@@ -13951,14 +14014,15 @@ fn a_face_not_found_window_shows_its_own_strip_and_no_guide() {
 }
 
 /// The window reads 얼굴 가리는 중 over its own picture, and the tray, which
-/// says what is sent to others, rests: nobody reads Garim Camera.
+/// says what is sent to others, says previewing: the camera is on and
+/// nobody reads Garim Camera.
 #[test]
-fn a_shown_reader_less_covered_window_rests_in_the_tray() {
+fn a_shown_reader_less_covered_window_previews_in_the_tray() {
     let (mut run, asked) = one_face_unread();
     drawn_covered(&mut run);
     assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
-    let resting = run.app.strings.label("state-badge-resting");
-    assert_eq!(last(&run.record), Some((Glyph::HollowMask, resting)));
+    let previewing = run.app.strings.label("state-badge-previewing");
+    assert_eq!(last(&run.record), Some((Glyph::HollowMask, previewing)));
 }
 
 #[test]
@@ -15405,8 +15469,20 @@ struct CountedStarts<S> {
 
 impl<S: LoopSource> LoopSource for CountedStarts<S> {
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.start_while(settings, &|| true)
+    }
+
+    fn start_while(
+        &mut self,
+        settings: pipeline::Settings,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Started, StageError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
-        self.inner.start(settings)
+        self.inner.start_while(settings, wanted)
+    }
+
+    fn left_behind(&mut self, now: std::time::Instant) -> Option<Box<dyn garim_capture::Ending>> {
+        self.inner.left_behind(now)
     }
 
     fn attach(&mut self, retry: crate::keeper::RetryHandle) {
@@ -15428,6 +15504,82 @@ impl<S: LoopSource> LoopSource for CountedStarts<S> {
     fn cameras(&self) -> Option<crate::keeper::Listing> {
         self.inner.cameras()
     }
+}
+
+/// An inner source for `CountedStarts`' forwarding: its start asks the
+/// question once and fails with `FATAL` on a no (another error on a yes);
+/// it leaves behind an ending scripted to `left`.
+struct AskingOnce {
+    left: Option<garim_capture::EndState>,
+}
+
+impl LoopSource for AskingOnce {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.start_while(settings, &|| true)
+    }
+
+    fn start_while(
+        &mut self,
+        _: pipeline::Settings,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Started, StageError> {
+        Err(if wanted() {
+            StageError::capture(CaptureErrorKind::Timeout)
+        } else {
+            FATAL
+        })
+    }
+
+    fn left_behind(&mut self, _: std::time::Instant) -> Option<Box<dyn garim_capture::Ending>> {
+        self.left
+            .map(|state| Box::new(ScriptedEnding(state)) as Box<dyn garim_capture::Ending>)
+    }
+}
+
+struct ScriptedEnding(garim_capture::EndState);
+
+impl garim_capture::Ending for ScriptedEnding {
+    fn state(&mut self, _: std::time::Instant) -> garim_capture::EndState {
+        self.0
+    }
+}
+
+#[test]
+fn counted_starts_counts_a_start_made_through_start_while_and_hands_the_question_on() {
+    let starts = Arc::new(AtomicU64::new(0));
+    let mut counted = CountedStarts {
+        inner: AskingOnce { left: None },
+        starts: Arc::clone(&starts),
+    };
+    let asked = std::cell::Cell::new(0_usize);
+    let no = || {
+        asked.set(asked.get() + 1);
+        false
+    };
+    let result = counted.start_while(settings(), &no);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        asked.get(),
+        1,
+        "the inner source asked the caller's question"
+    );
+    assert_eq!(result.err(), Some(FATAL));
+}
+
+#[test]
+fn counted_starts_hands_on_what_was_left_behind() {
+    let mut counted = CountedStarts {
+        inner: AskingOnce {
+            left: Some(garim_capture::EndState::NotEnded),
+        },
+        starts: Arc::new(AtomicU64::new(0)),
+    };
+    // An origin only: the scripted ending ignores the time.
+    let origin = std::time::Instant::now();
+    let mut left = counted
+        .left_behind(origin)
+        .expect("the inner source's ending comes through");
+    assert_eq!(left.state(origin), garim_capture::EndState::NotEnded);
 }
 
 /// An app on the real source over the fake camera system, whose access
@@ -17839,9 +17991,11 @@ fn the_cannot_read_look_owes_no_download() {
 /// With the update row shown, idle and with a newer release, 버전 ends
 /// with the update block: the licence row, its note and the copyright line
 /// are not drawn there (they stand in Settings), and nothing lies below
-/// the update sentence, or with a newer release below the releases row.
+/// the update sentence, or with a newer release below the releases row,
+/// except on Windows the log folder's row: its sentence and its link, in
+/// that order, and nothing else.
 #[test]
-fn the_version_screen_ends_with_the_update_block() {
+fn the_version_screen_ends_with_the_update_block_and_on_windows_the_log_folder_row() {
     let seams = SYSTEMS
         .map(|system| (system, seam_unasked(system)))
         .into_iter()
@@ -17867,13 +18021,32 @@ fn the_version_screen_ends_with_the_update_block() {
             } else {
                 label_bounds(&tree, &shown_sentence(&app))
             };
-            // No node of any kind starts below the block's last line.
-            let below: Vec<&Node> = tree
+            // No node of any kind starts below the block's last line, but
+            // on Windows the log folder's sentence and link, top to bottom
+            // (the tree's own order is not the screen's).
+            let mut below: Vec<&Node> = tree
                 .nodes
                 .iter()
                 .filter(|node| bounds(node).top() >= last.bottom() - 0.5)
                 .collect();
-            assert!(below.is_empty(), "{case}: below the block: {below:?}");
+            below.sort_by(|a, b| bounds(a).top().total_cmp(&bounds(b).top()));
+            let below: Vec<(Role, Option<&str>, Option<&str>)> = below
+                .into_iter()
+                .map(|node| (node.role(), node.label(), node.value()))
+                .collect();
+            let (sentence, open) = (
+                app.strings.label("about-log-folder-sentence"),
+                app.strings.label("about-log-folder-open"),
+            );
+            let expected = if system == System::Windows {
+                vec![
+                    (Role::Label, None, Some(sentence.as_str())),
+                    (Role::Link, Some(open.as_str()), None),
+                ]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(below, expected, "{case}: below the block");
         }
     }
     // A copy that cannot update itself: with nothing newer, its line is the
@@ -17985,7 +18158,8 @@ fn the_newer_row_links_to_the_releases_page_on_macos_and_windows_and_shows_text_
             let shown = showing(&tree, info_view::RELEASES_SHOWN).expect("no address");
             assert_eq!(shown.role(), Role::Label);
         } else {
-            assert_eq!(links.count(), 1, "{system:?}");
+            let releases = links.filter(|node| node.label() == Some(name.as_str()));
+            assert_eq!(releases.count(), 1, "{system:?}");
             let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
             assert_eq!(link.description(), Some(info_view::RELEASES_SHOWN));
         }
@@ -18009,6 +18183,51 @@ fn the_releases_link_asks_for_the_releases_address_once() {
         assert_eq!(*asked.borrow(), [Address::Releases], "{system:?}");
         assert_eq!(script.asks(), 1, "{system:?}");
     }
+}
+
+/// The log folder's sentence and link are drawn on Windows, on 버전 without
+/// the update check and with it, and nowhere on macOS and Linux. The link
+/// shows no address: its description is empty, so the folder's path is
+/// never put on screen.
+#[test]
+fn the_log_folder_row_is_shown_on_windows_only() {
+    for system in SYSTEMS {
+        let (plain_ctx, mut plain) = on_screen(Screen::Version, system, Locale::En);
+        let (updating_ctx, mut updating, _script) =
+            version_updating(system, Locale::En, UpdateState::Idle);
+        for (ctx, app) in [(&plain_ctx, &mut plain), (&updating_ctx, &mut updating)] {
+            let tree = pass_of(ctx, app);
+            let sentence = app.strings.label("about-log-folder-sentence");
+            let open = app.strings.label("about-log-folder-open");
+            let sentence_shown = tree.nodes.iter().any(|node| shows(node, &sentence));
+            let link = node_of(&tree, Role::Link, &open);
+            if system == System::Windows {
+                assert!(sentence_shown, "{system:?}: no sentence");
+                let (_, link) = link.expect("no log folder link");
+                assert_eq!(link.description(), Some(""));
+            } else {
+                assert!(!sentence_shown, "{system:?}: a sentence");
+                assert!(link.is_none(), "{system:?}: a link");
+                assert!(!tree.nodes.iter().any(|node| shows(node, &open)));
+            }
+        }
+    }
+}
+
+/// A press of the log folder's link asks for the log folder, once, and the
+/// passes after it ask for nothing more.
+#[test]
+fn pressing_the_log_folder_row_asks_to_open_it() {
+    let (ctx, mut app) = on_screen(Screen::Version, System::Windows, Locale::En);
+    let asked = opener_on(&mut app);
+    let name = app.strings.label("about-log-folder-open");
+    wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
+    let (_, rect) = link_of(&ctx, &mut app, &name);
+    let trees = click_all(&ctx, &mut app, rect.center());
+    assert_eq!(opened(&trees), Vec::<String>::new());
+    assert_eq!(*asked.borrow(), [Address::LogFolder]);
+    shown_twice(&ctx, |ui| app.both(ui));
+    assert_eq!(*asked.borrow(), [Address::LogFolder]);
 }
 
 #[test]
@@ -18505,9 +18724,10 @@ fn enter_on_another_control_does_not_ask_for_a_check() {
 }
 
 /// Tab goes through the bar's buttons, the check button and, with a newer
-/// version, the releases link, in that order.
+/// version, the releases link, in that order; on Windows the log folder's
+/// link is the last stop.
 #[test]
-fn tab_reaches_the_bar_the_button_and_the_releases_link_in_order() {
+fn tab_reaches_the_bar_the_button_and_the_links_in_order() {
     for system in LINKING {
         let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
@@ -18531,8 +18751,14 @@ fn tab_reaches_the_bar_the_button_and_the_releases_link_in_order() {
                 order.push(name);
             }
         }
-        let expected =
-            ["about-update-check", "about-update-releases"].map(|id| app.strings.label(id));
+        let mut expected = vec!["about-update-check", "about-update-releases"];
+        if system == System::Windows {
+            expected.push("about-log-folder-open");
+        }
+        let expected: Vec<String> = expected
+            .into_iter()
+            .map(|id| app.strings.label(id))
+            .collect();
         assert_eq!(order, expected, "{system:?}");
         assert_eq!(app.screen, Screen::Version, "{system:?}");
     }
@@ -21062,9 +21288,9 @@ fn label(run: &Reading, id: &str) -> Option<String> {
 /// Guards the fact against a reading keyed on "nothing sent": Garim's
 /// Linux camera helper holds the device, every send answers `NotFeeding`
 /// and no frame is refused. The window says what its picture is, and the
-/// tray rests (nobody reads).
+/// tray says previewing (nobody reads).
 #[test]
-fn resting_with_the_window_shown_keeps_the_pictures_row_and_the_tray_rests() {
+fn previewing_with_the_window_shown_keeps_the_pictures_row() {
     let mut run = one_face_run(ReaderCount::Known(0));
     let mut time = Stepped::new();
     time.until_covered(&mut run);
@@ -21079,8 +21305,8 @@ fn resting_with_the_window_shown_keeps_the_pictures_row_and_the_tray_rests() {
             .iter()
             .all(|b| *b == covered)
     );
-    let resting = run.app.strings.label("state-badge-resting");
-    assert_eq!(last(&run.record), Some((Glyph::HollowMask, resting)));
+    let previewing = run.app.strings.label("state-badge-previewing");
+    assert_eq!(last(&run.record), Some((Glyph::HollowMask, previewing)));
 }
 
 /// Guards the fact against a reading keyed on "nothing sent": every start
@@ -27389,13 +27615,14 @@ fn a_double_click_on_the_maker_row_opens_nothing_on_an_address_row() {
 /// The same for 버전's row with a newer version shown, at the window's
 /// normal size with Settings scrolled to its end, in the one case this rig
 /// draws (Windows, English, no warning strip, the note its default
-/// settings give): there the row lies below the whole update block of the screen
-/// it opens (the releases link ends above it), so the second click lands
-/// on no control, and nothing is asked, neither an address nor a check.
-/// What lies there is asserted first; the guard's own work on 지금 확인 is
-/// pinned by the mechanism test in a shorter window.
+/// settings give): there the row lies on the log folder's link of the
+/// screen it opens, below the update block (the releases link ends above
+/// it), so the second click lands on that link and asks for nothing,
+/// neither an address (the log folder included) nor a check. What lies
+/// there is asserted first; the guard's own work on 지금 확인 is pinned by
+/// the mechanism test in a shorter window.
 #[test]
-fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
+fn a_double_click_on_the_version_row_opens_nothing_on_the_log_folder_row() {
     let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
     let (mut app, script) = guarded_rig(&mut clock);
     script.set(newer());
@@ -27406,14 +27633,13 @@ fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
     let tree = clock.pass(&mut app, Vec::new());
     let releases = app.strings.label("about-update-releases");
     let (_, link) = node_of(&tree, Role::Link, &releases).expect("no releases link");
-    let controls: Vec<(Role, Option<&str>)> = tree
-        .nodes
-        .iter()
-        .filter(|node| matches!(node.role(), Role::Link | Role::Button))
-        .filter(|node| bounds(node).contains(at))
-        .map(|node| (node.role(), node.label()))
-        .collect();
-    assert!(controls.is_empty(), "premise: {at:?} on {controls:?}");
+    let log_folder = app.strings.label("about-log-folder-open");
+    let under =
+        node_of(&tree, Role::Link, &log_folder).is_some_and(|(_, node)| bounds(node).contains(at));
+    assert!(
+        under,
+        "premise: the log folder's link does not lie at {at:?}"
+    );
     assert!(
         bounds(link).bottom() <= at.y,
         "premise: the link reaches {at:?}"
@@ -27424,6 +27650,29 @@ fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
     double_click_at(&mut clock, &mut app, at, Screen::Version);
     assert_eq!(*asked.borrow(), Vec::<Address>::new());
     assert_eq!(script.asks(), 0);
+}
+
+/// The pointer guard, not the layout, is what drops a double click's
+/// second click on the log folder's link: a second click on 버전's row
+/// after the guard has ended is a click on that link and asks for the log
+/// folder (the same holds for 만든이's address rows).
+#[test]
+fn a_late_second_click_on_the_version_row_opens_the_log_folder() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    script.set(newer());
+    let asked = opener_on(&mut app);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::VERSION_ID);
+    clock.pass(&mut app, vec![Event::PointerMoved(at)]);
+    clock.pass(&mut app, vec![primary(at, true)]);
+    let start = clock.time;
+    clock.at(&mut app, start + STEP, vec![primary(at, false)]);
+    assert_eq!(app.screen, Screen::Version, "the first click");
+    clock.at(&mut app, start + 0.3, Vec::new());
+    clock.at(&mut app, start + 0.7, vec![primary(at, true)]);
+    clock.at(&mut app, start + 0.75, vec![primary(at, false)]);
+    clock.pass(&mut app, Vec::new());
+    assert_eq!(*asked.borrow(), [Address::LogFolder]);
 }
 
 /// The same for 오픈소스 라이선스's row: at the window's real size the
@@ -28132,8 +28381,10 @@ fn painted_starting(tree: &Tree, start: &str) -> String {
 }
 
 /// No region stop where the area holds a Tab stop (만든이 on macOS and
-/// Windows, 버전 with its button) or fits its view (버전 without a key,
-/// 만든이 on Linux in a full window, 가림을 만든 이유 in a very tall one).
+/// Windows, 버전 with its button) or fits its view (버전 without a key on
+/// Linux, the system it is drawn on: on Windows the log folder's link is
+/// its tab stop; 만든이 on Linux in a full window, 가림을 만든 이유 in a very
+/// tall one).
 /// The cases with tab stops are drawn in [`MAKER_SHORT`], shorter than the
 /// product allows, where their text would otherwise make a region.
 #[test]
@@ -28546,7 +28797,8 @@ fn at_the_minimum_window_size_the_whole_update_block_is_in_view_with_the_button(
 /// 버전 is read to its last line by keyboard at its minimum size, the
 /// hardest case (a taller window, at the one width, holds more of the
 /// screen): Tab to 지금 확인 shows the whole block down to the releases
-/// row, the screen's last line.
+/// row, the update block's last line (on Windows the log folder's row
+/// stands below it, outside the block).
 #[test]
 fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
     for system in SYSTEMS {
@@ -29283,8 +29535,10 @@ fn every_state_has_its_line_button_and_releases_row_under_each_note() {
     }
 }
 
-/// Each of the sixteen lines names its version once, directly after ": ",
-/// in English and Korean, so no particle follows the number.
+/// Each of the seventeen lines names its version once, directly after ": ",
+/// in every shipped language, and the version ends its clause: a full stop
+/// of the language's script or the line's end follows, so no particle
+/// follows the number.
 #[test]
 fn every_state_names_its_version_after_a_colon() {
     let version = newer_version();
@@ -29293,7 +29547,10 @@ fn every_state_names_its_version_after_a_colon() {
         for id in info_view::INSTALL_LINE_IDS {
             let text = strings.install_line(id, &version);
             assert_eq!(text.matches("0.2.0").count(), 1, "{locale:?} {id}: {text}");
-            let after = text.contains(": 0.2.0.") || text.ends_with(": 0.2.0");
+            let rest = text.split_once(": 0.2.0").map(|(_, rest)| rest);
+            let after = rest.is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with('.') || rest.starts_with('。')
+            });
             assert!(after, "{locale:?} {id}: {text}");
         }
         for state in install_states() {
@@ -37589,51 +37846,109 @@ fn a_starting_loop_asks_for_the_camera_pace() {
         .expect("sent");
 }
 
-/// A [`ReadingSource`] whose loops' cameras, when closed, wait for the
-/// test's word (or [`GUARD`], so a test that fails does not hang): a stop
-/// is held in `Stopping` until the test sends on the gate.
-struct HeldStop(ReadingSource, Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+/// A [`ReadingSource`] whose loops' cameras close at their `end`, but whose
+/// endings say `Ended` only once the test sends on the gate or drops its
+/// sender (which a test that leaves early does): a stop stays `Stopping`
+/// past its join until then, while the keeper's thread turns on. Before
+/// that an ending says `Ending` until the backend's bound from the `now`
+/// given to `end` and `NotEnded` from then on, by the `now` the keeper
+/// passes, so a test of that bound moves the keeper's clock, never waits.
+struct HeldEnd(ReadingSource, Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
 
-/// Waits for the gate before it is dropped with the camera it holds.
-struct StopGate(Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+impl LoopSource for HeldEnd {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        let mut started = self.0.start_loop(settings, false, None)?;
+        started.camera = Box::new(HeldCamera(started.camera, Arc::clone(&self.1)));
+        Ok(started)
+    }
+}
 
-impl Drop for StopGate {
-    fn drop(&mut self) {
-        if let Ok(gate) = self.0.lock() {
-            let _ = gate.recv_timeout(GUARD);
+/// A camera whose ending waits for [`HeldEnd`]'s gate.
+struct HeldCamera(
+    Box<dyn garim_capture::Ends>,
+    Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+);
+
+impl garim_capture::Ends for HeldCamera {
+    fn end(
+        self: Box<Self>,
+        haste: garim_capture::Haste,
+        now: Instant,
+    ) -> Box<dyn garim_capture::Ending> {
+        let HeldCamera(camera, gate) = *self;
+        Box::new(HeldEnding {
+            camera: garim_capture::Ends::end(camera, haste, now),
+            gate,
+            asked_at: now,
+            released: false,
+        })
+    }
+}
+
+/// [`HeldCamera`]'s ending: `Ended` once the gate let it go and the
+/// camera's own ending says so.
+struct HeldEnding {
+    camera: Box<dyn garim_capture::Ending>,
+    gate: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    asked_at: Instant,
+    released: bool,
+}
+
+impl garim_capture::Ending for HeldEnding {
+    fn state(&mut self, now: Instant) -> garim_capture::EndState {
+        use garim_capture::EndState;
+        if !self.released {
+            let gate = self.gate.lock().expect("the gate");
+            self.released = !matches!(gate.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        }
+        if self.released && matches!(self.camera.state(now), EndState::Ended(_)) {
+            EndState::Ended(garim_capture::How::ByItself)
+        } else if now.saturating_duration_since(self.asked_at) >= garim_capture::END_FINAL_BOUND {
+            EndState::NotEnded
+        } else {
+            EndState::Ending
         }
     }
 }
 
-impl LoopSource for HeldStop {
-    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
-        let mut started = self.0.start_loop(settings, false, None)?;
-        // The gate drops first, so the camera closes only once it opened.
-        started.camera = Box::new((StopGate(Arc::clone(&self.1)), started.camera));
-        Ok(started)
+/// A [`ReadingSource`] with no reader and no faces.
+fn no_reader_source() -> ReadingSource {
+    ReadingSource {
+        found: Found::NoFaces,
+        count: Arc::new(Mutex::new(ReaderCount::Known(0))),
+        camera: CameraSlot::default(),
+        driver: DriverSlot::default(),
+        clock: Arc::new(AtomicU64::new(0)),
+        keep_unknown: false,
+        reopens: None,
+        built: Arc::default(),
     }
+}
+
+/// A [`HeldEnd`] on a source with no reader, and the gate its endings wait
+/// for.
+fn held_end() -> (HeldEnd, std::sync::mpsc::Sender<()>) {
+    let (gate, held) = std::sync::mpsc::channel();
+    let source = HeldEnd(no_reader_source(), Arc::new(Mutex::new(held)));
+    (source, gate)
 }
 
 /// A shown app with no tray whose loop runs with no reader and was asked
 /// to stop when the window went to Settings; the stop is held in
 /// `Stopping` until the returned gate is sent on.
 fn stopping() -> (egui::Context, App, std::sync::mpsc::Sender<()>) {
-    let (gate, held) = std::sync::mpsc::channel();
-    let source = HeldStop(
-        ReadingSource {
-            found: Found::NoFaces,
-            count: Arc::new(Mutex::new(ReaderCount::Known(0))),
-            camera: CameraSlot::default(),
-            driver: DriverSlot::default(),
-            clock: Arc::new(AtomicU64::new(0)),
-            keep_unknown: false,
-            reopens: None,
-            built: Arc::default(),
-        },
-        Arc::new(Mutex::new(held)),
-    );
+    let (source, gate) = held_end();
+    stopping_on(spawn(Box::new(source), settings()), gate)
+}
+
+/// [`stopping`] on `keeper`, whose source is a [`HeldEnd`] that waits for
+/// `gate`.
+fn stopping_on(
+    keeper: Keeper,
+    gate: std::sync::mpsc::Sender<()>,
+) -> (egui::Context, App, std::sync::mpsc::Sender<()>) {
     let mut app = on_guard(App::new(
-        spawn(Box::new(source), settings()),
+        keeper,
         Strings::for_system(Locale::En, System::Macos),
         english_start(),
         recording(System::Macos).0,
@@ -37665,6 +37980,126 @@ fn a_stopping_loop_asks_for_the_camera_pace() {
         "the stop was held throughout"
     );
     gate.send(()).expect("sent");
+}
+
+/// [`stopping`] on a keeper whose clock only the test moves, the stop's
+/// camera's end awaited; the clock.
+fn stopping_on_a_clock() -> (egui::Context, App, std::sync::mpsc::Sender<()>, ClockAt) {
+    let clock = ClockAt(Arc::new(Mutex::new(rig_now())));
+    let read = clock.clone();
+    let timing = Timing {
+        now: Arc::new(move || read.now()),
+        pass_lease: RIG_LEASE,
+        ..Timing::default()
+    };
+    let (source, gate) = held_end();
+    let camera = crate::keeper::CameraChoice::Automatic;
+    let keeper = Keeper::spawn_with(Box::new(source), settings(), camera, timing)
+        .expect("the keeper starts");
+    let (ctx, app, gate) = stopping_on(keeper, gate);
+    let end = app.keeper.view().camera_end;
+    assert_eq!(end, crate::keeper::CameraEnd::Awaited, "premise");
+    (ctx, app, gate, clock)
+}
+
+/// [`stopping_on_a_clock`] with the clock moved to the backend's bound for
+/// the camera's end and a turn of the keeper's that polled the ending past
+/// it: the end is overdue and the phase still `Stopping`.
+fn overdue_stop() -> (egui::Context, App, std::sync::mpsc::Sender<()>) {
+    let (ctx, app, gate, clock) = stopping_on_a_clock();
+    clock.set(clock.now() + garim_capture::END_FINAL_BOUND);
+    assert!(app.keeper.wait_for_turn(GUARD), "the keeper did not turn");
+    let view = app.keeper.view();
+    assert_eq!(
+        (view.phase, view.camera_end),
+        (
+            crate::keeper::Phase::Stopping,
+            crate::keeper::CameraEnd::Overdue
+        ),
+        "premise"
+    );
+    (ctx, app, gate)
+}
+
+/// A pin: the install's condition reads a loop while the camera's end is
+/// overdue (the phase is `Stopping`), so an install waits for it.
+#[test]
+fn an_install_waits_for_a_loop_whose_cameras_end_is_overdue() {
+    let (_ctx, app, gate) = overdue_stop();
+    assert!(!(app.install_seam.no_loop)(&app.keeper));
+    gate.send(()).expect("sent");
+}
+
+/// A pin: the restart's rule reads a loop alive while the camera's end is
+/// overdue, so the restart holds (and gives up at its own limit).
+#[test]
+fn a_restart_holds_while_the_cameras_end_is_overdue() {
+    let (_ctx, mut app, gate) = overdue_stop();
+    assert!(app.restart_facts(rig_now(), Some(true)).loop_alive);
+    gate.send(()).expect("sent");
+}
+
+/// A pin: a run started for a camera reader is busy while the camera's end
+/// is overdue, so it does not end as idle.
+#[test]
+fn a_camera_reader_run_is_busy_while_the_cameras_end_is_overdue() {
+    let (_ctx, mut app, gate) = overdue_stop();
+    app.hidden = true;
+    app.quitting = false;
+    assert!(app.camera_busy(&app.keeper.view()));
+    gate.send(()).expect("sent");
+}
+
+/// The interface thread warns once that the camera's end has not
+/// returned: not while it is only awaited, once at the first pass that
+/// reads it overdue, and not again while it stays so. The keeper's clock is
+/// the test's, so the bound is crossed without a real wait; a turn of the
+/// keeper's then polls the ending past it.
+#[test]
+fn the_overdue_end_is_logged_once() {
+    let (ctx, mut app, gate, clock) = stopping_on_a_clock();
+    let said = "the camera's end has not returned";
+    let count = |warnings: &[String]| warnings.iter().filter(|line| line.contains(said)).count();
+    let ((), awaited) = crate::test_log::warnings_during(|| {
+        logic(&ctx, &mut app, Some(true), false);
+    });
+    assert_eq!(count(&awaited), 0, "{awaited:?}");
+    clock.set(clock.now() + garim_capture::END_FINAL_BOUND);
+    assert!(app.keeper.wait_for_turn(GUARD), "the keeper did not turn");
+    let ((), overdue) = crate::test_log::warnings_during(|| {
+        for _ in 0..3 {
+            logic(&ctx, &mut app, Some(true), false);
+        }
+    });
+    assert_eq!(
+        app.keeper.view().camera_end,
+        crate::keeper::CameraEnd::Overdue,
+        "the stop was held throughout"
+    );
+    assert_eq!(count(&overdue), 1, "{overdue:?}");
+    gate.send(()).expect("sent");
+}
+
+/// A newly awaited end is always a new stop, so it clears the mark: a
+/// second overdue end is warned of even when no pass read no end awaited
+/// between the two.
+#[test]
+fn a_second_overdue_end_is_logged_even_without_a_pass_between() {
+    use crate::keeper::CameraEnd;
+    let (_ctx, mut app) = no_camera_app();
+    let said = "the camera's end has not returned";
+    let ((), warnings) = crate::test_log::warnings_during(|| {
+        for end in [
+            CameraEnd::Overdue,
+            CameraEnd::Overdue,
+            CameraEnd::Awaited,
+            CameraEnd::Overdue,
+        ] {
+            app.log_overdue_end(end);
+        }
+    });
+    let count = warnings.iter().filter(|line| line.contains(said)).count();
+    assert_eq!(count, 2, "{warnings:?}");
 }
 
 #[test]
@@ -40003,4 +40438,75 @@ fn a_waiting_shot_asks_for_its_next_frame() {
     seen.lock().expect("the list").clear();
     full(&ctx, &mut app, Some(true), false);
     assert!(asked(&seen, Duration::ZERO), "{:?}", list(&seen));
+}
+
+/// The restart lets the lock go to its successor: no record may reach the
+/// log file once it is released, and the file is written again only after
+/// a retake that took the lock back.
+#[test]
+fn the_restart_seam_empties_before_releasing_and_fills_after_a_retake() {
+    use std::io::Write as _;
+    use tracing_subscriber::fmt::MakeWriter as _;
+    let scratch = crate::instance::tests::Scratch::new("seam-log");
+    let dir = scratch.dir();
+    let logs = dir.join("logs");
+    let slot = crate::log_file::LogSlot::new(Some(logs.clone()), 0);
+    let held = crate::instance::acquire(Some(&dir), 1, &mut || {}).expect("the lock");
+    let marker = crate::platform::RestartMarker {
+        successor: false,
+        activate: false,
+        silent: false,
+        update_start: None,
+        camera: false,
+    };
+    let mut seam = RestartSeam::of(Rc::new(RefCell::new(held)), marker, slot.clone());
+    assert_eq!(slot.fill(), Ok(crate::log_file::Filled::Open));
+    let record = |text: &str| {
+        let written = slot.make_writer().write(text.as_bytes());
+        assert_eq!(written.ok(), Some(text.len()));
+    };
+    record("before\n");
+    assert!((seam.release)());
+    record("released\n");
+    let other = crate::instance::acquire(Some(&dir), 1, &mut || {}).expect("a free lock");
+    assert_eq!((seam.retake)(), Retake::Held);
+    record("held-by-another\n");
+    drop(other);
+    assert_eq!((seam.retake)(), Retake::Taken);
+    record("retaken\n");
+    let text = std::fs::read_to_string(logs.join("garim.log")).expect("the log file");
+    assert_eq!(
+        text.as_bytes(),
+        [slot.header(), b"before\nretaken\n"].concat()
+    );
+}
+
+/// A release that cannot borrow the lock lets nothing go, so the process
+/// still owns the log file and keeps writing it.
+#[test]
+fn a_release_that_cannot_borrow_the_lock_leaves_the_log_filled() {
+    use std::io::Write as _;
+    use tracing_subscriber::fmt::MakeWriter as _;
+    let scratch = crate::instance::tests::Scratch::new("seam-log-borrowed");
+    let dir = scratch.dir();
+    let logs = dir.join("logs");
+    let slot = crate::log_file::LogSlot::new(Some(logs.clone()), 0);
+    let held = crate::instance::acquire(Some(&dir), 1, &mut || {}).expect("the lock");
+    let marker = crate::platform::RestartMarker {
+        successor: false,
+        activate: false,
+        silent: false,
+        update_start: None,
+        camera: false,
+    };
+    let lock = Rc::new(RefCell::new(held));
+    let mut seam = RestartSeam::of(Rc::clone(&lock), marker, slot.clone());
+    assert_eq!(slot.fill(), Ok(crate::log_file::Filled::Open));
+    let borrowed = lock.borrow_mut();
+    assert!(!(seam.release)());
+    drop(borrowed);
+    let written = slot.make_writer().write(b"after\n");
+    assert_eq!(written.ok(), Some(6));
+    let text = std::fs::read_to_string(logs.join("garim.log")).expect("the log file");
+    assert!(text.contains("after\n"), "{text}");
 }

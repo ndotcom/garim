@@ -174,8 +174,10 @@ impl Lost {
         self.current.load(SeqCst)
     }
 
-    /// Makes the next session current; the owner thread calls it only
-    /// under the publisher's lock (`Shared::advance`).
+    /// Makes the next session current; each caller holds the lock that
+    /// excludes the other writers of its value: the owner thread the
+    /// publisher's lock (`Shared::advance`), the capture process's host its
+    /// own lock (the process policy's `acted`).
     pub(crate) fn advance(&self) {
         self.current.fetch_add(1, SeqCst);
     }
@@ -211,6 +213,7 @@ lost_codes! {
     Timeout = 5,
     Other = 6,
     NoCamera = 7,
+    ProcessNotStarted = 8,
 }
 
 /// One session's cells: made fresh by the owner thread for each reader it
@@ -803,7 +806,7 @@ enum Published {
 
 /// How often the timeout hook may ask whether the device is still listed,
 /// across all receivers (as the macOS backend's hook limits its query).
-const ASK_INTERVAL_MS: u64 = 1000;
+pub(crate) const ASK_INTERVAL_MS: u64 = 1000;
 
 /// The timeout hook's answer for a silent receiver: `NotFound` once the
 /// owner thread found the device no longer listed, the kind stored for the

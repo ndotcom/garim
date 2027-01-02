@@ -62,6 +62,10 @@ about-update-failed = No se pudo comprobar
 about-update-cannot-read = Esta versión de Garim es demasiado antigua para leer los datos de la actualización. Consulte la página de versiones.
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-releases = Versiones
+# draft (ADR-0032): not yet confirmed by the maintainer
+about-log-folder-sentence = Garim guarda un registro de lo que hace, con la hora de cada acción y sin imágenes. Si informa de un problema, los archivos de esta carpeta serán de ayuda.
+# draft (ADR-0032): not yet confirmed by the maintainer
+about-log-folder-open = Abrir carpeta de registros
 
 # The install of a newer version (ADR-0029): one line at a time in the
 # result line's place, and the button under it. Each line names the version
@@ -180,7 +184,7 @@ licences-onnx-runtime = ONNX Runtime
 # draft (licences screen): not yet confirmed by the maintainer
 licences-onnx-runtime-licence = MIT, con los avisos de las partes que incluye
 # A name.
-licences-pretendard = Pretendard
+licences-pretendard = Pretendard JP
 # A name.
 licences-noto-emoji = Noto Emoji
 # A name.

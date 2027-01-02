@@ -496,11 +496,12 @@ fn the_neutral_module_hands_out_no_writable_view() -> Result<(), Box<dyn std::er
 
 /// Test- or development-only features, by the crate that defines them. CI's
 /// tree check in `.github/workflows/ci.yml` loops over the same list.
-const TEST_ONLY_FEATURES: [(&str, &str); 6] = [
+const TEST_ONLY_FEATURES: [(&str, &str); 7] = [
     ("garim-core", "test-support"),
     ("garim-vcam", "fake"),
     ("garim-capture", "fake"),
     ("garim-capture", "dev-hide-modes"),
+    ("garim-capture", "helper"),
     ("garim-vision", "test-hooks"),
     ("garim-render", "test-hooks"),
 ];
@@ -2146,6 +2147,437 @@ fn the_image_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
         &passing,
         &failing,
     );
+    Ok(())
+}
+
+/// The script of the `shellcheck` job's step `the usage descriptions are
+/// readable`: the usage description's reader on `macos.ftl` of every
+/// language `languages.sh` gives the bundle, then on the extension's
+/// English file. The step and its job set no `shell:`, so on Linux it runs
+/// as `bash -e {0}`, without `pipefail` (GitHub's table of shells); the
+/// reasoning below holds only under that shell. The assignment stands
+/// alone on its line so that a lister that fails ends the step (bash: an
+/// assignment's status is its command substitution's); a `for` over the
+/// substitution would run zero times and pass. The `while read` over a
+/// here-string is how `bundle-host.sh` reads the same list: no word
+/// splitting and no pipe.
+const USAGE_CHECK_SCRIPT: [&str; 6] = [
+    "tags=$(platform/macos/scripts/languages.sh i18n)",
+    "while IFS= read -r language; do",
+    r#"platform/macos/scripts/usage-string.sh "i18n/$language/macos.ftl" > /dev/null"#,
+    r#"echo "i18n/$language/macos.ftl: accepted""#,
+    r#"done <<<"$tags""#,
+    "platform/macos/scripts/usage-string.sh --message extension-usage-description i18n/en/macos-extension.ftl > /dev/null",
+];
+
+/// What is wrong with the usage description check in `workflow`: not
+/// exactly one such step in the job `shellcheck`, its script not
+/// [`USAGE_CHECK_SCRIPT`], or a `shell:` on the step or a `defaults:` on
+/// the job or the workflow (each would change the shell the script runs
+/// under).
+fn usage_check_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, "shellcheck") else {
+        return vec!["no job has the key `shellcheck`".to_owned()];
+    };
+    let mut problems = Vec::new();
+    if top_block(&lines, "defaults:").is_some() {
+        problems.push("the workflow has `defaults:`".to_owned());
+    }
+    if keys_at(job, at + 2)
+        .iter()
+        .any(|k| k.starts_with("defaults:"))
+    {
+        problems.push("the job `shellcheck` has `defaults:`".to_owned());
+    }
+    let steps = job_steps(job, at);
+    let found: Vec<&&[&str]> = steps
+        .iter()
+        .filter(|s| step_code(s)[0] == "- name: the usage descriptions are readable")
+        .collect();
+    let [step] = found[..] else {
+        problems.push(format!(
+            "{} steps are named `the usage descriptions are readable`, not one",
+            found.len()
+        ));
+        return problems;
+    };
+    if step_keys(step).iter().any(|k| k.starts_with("shell:")) {
+        problems.push("the usage description step has `shell:`".to_owned());
+    }
+    let script = run_script(step);
+    if script != USAGE_CHECK_SCRIPT {
+        problems.push(format!(
+            "the usage description step's script is {script:?}, not {USAGE_CHECK_SCRIPT:?}"
+        ));
+    }
+    problems
+}
+
+/// CI reads the camera prompt's text of every language directory the
+/// bundle ships, from the list `languages.sh` derives, not from a hand
+/// list.
+#[test]
+fn the_usage_description_check_reads_every_bundled_language()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?.join("\n");
+    let problems = usage_check_problems(&ci);
+    assert!(problems.is_empty(), "{problems:#?}");
+    Ok(())
+}
+
+/// `lines` with `new` inserted at the one line equal to `anchor` (before
+/// it, or after it with `after`); an error unless exactly one line is.
+fn with_inserted(
+    lines: &[String],
+    anchor: &str,
+    after: bool,
+    new: &[&str],
+) -> Result<String, String> {
+    let found: Vec<usize> = (0..lines.len()).filter(|&i| lines[i] == anchor).collect();
+    let [at] = found[..] else {
+        return Err(format!("{} lines are `{anchor}`, not one", found.len()));
+    };
+    let at = at + usize::from(after);
+    let mut out = lines[..at].to_vec();
+    out.extend(new.iter().map(|l| (*l).to_owned()));
+    out.extend_from_slice(&lines[at..]);
+    Ok(out.join("\n"))
+}
+
+/// A `shell:` set for the usage description step by the workflow, by its
+/// job or by the step itself is each reported, as one problem that names
+/// where it is: under another shell the step's reasoning does not hold.
+#[test]
+fn the_usage_description_check_refuses_another_shell() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?;
+    let cases = [
+        (
+            with_inserted(
+                &ci,
+                "jobs:",
+                false,
+                &["defaults:", "  run:", "    shell: bash {0}"],
+            )?,
+            "the workflow has `defaults:`",
+        ),
+        (
+            with_inserted(
+                &ci,
+                "  shellcheck:",
+                true,
+                &["    defaults:", "      run:", "        shell: bash {0}"],
+            )?,
+            "the job `shellcheck` has `defaults:`",
+        ),
+        (
+            with_inserted(
+                &ci,
+                "      - name: the usage descriptions are readable",
+                true,
+                &["        shell: bash {0}"],
+            )?,
+            "the usage description step has `shell:`",
+        ),
+    ];
+    for (text, wanted) in cases {
+        assert_eq!(usage_check_problems(&text), [wanted]);
+    }
+    Ok(())
+}
+
+/// The script of the `test` job's macOS step `a hardened process leaves no
+/// crash report` (ADR-0018's amendment), as [`run_script`] returns it. Two
+/// copies of garim-app's lib test binary run the case with `harden`'s
+/// signal step (status 70 and its line, no report) and the control without
+/// it (death by signal, and a report); a report is named by its
+/// executable's file name, so each copy's name says which run made it. The
+/// measured case runs first, so the wait for the control's report (kitty's
+/// CI's wait for a killed process: 2 s, then each second up to 90, then 1
+/// more) also covers a report the measured case could have left.
+const CRASH_REPORT_CHECK_SCRIPT: [&str; 32] = [
+    "set -euo pipefail",
+    "t=$(mktemp -d)",
+    r#"cargo test --locked -p garim-app --lib --all-features --no-run --message-format=json > "$t/build.json""#,
+    r#"python3 -I -c 'import json, sys; [print(m["executable"]) for m in map(json.loads, open(sys.argv[1])) if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "garim_app" and m["profile"]["test"] and m.get("executable")]' "$t/build.json" > "$t/binaries""#,
+    r#"if [ "$(wc -l < "$t/binaries" | tr -d ' ')" != 1 ]; then"#,
+    r#"echo "::error::expected one lib test binary of garim-app"; cat "$t/binaries"; exit 1"#,
+    "fi",
+    r#"bin=$(cat "$t/binaries")"#,
+    r#"if [ ! -x "$bin" ]; then echo "::error::not an executable: '$bin'"; exit 1; fi"#,
+    r#"cp "$bin" "$t/garim-harden-measured""#,
+    r#"cp "$bin" "$t/garim-harden-control""#,
+    r#"reports() { find "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports -name "$1-*.ips" 2>/dev/null || true; }"#,
+    r#"run() { status=0; GARIM_FATAL_SIGNAL_CASE=$2 "$t/$1" --exact harden::tests::fatal_signals::fatal_signal_case --nocapture --test-threads=1 2>"$t/$1.err" || status=$?; }"#,
+    "run garim-harden-measured overflow",
+    r#"if [ "$status" -ne 70 ] || ! grep -q 'garim: fatal signal, exiting without a crash report' "$t/garim-harden-measured.err"; then"#,
+    r#"echo "::error::the hardened case ended with status $status, not 70 with its line"; cat "$t/garim-harden-measured.err"; exit 1"#,
+    "fi",
+    "run garim-harden-control control-overflow",
+    r#"if [ "$status" -le 128 ] || ! grep -q 'has overflowed its stack' "$t/garim-harden-control.err"; then"#,
+    r#"echo "::error::the control ended with status $status, not by a signal after its overflow"; cat "$t/garim-harden-control.err"; exit 1"#,
+    "fi",
+    r#"echo "the control died by signal $((status - 128))""#,
+    "sleep 2",
+    r#"for _ in $(seq 90); do [ -n "$(reports garim-harden-control)" ] && break; sleep 1; done"#,
+    r#"if [ -z "$(reports garim-harden-control)" ]; then"#,
+    r#"echo "::error::the control left no crash report: this check can no longer see them"; exit 1"#,
+    "fi",
+    "sleep 1",
+    "reports garim-harden-control",
+    r#"if [ -n "$(reports garim-harden-measured)" ]; then"#,
+    r#"echo "::error::the hardened case left a crash report"; reports garim-harden-measured; exit 1"#,
+    "fi",
+];
+
+/// The crash report step's name.
+const CRASH_REPORT_STEP: &str = "a hardened process leaves no crash report";
+
+/// `keys` sorted, so that two steps' keys compare as sets ([`step_keys`]
+/// puts the `- ` line's key last).
+fn sorted<'a>(keys: &[&'a str]) -> Vec<&'a str> {
+    let mut keys = keys.to_vec();
+    keys.sort_unstable();
+    keys
+}
+
+/// What is wrong with the crash report step in `workflow`: not exactly one
+/// such step in the job `test`, its script not
+/// [`CRASH_REPORT_CHECK_SCRIPT`], keys other than exactly its name, `if:`,
+/// `shell:` and `run:` (so no `continue-on-error:`, `timeout-minutes:` or
+/// `env:`), or not standing after the step `- id: nextest`, whose outcome
+/// its `if:` reads.
+fn crash_report_check_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, "test") else {
+        return vec!["no job has the key `test`".to_owned()];
+    };
+    let steps = job_steps(job, at);
+    let named = format!("- name: {CRASH_REPORT_STEP}");
+    let found: Vec<usize> = (0..steps.len())
+        .filter(|&i| step_code(steps[i])[0] == named)
+        .collect();
+    let [index] = found[..] else {
+        return vec![format!(
+            "{} steps are named `{CRASH_REPORT_STEP}`, not one",
+            found.len()
+        )];
+    };
+    let step = steps[index];
+    let mut problems = Vec::new();
+    let wanted = sorted(&[
+        named.strip_prefix("- ").unwrap_or_default(),
+        "if: ${{ !cancelled() && runner.os == 'macOS' && steps.nextest.outcome == 'success' }}",
+        "shell: bash",
+        "run: |",
+    ]);
+    let keys = sorted(&step_keys(step));
+    if keys != wanted {
+        problems.push(format!(
+            "the crash report step's keys are not the agreed ones: {keys:?}, not {wanted:?}"
+        ));
+    }
+    let script = run_script(step);
+    if script != CRASH_REPORT_CHECK_SCRIPT {
+        problems.push(format!(
+            "the crash report step's script is not CRASH_REPORT_CHECK_SCRIPT: {script:#?}"
+        ));
+    }
+    match steps
+        .iter()
+        .position(|s| step_code(s)[0] == "- id: nextest")
+    {
+        Some(nextest) if nextest < index => {}
+        Some(_) => problems
+            .push("the crash report step does not stand after the step `- id: nextest`".to_owned()),
+        None => problems.push("no step of the job `test` begins `- id: nextest`".to_owned()),
+    }
+    problems
+}
+
+/// Whether `problems` is exactly one problem per `wanted`, each beginning
+/// with its `wanted` text, in that order.
+fn problems_begin_with(problems: &[String], wanted: &[&str]) -> bool {
+    problems.len() == wanted.len() && problems.iter().zip(wanted).all(|(p, w)| p.starts_with(w))
+}
+
+/// On macOS CI shows that a process with `harden`'s signal step leaves no
+/// crash report beside a control that leaves one (ADR-0018's amendment),
+/// with the agreed script and nothing that lets the step fail unseen.
+#[test]
+fn the_crash_report_check_is_the_agreed_script() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?.join("\n");
+    let problems = crash_report_check_problems(&ci);
+    assert!(problems.is_empty(), "{problems:#?}");
+    Ok(())
+}
+
+/// The crash report step with its two runs in the other order, with
+/// `continue-on-error: true`, or moved before the nextest step is each
+/// refused with its own problem.
+#[test]
+fn the_crash_report_check_refuses_a_changed_step() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?;
+    let measured = "          run garim-harden-measured overflow";
+    let control = "          run garim-harden-control control-overflow";
+    let swapped: Vec<String> = ci
+        .iter()
+        .map(|l| match l.as_str() {
+            l if l == measured => control.to_owned(),
+            l if l == control => measured.to_owned(),
+            l => l.to_owned(),
+        })
+        .collect();
+    let named = format!("      - name: {CRASH_REPORT_STEP}");
+    let start = ci
+        .iter()
+        .position(|l| *l == named)
+        .ok_or("no crash report step")?;
+    let end = (start + 1..ci.len())
+        .find(|&i| !ci[i].trim().is_empty() && indent(&ci[i]) <= 6)
+        .ok_or("the crash report step does not end")?;
+    let rest: Vec<String> = [&ci[..start], &ci[end..]].concat();
+    let step: Vec<&str> = ci[start..end].iter().map(String::as_str).collect();
+    let cases = [
+        (
+            swapped.join("\n"),
+            "the crash report step's script is not CRASH_REPORT_CHECK_SCRIPT",
+        ),
+        (
+            with_inserted(&ci, &named, true, &["        continue-on-error: true"])?,
+            "the crash report step's keys are not the agreed ones",
+        ),
+        (
+            with_inserted(&rest, "      - id: nextest", false, &step)?,
+            "the crash report step does not stand after the step `- id: nextest`",
+        ),
+    ];
+    for (text, wanted) in cases {
+        let problems = crash_report_check_problems(&text);
+        assert!(problems_begin_with(&problems, &[wanted]), "{problems:#?}");
+    }
+    Ok(())
+}
+
+/// The release harden tests' one line: nextest gives each test its own
+/// process, which the macOS fatal-signal handler tests need.
+const RELEASE_HARDEN_LINE: &str =
+    "cargo nextest run --locked --release -p garim-app --lib -E 'test(harden)'";
+
+/// The line it replaced, which runs every harden test in one process.
+const RELEASE_HARDEN_OLD_LINE: &str = "cargo test --locked --release -p garim-app --lib harden";
+
+/// What is wrong with the release harden tests in `workflow`: not exactly
+/// one step of the job `test` whose script holds `--release -p garim-app`,
+/// its script not [`RELEASE_HARDEN_LINE`], keys other than exactly the
+/// Linux-x86-and-macOS `if:` and the `run:`, or any step of any job still
+/// running [`RELEASE_HARDEN_OLD_LINE`].
+fn release_harden_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, "test") else {
+        return vec!["no job has the key `test`".to_owned()];
+    };
+    let mut problems = Vec::new();
+    let steps = job_steps(job, at);
+    let found: Vec<&&[&str]> = steps
+        .iter()
+        .filter(|s| {
+            run_script(s)
+                .iter()
+                .any(|l| l.contains("--release -p garim-app"))
+        })
+        .collect();
+    if let [step] = found[..] {
+        let script = run_script(step);
+        if script != [RELEASE_HARDEN_LINE] {
+            problems.push(format!(
+                "the release harden step's script is not RELEASE_HARDEN_LINE: {script:?}"
+            ));
+        }
+        let run = format!("run: {RELEASE_HARDEN_LINE}");
+        let wanted = sorted(&[
+            "if: matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-26'",
+            run.as_str(),
+        ]);
+        let keys = sorted(&step_keys(step));
+        if keys != wanted {
+            problems.push(format!(
+                "the release harden step's keys are not the agreed ones: {keys:?}, not {wanted:?}"
+            ));
+        }
+    } else {
+        problems.push(format!(
+            "{} steps of the job `test` run `--release -p garim-app`, not one",
+            found.len()
+        ));
+    }
+    let old = workflow_jobs(&lines).into_iter().any(|(at, job)| {
+        job_steps(job, at).iter().any(|s| {
+            run_script(s)
+                .iter()
+                .any(|l| l.contains(RELEASE_HARDEN_OLD_LINE))
+        })
+    });
+    if old {
+        problems.push(format!("a step still runs `{RELEASE_HARDEN_OLD_LINE}`"));
+    }
+    problems
+}
+
+/// CI runs `harden`'s tests in the release profile, the only one that
+/// installs its macOS fatal-signal handlers and makes a Linux process not
+/// dumpable (ADR-0018), on Linux x86 and on macOS, under nextest.
+#[test]
+fn the_release_harden_tests_run_under_nextest_on_linux_and_macos()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?.join("\n");
+    let problems = release_harden_problems(&ci);
+    assert!(problems.is_empty(), "{problems:#?}");
+    Ok(())
+}
+
+/// The release harden step run by `cargo test` (one process for all the
+/// tests) or with `continue-on-error: true` is refused with its problems.
+#[test]
+fn the_release_harden_check_refuses_a_changed_step() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = repo_lines(".github/workflows/ci.yml")?;
+    let run = format!("        run: {RELEASE_HARDEN_LINE}");
+    let old: Vec<String> = ci
+        .iter()
+        .map(|l| {
+            if *l == run {
+                format!("        run: {RELEASE_HARDEN_OLD_LINE}")
+            } else {
+                l.clone()
+            }
+        })
+        .collect();
+    let cases: [(String, &[&str]); 2] = [
+        (
+            old.join("\n"),
+            &[
+                "the release harden step's script is not RELEASE_HARDEN_LINE",
+                "the release harden step's keys are not the agreed ones",
+                "a step still runs",
+            ],
+        ),
+        (
+            with_inserted(
+                &ci,
+                "      - if: matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-26'",
+                true,
+                &["        continue-on-error: true"],
+            )?,
+            &["the release harden step's keys are not the agreed ones"],
+        ),
+    ];
+    for (text, wanted) in cases {
+        let problems = release_harden_problems(&text);
+        assert!(problems_begin_with(&problems, wanted), "{problems:#?}");
+    }
     Ok(())
 }
 
@@ -11871,5 +12303,429 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
         "garim-core/src/policy.rs: use crate::signal::{Covering, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};",
     ];
     assert_eq!(imports, expected_imports, "{imports:?}");
+    Ok(())
+}
+
+/// The configuration that runs the CoreML test binary's tests one at a time,
+/// as `.config/nextest.toml` ends with it.
+const SERIAL_GROUP_CONFIGURATION: &str = "\
+# Tests that must not run at the same time as each other. nextest starts
+# every test as its own process; a group's `max-threads = 1` runs its tests
+# one at a time.
+[test-groups]
+# Processes that predict through CoreML share Metal's shader cache, one
+# directory per user for executables without a bundle. One of these tests
+# crashed in that cache's code during a whole run (SIGBUS in
+# MTLCompilerFSCache, 2026-12-29); the likely cause is two such processes
+# on the cache at once.
+coreml = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary_id(garim-vision::coreml_session)'
+test-group = 'coreml'
+";
+
+/// The group's one line, and the override's two, as [`nextest_lines`] gives
+/// them.
+const COREML_GROUP_LINE: &str = "coreml={max-threads=1}";
+const COREML_FILTER_LINE: &str = "filter='binary_id(garim-vision::coreml_session)'";
+const COREML_TEST_GROUP_LINE: &str = "test-group='coreml'";
+
+/// The lines of a nextest configuration that carry something: trimmed
+/// (which also drops a `\r`), without empty and `#` comment lines, and with
+/// every space and tab removed. Text only: a comment after a value stays
+/// part of its line, and a value split over lines is not joined.
+fn nextest_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.replace([' ', '\t'], ""))
+        .collect()
+}
+
+/// The lines of the table whose header is at `at`, up to the next header
+/// (a line starting `[`) or the end.
+fn table_lines(lines: &[String], at: usize) -> Vec<String> {
+    lines[at + 1..]
+        .iter()
+        .take_while(|line| !line.starts_with('['))
+        .cloned()
+        .collect()
+}
+
+/// What keeps the CoreML test binary's tests from running one at a time
+/// under `text`, a whole `.config/nextest.toml`; empty when nothing does.
+/// The rule is about the whole file, so that nothing can stand before or
+/// beside the override: one `[test-groups]` table holding exactly
+/// `coreml = { max-threads = 1 }`; one override table in any profile, and
+/// it is `[[profile.default.overrides]]` holding exactly the filter of the
+/// binary and its group (so no `platform`, retries or timeouts there, and
+/// no second override); no inline `overrides = [...]`; and `test-group` on
+/// no other line. One spelling is accepted (single quotes, as written).
+/// Text matching after [`nextest_lines`]: TOML that means the same in
+/// another layout is rejected, which errs on the safe side. A key written
+/// with a Unicode escape (deliberate obfuscation) is not seen.
+fn serial_group_faults(text: &str) -> Vec<String> {
+    let lines = nextest_lines(text);
+    let mut faults = Vec::new();
+    let headers = |wanted: fn(&str) -> bool| -> Vec<usize> {
+        (0..lines.len()).filter(|&at| wanted(&lines[at])).collect()
+    };
+    match headers(|line| line == "[test-groups]").as_slice() {
+        [at] if table_lines(&lines, *at) == [COREML_GROUP_LINE] => {}
+        [_] => faults.push(format!(
+            "the [test-groups] table must hold exactly the line `{COREML_GROUP_LINE}`"
+        )),
+        _ => faults.push(format!(
+            "expected exactly one `[test-groups]` table holding `{COREML_GROUP_LINE}`"
+        )),
+    }
+    let overrides = headers(|line| line.starts_with('[') && line.contains("overrides"));
+    match overrides.as_slice() {
+        [at] if lines[*at] == "[[profile.default.overrides]]" => {
+            let mut table = table_lines(&lines, *at);
+            table.sort();
+            if table != [COREML_FILTER_LINE, COREML_TEST_GROUP_LINE] {
+                faults.push(format!(
+                    "the override must hold exactly `{COREML_FILTER_LINE}` and \
+                     `{COREML_TEST_GROUP_LINE}`, found {table:?}"
+                ));
+            }
+        }
+        _ => faults.push(format!(
+            "expected exactly one override table, `[[profile.default.overrides]]`, \
+             found {:?}",
+            overrides.iter().map(|&at| &lines[at]).collect::<Vec<_>>()
+        )),
+    }
+    for line in lines.iter().filter(|line| line.starts_with("overrides=")) {
+        faults.push(format!("an inline override list: `{line}`"));
+    }
+    let mut groups: Vec<&str> = lines
+        .iter()
+        .filter(|line| line.contains("test-group"))
+        .map(String::as_str)
+        .collect();
+    groups.sort_unstable();
+    if groups != ["[test-groups]", COREML_TEST_GROUP_LINE] {
+        faults.push(format!(
+            "`test-group` must appear only on `[test-groups]` and \
+             `{COREML_TEST_GROUP_LINE}`, found {groups:?}"
+        ));
+    }
+    faults
+}
+
+#[test]
+fn the_serial_group_check_rejects_a_loosened_configuration() {
+    let correct = SERIAL_GROUP_CONFIGURATION;
+    assert_eq!(serial_group_faults(correct), Vec::<String>::new());
+    let crlf = correct.replace('\n', "\r\n");
+    assert_eq!(serial_group_faults(&crlf), Vec::<String>::new());
+    let edited = |from: &str, to: &str| {
+        assert!(correct.contains(from), "{from}");
+        correct.replace(from, to)
+    };
+    let loosened = [
+        edited("max-threads = 1", "max-threads = 2"),
+        edited("filter = 'binary_id(", "filter = 'not binary_id("),
+        edited("coreml_session)'", "coreml_session) & test(x)'"),
+        edited("[[profile.default.overrides]]", "[[profile.ci.overrides]]"),
+        format!("{correct}\n[[profile.ci.overrides]]\nfilter = 'all()'\ntest-group = '@global'\n"),
+        edited(
+            "[[profile.default.overrides]]",
+            "[[profile.default.overrides]]\nfilter = 'package(garim-vision)'\n\
+             test-group = 'other'\n\n[[profile.default.overrides]]",
+        ),
+        edited(
+            "test-group = 'coreml'",
+            "test-group = 'coreml'\nplatform = 'cfg(target_os = \"linux\")'",
+        ),
+        edited("[test-groups]\n", "").replace("coreml = { max-threads = 1 }\n", ""),
+        correct.replace('\'', "\""),
+        format!("{correct}\n[profile.ci]\noverrides = [{{ filter = 'all()', retries = 2 }}]\n"),
+        // Caught only by the `test-group` rule: a quoted key over lines.
+        format!(
+            "{correct}\n[profile.ci]\n\"overrides\" = [\n  \
+             {{ filter = 'all()', test-group = '@global' }},\n]\n"
+        ),
+    ];
+    for text in loosened {
+        assert!(!serial_group_faults(&text).is_empty(), "accepted:\n{text}");
+    }
+}
+
+/// The CoreML test binary's tests run one at a time: processes that predict
+/// through CoreML share Metal's shader cache; one of these tests crashed in
+/// that cache's code during a whole run, the likely cause being two such
+/// processes on the cache at once. The file ends with
+/// [`SERIAL_GROUP_CONFIGURATION`], so the self-test's fixture cannot drift
+/// from it. Not covered: `cargo test`, which runs a binary's tests as
+/// threads of one process (the likely cause is across processes).
+#[test]
+fn the_coreml_test_binary_runs_one_test_at_a_time() -> Result<(), Box<dyn std::error::Error>> {
+    // `source` resolves from `crates/garim-core/src`.
+    let configuration = source("../../../.config/nextest.toml")?.replace('\r', "");
+    assert!(
+        format!("{configuration}\n").ends_with(SERIAL_GROUP_CONFIGURATION),
+        ".config/nextest.toml must end with SERIAL_GROUP_CONFIGURATION, comments included"
+    );
+    let faults = serial_group_faults(&configuration);
+    assert!(
+        faults.is_empty(),
+        ".config/nextest.toml must end with the `coreml` test group and its one \
+         override exactly as this test writes them. This check refuses on purpose \
+         a second test group, any other override (for retries or timeouts too), a \
+         `platform` key and double quotes; if one is wanted, change this test \
+         knowingly. Faults: {faults:#?}"
+    );
+    Ok(())
+}
+
+/// Whether a Rust file's `text` reaches CoreML: outside `//` comment lines
+/// it names `CoreMl` (bare, so a variant imported and used alone counts)
+/// or calls `multiclass_preparation(` (a `use` list naming it without the
+/// parenthesis does not count). Text matching: a test that drives the
+/// product's segmenter source with a real multiclass file reaches CoreML
+/// through product code and names neither (none does today; the example
+/// `fake_video` pins the landscape model).
+fn reaches_coreml(text: &str) -> bool {
+    let code = without_comment_lines(text);
+    code.contains(COREML_WORD) || code.contains(PREPARATION_CALL)
+}
+
+// The two needles of `reaches_coreml`, built so that this file, which the
+// walk of `a_file_that_reaches_coreml_is_in_the_serial_group_or_listed`
+// reads too, does not name them outside comments.
+const COREML_WORD: &str = concat!("Core", "Ml");
+const PREPARATION_CALL: &str = concat!("multiclass_preparation", "(");
+
+/// `text`'s lines outside `//` comment lines, trimmed (which drops a `\r`).
+fn trimmed_code_lines(text: &str) -> Vec<String> {
+    without_comment_lines(text)
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+/// The indices of the `lines` that contain `needle`.
+fn lines_with(lines: &[String], needle: &str) -> Vec<usize> {
+    (0..lines.len())
+        .filter(|&at| lines[at].contains(needle))
+        .collect()
+}
+
+/// The lines among `lines` that call `name` as a free function: `name(`
+/// with no identifier character before it, so `real_replay(` is not a call
+/// of `replay`. A turbofish call (`name::<T>(`) is not seen.
+fn calls_of(lines: &[String], name: &str) -> Vec<String> {
+    let call = format!("{name}(");
+    lines
+        .iter()
+        .filter(|line| {
+            line.match_indices(&call).any(|(at, _)| {
+                line[..at]
+                    .chars()
+                    .last()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The CoreML test binary itself: nothing to check here, since test A
+/// (`the_coreml_test_binary_runs_one_test_at_a_time`) puts its tests in the
+/// serial group.
+fn in_the_serial_group(_text: &str) -> Vec<String> {
+    Vec::new()
+}
+
+/// Why `pipeline_segmenter.rs` may reach CoreML outside the serial group,
+/// asserted on its text: its one preparation is given a file that is not
+/// the model (`b"not the bundled multiclass model"`, held by `damaged`),
+/// and the product's build ends at the model's hash check (`segment.rs`,
+/// `verified_model`) before any session is made. Text matching: it ties
+/// the bytes to the source by names and nearness, not by meaning.
+fn pipeline_segmenter_faults(text: &str) -> Vec<String> {
+    let lines = trimmed_code_lines(text);
+    let mut faults = Vec::new();
+    if !lines_with(&lines, COREML_WORD).is_empty() {
+        faults.push(format!("names `{COREML_WORD}`"));
+    }
+    let calls = lines_with(&lines, PREPARATION_CALL);
+    let [call] = calls.as_slice() else {
+        return vec![format!(
+            "expected one `{PREPARATION_CALL}`, found {calls:?}"
+        )];
+    };
+    match lines_with(&lines, "MulticlassSource {").as_slice() {
+        [at] if lines
+            .get(at + 1)
+            .is_some_and(|next| next == "model: damaged.0.clone(),") => {}
+        found => faults.push(format!(
+            "expected one `MulticlassSource {{` followed by `model: damaged.0.clone(),`, \
+             found at {found:?}"
+        )),
+    }
+    let bytes = lines
+        .iter()
+        .position(|line| line == "b\"not the bundled multiclass model\",");
+    match (lines_with(&lines, "let damaged = ").as_slice(), bytes) {
+        ([held], Some(bytes)) if *held < bytes && bytes - *held <= 5 => {}
+        found => faults.push(format!(
+            "expected one `let damaged = ` within five lines above the bytes \
+             `b\"not the bundled multiclass model\",`, found {found:?}"
+        )),
+    }
+    if !lines[call + 1..]
+        .iter()
+        .any(|line| line == "Some(multiclass),")
+    {
+        faults.push("no `Some(multiclass),` after the preparation's call".to_owned());
+    }
+    faults
+}
+
+/// Why `replay_measure` may reach CoreML outside the serial group, asserted
+/// on its text: its one preparation is built before `mod tests {`, and its
+/// tests build a replay (with its preparation) but never run it: after that
+/// line no call of `replay_with` (which runs a replay's preparation), of
+/// `replay` or of `measure` (the way to it from `run`), and `.preparation`
+/// read only as `.preparations` or `.preparation.is_some()`. Not asserted:
+/// calls of `run(`, which its tests make with arguments the parser refuses
+/// and for another function of that name. Not covered: the built tool run by
+/// a person or a session while tests run shares Metal's cache with them.
+fn replay_measure_faults(text: &str) -> Vec<String> {
+    let lines = trimmed_code_lines(text);
+    let mut faults = Vec::new();
+    if !lines_with(&lines, COREML_WORD).is_empty() {
+        faults.push(format!("names `{COREML_WORD}`"));
+    }
+    let calls = lines_with(&lines, PREPARATION_CALL);
+    let tests = lines_with(&lines, "mod tests {");
+    let ([call], [tests]) = (calls.as_slice(), tests.as_slice()) else {
+        return vec![format!(
+            "expected one `{PREPARATION_CALL}` and one `mod tests {{`, \
+             found {calls:?} and {tests:?}"
+        )];
+    };
+    if call > tests {
+        faults.push(format!("`{PREPARATION_CALL}` stands inside `mod tests {{`"));
+    }
+    let in_tests = &lines[*tests..];
+    for name in ["replay_with", "replay", "measure"] {
+        for line in calls_of(in_tests, name) {
+            faults.push(format!("a test calls `{name}`: `{line}`"));
+        }
+    }
+    for line in in_tests {
+        let runs = line.match_indices(".preparation").any(|(at, needle)| {
+            let rest = &line[at + needle.len()..];
+            !(rest.starts_with('s') || rest.starts_with(".is_some()"))
+        });
+        if runs {
+            faults.push(format!("a test reads the preparation: `{line}`"));
+        }
+    }
+    faults
+}
+
+/// The faults a file's text shows against the reason it may reach CoreML.
+type ReasonFaults = fn(&str) -> Vec<String>;
+
+/// The test and example files that may reach CoreML, each with the check of
+/// the reason it may.
+const COREML_REACHERS: [(&str, ReasonFaults); 3] = [
+    (
+        "crates/garim-vision/tests/coreml_session.rs",
+        in_the_serial_group,
+    ),
+    (
+        "crates/garim-app/tests/pipeline_segmenter.rs",
+        pipeline_segmenter_faults,
+    ),
+    (
+        "crates/garim-app/examples/replay_measure/main.rs",
+        replay_measure_faults,
+    ),
+];
+
+#[test]
+fn the_coreml_reach_check_sees_calls_and_not_comments() {
+    assert!(!reaches_coreml(
+        "use garim_app::pipeline::{\n    multiclass_preparation,\n};\n"
+    ));
+    let (word, call) = (COREML_WORD, PREPARATION_CALL);
+    assert!(reaches_coreml(&format!(
+        "let prepare = {call}None, Some(source));\n"
+    )));
+    assert!(reaches_coreml(&format!(
+        "let provider = Provider::{word} {{ cache }};\n"
+    )));
+    // A variant imported elsewhere and used alone.
+    assert!(reaches_coreml(&format!(
+        "let provider = {word} {{ cache }};\n"
+    )));
+    assert!(!reaches_coreml(&format!(
+        "    // Provider::{word} through {call}...)\n"
+    )));
+}
+
+/// Every test and example file (under `crates/*/tests/` and
+/// `crates/*/examples/`, recursively) that reaches CoreML ([`reaches_coreml`])
+/// is the binary of the serial group or listed in [`COREML_REACHERS`] with
+/// its reason asserted. Not scanned: unit tests under `src/`, which use fake
+/// builds. Not covered: `cargo test`, which runs a binary's tests as threads
+/// of one process.
+#[test]
+fn a_file_that_reaches_coreml_is_in_the_serial_group_or_listed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&crates)? {
+        let crate_dir = entry?.path();
+        for part in ["tests", "examples"] {
+            let dir = crate_dir.join(part);
+            if dir.is_dir() {
+                rust_files(&dir, &[], &mut files)?;
+            }
+        }
+    }
+    let mut reaching = Vec::new();
+    let mut faults = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file)?;
+        if !reaches_coreml(&text) {
+            continue;
+        }
+        let parts: Vec<String> = file
+            .strip_prefix(&crates)?
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let path = format!("crates/{}", parts.join("/"));
+        match COREML_REACHERS.iter().find(|(listed, _)| *listed == path) {
+            Some((_, reason_faults)) => {
+                faults.extend(
+                    reason_faults(&text)
+                        .into_iter()
+                        .map(|f| format!("{path}: {f}")),
+                );
+            }
+            None => faults.push(format!(
+                "{path}: a test or example that predicts through CoreML shares Metal's \
+                 shader cache with every other such process: add its binary to the \
+                 `coreml` test group in `.config/nextest.toml` and to this test, or \
+                 list it here with the reason it builds no session"
+            )),
+        }
+        reaching.push(path);
+    }
+    assert!(
+        reaching.iter().any(|path| path == COREML_REACHERS[0].0),
+        "the walk did not find the CoreML test binary: {reaching:?}"
+    );
+    assert!(faults.is_empty(), "{faults:#?}");
     Ok(())
 }

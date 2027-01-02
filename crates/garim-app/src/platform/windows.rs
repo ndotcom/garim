@@ -54,7 +54,9 @@
 //! The address opener: one `ShellExecuteW` with the "open" verb,
 //! between `CoInitializeEx` and `CoUninitialize`, on a short-lived thread
 //! of its own for each address (the fifth `unsafe` exception); and the
-//! message box, shown only on a visible window station (the sixth).
+//! message box, shown only on a visible window station (the sixth). The
+//! folder of Garim's own log is opened by the same call, only when it is
+//! an existing directory.
 //!
 //! A thread per call, because the shell's call can block for an unbounded
 //! time inside the system (Electron's `shell/common/platform_util_win.cc`
@@ -97,8 +99,10 @@
 //! a string, into a bounded buffer.
 
 use std::iter;
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -452,9 +456,28 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(iter::once(0)).collect()
 }
 
-/// The opener thread's body.
+/// `path` as UTF-16 with one NUL at its end, every unit as the system
+/// gave it (no lossy step through a string).
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(iter::once(0))
+        .collect()
+}
+
+/// The opener thread's body. The argument is built first, on this thread:
+/// the folder's check is a file-system call that may block, and nothing
+/// is initialised for a folder that is not there.
 fn run(address: Address) {
-    let file = wide(address.text());
+    let file = match address.text() {
+        Some(text) => Some(wide(text)),
+        // The one address that is not a constant: Garim's own log folder.
+        None => super::folder_to_open(crate::log_file::directory()).map(|path| wide_path(&path)),
+    };
+    let Some(file) = file else {
+        tracing::warn!(kind = ?address, "no folder to open");
+        return;
+    };
     let flags = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
     // SAFETY: the reserved pointer is null as documented and the flags are
     // a plain integer; the matching `CoUninitialize` below runs on this
@@ -1271,7 +1294,7 @@ mod tests {
             Address::CameraExtensionSettings,
         ];
         for address in addresses {
-            let text = address.text();
+            let text = address.text().unwrap();
             let built = wide(text);
             assert_eq!(built.last(), Some(&0), "{text}");
             assert_eq!(built.iter().filter(|unit| **unit == 0).count(), 1, "{text}");
@@ -1279,6 +1302,17 @@ mod tests {
             assert_eq!(back.ok().as_deref(), Some(text));
         }
         assert_eq!(String::from_utf16(&OPEN[..4]).ok().as_deref(), Some("open"));
+    }
+
+    #[test]
+    fn the_wide_folder_ends_in_one_nul_and_round_trips() {
+        use std::os::windows::ffi::OsStringExt as _;
+        let path = Path::new(r"C:\Users\가림 Ünïcode\AppData\Roaming\garim\logs");
+        let built = wide_path(path);
+        assert_eq!(built.last(), Some(&0));
+        assert_eq!(built.iter().filter(|unit| **unit == 0).count(), 1);
+        let back = std::ffi::OsString::from_wide(&built[..built.len() - 1]);
+        assert_eq!(Path::new(&back), path);
     }
 
     use std::sync::atomic::{AtomicU32, Ordering};

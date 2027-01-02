@@ -18,6 +18,7 @@ use garim_core::{
 };
 
 use super::*;
+use crate::capture::{END_FINAL_BOUND, EndState, Ending, How};
 use crate::handoff::{PooledFrame, output_for};
 use crate::linux::mjpeg;
 use crate::linux::mjpeg::tests as mjpeg_tests;
@@ -1369,6 +1370,88 @@ fn drop_returns_within_a_second_when_teardown_hangs() {
     assert_eq!(OpenGuard::acquire().map(|_| ()), busy);
     calls.release();
     wait_until_free();
+}
+
+// --- the end (ADR-0032) -----------------------------------------------------
+
+/// Polls `ending` at `now` while it says `Ending`, on another thread, and
+/// fails rather than hangs when it does not settle within five seconds.
+fn settled(mut ending: Box<dyn Ending>, now: Instant) -> (Box<dyn Ending>, EndState) {
+    returns_in_time(move || {
+        loop {
+            match ending.state(now) {
+                EndState::Ending => std::thread::yield_now(),
+                state => return (ending, state),
+            }
+        }
+    })
+}
+
+#[test]
+fn an_end_reports_the_threads_finish() {
+    let _one = one_at_a_time();
+    let (calls, (running, mut receivers)) = open(&Script::yuyv(), |_| {});
+    // An arbitrary origin; every time passed is it plus a chosen duration.
+    let start = Instant::now();
+    let ending = running.end(start);
+    // The receivers are closed by the thread's teardown.
+    let (mut ending, state) = settled(ending, start);
+    assert_eq!(state, EndState::Ended(How::ByItself));
+    assert_eq!(
+        ending.state(start + END_FINAL_BOUND),
+        EndState::Ended(How::ByItself)
+    );
+    assert!(calls.log().contains(&Call::Close(DEVICE)));
+    assert!(OpenGuard::acquire().is_ok());
+    let closed = kind_of(&receivers[0].next_frame(Duration::ZERO));
+    assert_eq!(closed, Some(CaptureErrorKind::Other));
+}
+
+#[test]
+fn a_thread_that_does_not_finish_is_not_ended_then_ended() {
+    let _one = one_at_a_time();
+    let (calls, (running, _receivers)) = open(&Script::yuyv(), |_| {});
+    calls.hold(&Answer::StreamOff(Ok(())));
+    let start = Instant::now();
+    // `end` returns at once although the teardown hangs.
+    let mut ending = returns_in_time(move || running.end(start));
+    let stream_off = |log: &[Call]| log.iter().any(|c| matches!(c, Call::StreamOff { .. }));
+    assert!(calls.wait_for(WAIT, stream_off));
+    assert_eq!(ending.state(start), EndState::Ending);
+    assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::NotEnded);
+    let busy = Err(StageError::capture(CaptureErrorKind::Busy));
+    assert_eq!(OpenGuard::acquire().map(|_| ()), busy);
+    assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::NotEnded);
+    calls.release();
+    let late = start + 2 * END_FINAL_BOUND;
+    let (_ending, state) = returns_in_time(move || {
+        loop {
+            match ending.state(late) {
+                EndState::NotEnded => std::thread::yield_now(),
+                state => return (ending, state),
+            }
+        }
+    });
+    assert_eq!(state, EndState::Ended(How::ByItself));
+    assert!(OpenGuard::acquire().is_ok());
+}
+
+#[test]
+fn a_panicking_thread_reads_ended_with_the_guard_released() {
+    let _one = one_at_a_time();
+    // A frame is ready but there is no `DQBUF` answer: the loop's panic is
+    // caught and the device torn down; then the park's `poll` has no
+    // answer either, and that panic, outside the loop's catch, ends the
+    // thread by unwinding.
+    let calls = Scripted::new();
+    Script::yuyv().push(&calls);
+    calls.push(frame_ready());
+    let (running, _receivers) = start_with(&calls, TESTING).unwrap();
+    wait_parked(&calls);
+    let start = Instant::now();
+    let (_ending, state) = settled(running.end(start), start);
+    assert_eq!(state, EndState::Ended(How::ByItself));
+    assert!(OpenGuard::acquire().is_ok());
 }
 
 // --- the two failure modes, through `FrameReceiver` ------------------------

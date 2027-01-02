@@ -28,7 +28,7 @@ use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput};
 use garim_render::BackgroundEffect;
 use garim_vcam::{DriverSetup, LastRead, RefreshTicket, SessionState, SetupFailure};
 
-use crate::keeper::{CameraChoice, CameraEntry, CameraList, Phase};
+use crate::keeper::{CameraChoice, CameraEnd, CameraEntry, CameraList, Phase};
 use crate::own_cover::Refused;
 use crate::pipeline::{BackgroundState, Status};
 use crate::platform::Frontmost;
@@ -498,6 +498,9 @@ pub const STATE_IDS: &[&str] = &[
     "state-badge-face-covered",
     "state-badge-face-covered-with-app",
     "state-badge-resting",
+    "state-badge-previewing",
+    "state-badge-closing-camera",
+    "state-badge-camera-not-released",
     "state-badge-setup-needed",
     "state-badge-normal-camera",
     "state-badge-normal-camera-with-app",
@@ -547,6 +550,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-not-covering-not-sent",
     "state-strip-stopped",
     "state-strip-stopped-cannot-cover",
+    "state-strip-stopped-not-started",
     "state-strip-cannot-cover",
     "state-strip-other-feeder",
     "state-strip-not-feeding",
@@ -557,6 +561,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-cover-not-started",
     "state-strip-camera-access-asking",
     "state-strip-chosen-camera-absent",
+    "state-strip-camera-not-released",
     GUIDE_STRIP_ID,
     CANNOT_UPDATE_STRIP_ID,
     UPDATE_NOT_INSTALLED_STRIP_ID,
@@ -670,8 +675,8 @@ pub struct Facts {
     /// `garim_camera_app`.
     pub normal_camera_app: Option<AppName>,
     /// What the last failed start says about itself, when it is one of the
-    /// cases that have a row of their own; `None` for every other failed
-    /// start and for a loop that ended by itself.
+    /// cases the window has words for; `None` for every other failed start
+    /// and for a loop that ended by itself.
     pub start_failure: Option<StartFailure>,
     /// The last loop ended by itself with an error of the detector's stage:
     /// the keeper stopped it because its detector was given up (or its
@@ -788,6 +793,11 @@ pub struct Facts {
     /// settings are replaced while the window is shown. Set by the window's
     /// drawn pass; false on facts of a pass that is not drawn.
     pub tray_unconfirmed: bool,
+    /// Whether a stop still waits for its camera to be ended, or a start
+    /// that gave no loop for a capture process it left behind
+    /// (`LoopView::camera_end`), from the same keeper view as the rest. Read
+    /// by rule 3a of [`window_row`] and rule 4 of [`tray::tray_view`].
+    pub camera_end: CameraEnd,
 }
 
 /// Why a pick of the user's own picture was not taken.
@@ -1004,6 +1014,10 @@ pub enum StartFailure {
     CameraFormat,
     /// Face detection could not start, so the camera was not opened.
     Detector,
+    /// The capture process could not be started or asked to open the
+    /// camera (ADR-0032): the camera was not opened. It has no row of its
+    /// own: the stopped row says so in its strip.
+    CaptureProcess,
 }
 
 /// A row of the state table.
@@ -1028,6 +1042,12 @@ pub enum Row {
     NotCoveringShownHere,
     /// A meeting app uses the normal camera.
     NormalCameraInUse,
+    /// A stop waits for its camera's end, for less than the keeper's bound
+    /// (`CameraEnd::Awaited`): a window row and a tray row.
+    ClosingCamera,
+    /// A stop has waited for its camera's end for the keeper's bound or
+    /// longer (`CameraEnd::Overdue`): a window row and a tray row.
+    CameraNotReleased,
     /// Camera permission is off.
     CameraPermissionOff,
     /// The system is asking the user for camera access, and has not been
@@ -1073,6 +1093,10 @@ pub enum Row {
     /// Nothing is sent to anyone: the tray's reading when no application
     /// reads Garim Camera. The window never shows it.
     Resting,
+    /// The camera is on and nothing is sent to an application: the tray's
+    /// reading while a live loop's picture goes to no reader. The window
+    /// never shows it.
+    Previewing,
     /// Every face that counts is covered (or held); a detected face that
     /// does not count yet, beside it, is not, and this row does not change
     /// for it (ADR-0004's second amendment of 2026-12-20).
@@ -1276,6 +1300,17 @@ impl StateView {
 ///    picture, so it falls through to the rules below and says that Garim
 ///    stopped.
 /// 3. A meeting app uses the normal camera.
+///
+///    3a. A stop waits for its camera's end, or a start that gave no loop
+///    for a capture process it left behind ([`Facts::camera_end`]):
+///    [`Row::CameraNotReleased`] once the wait is overdue, else
+///    [`Row::ClosingCamera`]; for a failed start it stands above that
+///    start's error row. When the end returns, the row is what it would be
+///    anyway ("getting ready" as soon as a start begins, "stopped" for a
+///    loop that died, the failed start's own row). Rule 3a stands ahead of
+///    the failed-start rows, so while a capture process left by a failed
+///    start has not exited, and for good when it never exits, the start's
+///    own error is not shown.
 /// 4. Camera permission is off. No frame is then captured, so a policy that
 ///    says "covered" is stale and must not win. While the system's prompt
 ///    is still up ([`Facts::access`] is `Access::Pending`) the row is
@@ -1342,6 +1377,11 @@ impl StateView {
 ///   been published.
 /// - Rules 3 and 4 follow ui-spec section 3's order ("Normal camera in use
 ///   > Setup needed").
+/// - Rule 3a sits below the bare-face rows and the normal camera, which
+///   say what a viewer may see now, and above every row of a loop or a
+///   start: while an end is awaited the keeper starts nothing, so the
+///   present fact is the camera being ended. A camera-permission error the
+///   stopping loop stood on is hidden by these two rows while they stand.
 /// - Inside rule 4, a prompt still up reads 준비 중 with one sentence and no
 ///   button rather than the refused panel: the user has refused nothing
 ///   yet, and the system's own alert is what to answer, so nothing here
@@ -1508,6 +1548,10 @@ pub fn window_row(facts: &Facts) -> Row {
         Row::NotCoveringShownHere
     } else if facts.normal_camera_in_use {
         Row::NormalCameraInUse
+    } else if facts.camera_end == CameraEnd::Overdue {
+        Row::CameraNotReleased
+    } else if facts.camera_end == CameraEnd::Awaited {
+        Row::ClosingCamera
     } else if facts.capture_error == Some(CaptureErrorKind::Permission) {
         if facts.access == Some(Access::Pending) {
             Row::CameraAccessAsking
@@ -1555,8 +1599,9 @@ fn live_row(facts: &Facts, reader_may_hold: bool) -> Row {
 }
 
 /// Rules 5 to 8 of [`window_row`]: the row a failed start names, with no
-/// live loop. Their order among themselves does not matter: one start has
-/// one failure.
+/// live loop, or the stopped row that the next rule gives such a start
+/// anyway. Their order among themselves does not matter: one start has one
+/// failure.
 fn failed_start_row(facts: &Facts) -> Option<Row> {
     if !facts.start_failed || facts.liveness == Liveness::Live {
         return None;
@@ -1567,6 +1612,9 @@ fn failed_start_row(facts: &Facts) -> Option<Row> {
         StartFailure::CameraUnavailable => Row::CameraCannotOpen,
         StartFailure::CameraFormat => Row::CameraFormatUnusable,
         StartFailure::Detector => Row::CoverNotStarted,
+        // The row the next rule gives a failed start; only its strip
+        // differs, chosen by `stopped_strip`.
+        StartFailure::CaptureProcess => Row::Stopped,
     })
 }
 
@@ -1686,6 +1734,9 @@ fn badge_for(row: Row, facts: &Facts) -> Message {
             Message::plain("state-badge-cannot-cover")
         }
         Row::Resting => Message::plain("state-badge-resting"),
+        Row::Previewing => Message::plain("state-badge-previewing"),
+        Row::ClosingCamera => Message::plain("state-badge-closing-camera"),
+        Row::CameraNotReleased => Message::plain("state-badge-camera-not-released"),
     }
 }
 
@@ -1712,8 +1763,11 @@ fn tone_for(row: Row) -> Tone {
         | Row::NoCamera
         | Row::CameraFormatUnusable
         | Row::CoverNotStarted
-        | Row::InferenceUnavailable => Tone::Warning,
+        | Row::InferenceUnavailable
+        | Row::CameraNotReleased => Tone::Warning,
         Row::Resting
+        | Row::Previewing
+        | Row::ClosingCamera
         | Row::Starting
         | Row::CameraAccessAsking
         | Row::FaceNotFoundBlurred
@@ -1721,6 +1775,28 @@ fn tone_for(row: Row) -> Tone {
         | Row::FaceNotFoundFrozen
         | Row::NoPerson
         | Row::Preparing => Tone::Neutral,
+    }
+}
+
+/// A start failed and no loop runs: the condition under which
+/// [`action_for`] offers 다시 시도. [`stopped_strip`] reads it too, because
+/// the capture process's sentence says "Try again" and must never stand
+/// without that button.
+fn failed_with_no_loop(facts: &Facts) -> bool {
+    facts.start_failed && facts.liveness != Liveness::Live
+}
+
+/// The stopped row's strip. The detector's sentence comes first; the
+/// capture process's stands only where [`failed_with_no_loop`] holds.
+fn stopped_strip(facts: &Facts) -> &'static str {
+    if facts.stopped_on_detector {
+        "state-strip-stopped-cannot-cover"
+    } else if failed_with_no_loop(facts)
+        && facts.start_failure == Some(StartFailure::CaptureProcess)
+    {
+        "state-strip-stopped-not-started"
+    } else {
+        "state-strip-stopped"
     }
 }
 
@@ -1737,11 +1813,7 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
             strip: plain("state-strip-as-is-last-sent"),
         },
         Row::Stopped => Picture::Nothing {
-            strip: plain(if facts.stopped_on_detector {
-                "state-strip-stopped-cannot-cover"
-            } else {
-                "state-strip-stopped"
-            }),
+            strip: plain(stopped_strip(facts)),
         },
         Row::Starting => Picture::Nothing { strip: None },
         // No frame is captured while the system asks, so no picture.
@@ -1866,6 +1938,7 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         Row::NoCamera => plain("state-strip-no-camera"),
         Row::CameraFormatUnusable => plain("state-strip-camera-format"),
         Row::CoverNotStarted => plain("state-strip-cover-not-started"),
+        Row::CameraNotReleased => plain("state-strip-camera-not-released"),
         Row::FaceCovered => facts
             .mask_note
             .map(|note| Message::plain(note.strip_id()))
@@ -1885,8 +1958,13 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
             .or_else(update)
             .or_else(guide),
         Row::NoPerson => own(row).or_else(update).or_else(guide),
-        // `Resting` is the tray's word; the window never shows it.
-        Row::GarimCameraMissing | Row::Preparing | Row::Resting => None,
+        // `Resting` and `Previewing` are the tray's words; the window never
+        // shows them.
+        Row::GarimCameraMissing
+        | Row::Preparing
+        | Row::Resting
+        | Row::Previewing
+        | Row::ClosingCamera => None,
         // Drawn without a live picture by `picture_for`.
         Row::CameraPermissionOff
         | Row::CameraAccessAsking
@@ -1926,9 +2004,9 @@ fn update_sentence(facts: &Facts, no_reader: bool) -> Option<Message> {
 /// Settings would show the camera group, else nothing.
 /// [`Row::ChosenCameraAbsent`] offers [`Action::ChooseCamera`] only.
 /// [`Row::CameraAccessAsking`] has none: the system's prompt is the one
-/// thing to answer.
+/// thing to answer. [`Row::CameraNotReleased`] has none either: the keeper
+/// is inside the camera's end and could not act on a press.
 fn action_for(row: Row, facts: &Facts, camera_group: bool) -> Option<Action> {
-    let failed_with_no_loop = facts.start_failed && facts.liveness != Liveness::Live;
     let live = facts.liveness == Liveness::Live && !facts.start_failed;
     match row {
         Row::CameraPermissionOff => Some(Action::OpenCameraSettings),
@@ -1939,7 +2017,7 @@ fn action_for(row: Row, facts: &Facts, camera_group: bool) -> Option<Action> {
         | Row::Stopped
         | Row::BareFaceLastSent
         | Row::NotCoveringLastSent
-            if failed_with_no_loop =>
+            if failed_with_no_loop(facts) =>
         {
             Some(Action::TryAgain)
         }
@@ -2606,6 +2684,7 @@ mod tests {
             update_notice: None,
             replaced: crate::keeper::Replaced::default(),
             tray_unconfirmed: false,
+            camera_end: CameraEnd::NotAwaited,
         }
     }
 
@@ -2646,9 +2725,9 @@ mod tests {
     }
 
     /// The views of [`one_facts_per_row`]; the i18n and font tests format
-    /// them. The last view is the tray's resting reading, built as the tray
-    /// builds it, not a window row: so the resting badge is formatted and
-    /// measured too.
+    /// them. The last two views are the tray's resting and previewing
+    /// readings, built as the tray builds them, not window rows: so their
+    /// badges are formatted and measured too.
     pub(super) fn one_view_per_row() -> Vec<StateView> {
         let mut views: Vec<StateView> = one_facts_per_row()
             .iter()
@@ -2690,13 +2769,15 @@ mod tests {
             &replaced(showing(BLUR), false, true, true),
             false,
         ));
-        views.push(StateView {
-            row: Row::Resting,
-            badge: badge_for(Row::Resting, &facts()),
-            tone: tone_for(Row::Resting),
-            picture: Picture::Nothing { strip: None },
-            action: None,
-        });
+        for row in [Row::Resting, Row::Previewing] {
+            views.push(StateView {
+                row,
+                badge: badge_for(row, &facts()),
+                tone: tone_for(row),
+                picture: Picture::Nothing { strip: None },
+                action: None,
+            });
+        }
         views
     }
 
@@ -2801,6 +2882,8 @@ mod tests {
                     start_failed: true,
                     ..no_loop(&base)
                 },
+                stopping(&base, CameraEnd::Awaited),
+                stopping(&base, CameraEnd::Overdue),
             ];
             for policy in [AS_IS, BLUR, SOLID, FREEZE, PolicyOutput::NoPerson] {
                 all.push(Facts {
@@ -2844,6 +2927,19 @@ mod tests {
         }
     }
 
+    /// `base` as the window builds it from a loop being stopped (shown
+    /// liveness `Stopped`, no picture, no loop that exists or starts), its
+    /// camera's end `end`.
+    fn stopping(base: &Facts, end: CameraEnd) -> Facts {
+        Facts {
+            liveness: Liveness::Stopped,
+            picture: None,
+            loop_exists_or_starting: false,
+            camera_end: end,
+            ..base.clone()
+        }
+    }
+
     /// `base` with no loop and so no picture.
     fn no_loop(base: &Facts) -> Facts {
         Facts {
@@ -2881,17 +2977,19 @@ mod tests {
         }
     }
 
-    const FAILURES: [StartFailure; 4] = [
+    const FAILURES: [StartFailure; 5] = [
         StartFailure::NoCamera,
         StartFailure::CameraUnavailable,
         StartFailure::CameraFormat,
         StartFailure::Detector,
+        StartFailure::CaptureProcess,
     ];
 
-    /// Facts that reach each recovery row, on `base`'s names: the four
-    /// failed starts, a live loop on an unavailable camera and on one that
-    /// gives no usable picture, and the chosen camera not found, after a
-    /// failed start and under a live loop.
+    /// Facts that reach each recovery row, on `base`'s names: the five
+    /// failed starts (the capture process's on the stopped row), a live
+    /// loop on an unavailable camera and on one that gives no usable
+    /// picture, and the chosen camera not found, after a failed start and
+    /// under a live loop.
     fn recovery_facts(base: &Facts) -> Vec<Facts> {
         let names = |facts: Facts| names_of(base, facts);
         let mut all: Vec<Facts> = FAILURES.map(failed_start).into_iter().map(names).collect();
@@ -3177,6 +3275,96 @@ mod tests {
         assert_ne!(view(&failed_start).picture, named);
     }
 
+    /// Only the strip changes: the row, its badge, tone and 다시 시도 are a
+    /// failed start's that has no row of its own.
+    #[test]
+    fn the_stopped_row_says_when_garim_could_not_get_ready_to_open_the_camera() {
+        let plain_failure = Facts {
+            start_failed: true,
+            ..no_loop(&facts())
+        };
+        let expected = StateView {
+            picture: nothing(Some("state-strip-stopped-not-started")),
+            ..view(&plain_failure)
+        };
+        assert_eq!(view(&failed_start(StartFailure::CaptureProcess)), expected);
+        assert_eq!(expected.row, Row::Stopped);
+        assert_eq!(expected.action, Some(Action::TryAgain));
+    }
+
+    /// The sentence says "Try again", so it stands only where the button
+    /// does: a failed start with no live loop.
+    #[test]
+    fn the_not_started_strip_never_stands_without_its_button() {
+        let live = Facts {
+            liveness: Liveness::Live,
+            start_failed: true,
+            start_failure: Some(StartFailure::CaptureProcess),
+            ..facts()
+        };
+        let not_failed = Facts {
+            liveness: Liveness::Stopped,
+            start_failed: false,
+            start_failure: Some(StartFailure::CaptureProcess),
+            ..facts()
+        };
+        for input in [live, not_failed] {
+            let shown = view(&input);
+            assert_eq!(shown.row, Row::Stopped, "{input:?}");
+            assert_eq!(
+                shown.picture,
+                nothing(Some("state-strip-stopped")),
+                "{input:?}"
+            );
+            assert_eq!(shown.action, None, "{input:?}");
+        }
+    }
+
+    /// A loop that stopped is not live either: the sentence and its button
+    /// stand together there too, not only before any loop was started.
+    #[test]
+    fn the_not_started_strip_stands_on_a_stopped_loop_after_a_failed_start() {
+        let stopped = Facts {
+            liveness: Liveness::Stopped,
+            ..failed_start(StartFailure::CaptureProcess)
+        };
+        let shown = view(&stopped);
+        assert_eq!(shown.row, Row::Stopped);
+        let named = nothing(Some("state-strip-stopped-not-started"));
+        assert_eq!(shown.picture, named);
+        assert_eq!(shown.action, Some(Action::TryAgain));
+    }
+
+    /// The keeper's facts cannot set both; facts made by hand that do keep
+    /// the detector's sentence.
+    #[test]
+    fn the_detector_s_strip_wins_over_the_not_started_one() {
+        let both = Facts {
+            stopped_on_detector: true,
+            ..failed_start(StartFailure::CaptureProcess)
+        };
+        let shown = view(&both);
+        assert_eq!(shown.row, Row::Stopped);
+        let named = nothing(Some("state-strip-stopped-cannot-cover"));
+        assert_eq!(shown.picture, named);
+    }
+
+    /// What the app may still be showing matters more than why the start
+    /// failed: the bare last frame's row and sentence stand, with 다시 시도.
+    #[test]
+    fn a_bare_last_frame_outranks_the_not_started_strip() {
+        let input = Facts {
+            published: Some(AS_IS),
+            ..failed_start(StartFailure::CaptureProcess)
+        };
+        assert_eq!(input.readers, Readers::Reading);
+        let shown = view(&input);
+        assert_eq!(shown.row, Row::BareFaceLastSent);
+        let warning = nothing(Some("state-strip-as-is-last-sent"));
+        assert_eq!(shown.picture, warning);
+        assert_eq!(shown.action, Some(Action::TryAgain));
+    }
+
     #[test]
     fn starting_shows_a_grey_badge_and_no_picture() {
         let input = Facts {
@@ -3315,9 +3503,9 @@ mod tests {
 
     /// Another program feeds Garim Camera and nothing reads it: no reader
     /// holds that program's frames, so the window says what its own picture
-    /// is, and the tray rests.
+    /// is, and the tray says previewing.
     #[test]
-    fn another_feeder_without_a_reader_reads_the_pictures_row_and_the_tray_rests() {
+    fn another_feeder_without_a_reader_reads_the_pictures_row_and_the_tray_previews() {
         let input = Facts {
             session: SessionState::NotOwner,
             readers: Readers::NoReader,
@@ -3329,7 +3517,7 @@ mod tests {
         for wanted in [false, true] {
             let shown = tray::tray_view(&input, wanted, None);
             assert_eq!(shown.glyph, tray::Glyph::HollowMask, "{wanted}");
-            assert_eq!(shown.sentence, Message::plain("state-badge-resting"));
+            assert_eq!(shown.sentence, Message::plain("state-badge-previewing"));
         }
     }
 
@@ -5291,15 +5479,39 @@ mod tests {
     /// `a_windows_permission_error_with_granted_access_reads_the_panel` pin
     /// them, which keeps the sweep smaller; a test that walks it all with
     /// several views per fact is split by [`facts_published`].
+    ///
+    /// The camera's end is swept only with nothing published, after the
+    /// rest: with an end awaited or overdue, the rows above rule 3a read
+    /// only the published policy, the picture, the liveness, the reader
+    /// count and the normal camera, and the other published values are
+    /// pinned against both ends by
+    /// `an_awaited_or_overdue_end_against_each_published_value`.
     fn every_facts() -> impl Iterator<Item = Facts> {
-        facts_published(&PUBLISHED)
+        facts_published(&PUBLISHED).chain(facts_with_an_end())
     }
+
+    /// The facts of `facts_published(&[None])` with the camera's end awaited,
+    /// then overdue: the part of `every_facts` that sweeps rule 3a.
+    fn facts_with_an_end() -> impl Iterator<Item = Facts> {
+        [CameraEnd::Awaited, CameraEnd::Overdue]
+            .into_iter()
+            .flat_map(|camera_end| {
+                facts_published(&[None]).map(move |facts| Facts {
+                    camera_end,
+                    ..facts
+                })
+            })
+    }
+
+    /// How many facts `every_facts` gives: each published value once, and
+    /// nothing published twice more, once per end awaited or overdue.
+    const EVERY_FACTS: usize = (PUBLISHED.len() + 2) * FACTS_PER_PUBLISHED;
 
     /// Every value `every_facts` gives the last published frame's policy.
     const PUBLISHED: [Option<PolicyOutput>; 4] = [None, COVERED, Some(AS_IS), Some(NOT_COVERING)];
 
     /// How many facts `facts_published` gives for one published value:
-    /// `every_facts` gives four times as many.
+    /// `every_facts` gives six times as many ([`EVERY_FACTS`]).
     const FACTS_PER_PUBLISHED: usize = 2 * 2 * 2 * 383_616;
 
     /// The part of `every_facts` whose published policy is one of
@@ -5391,6 +5603,8 @@ mod tests {
                 update_notice: None,
                 replaced: crate::keeper::Replaced::default(),
                 tray_unconfirmed: false,
+                // Swept by `every_facts` with nothing published only.
+                camera_end: CameraEnd::NotAwaited,
             }
         })
     }
@@ -5432,6 +5646,8 @@ mod tests {
             (true, ..) => Row::BareFaceLastSent,
             (_, Liveness::Live, true, ..) => Row::BareFaceShownHere,
             (_, _, _, true, ..) => Row::NormalCameraInUse,
+            _ if f.camera_end == CameraEnd::Overdue => Row::CameraNotReleased,
+            _ if f.camera_end == CameraEnd::Awaited => Row::ClosingCamera,
             (_, _, _, _, true, ..) if f.access == Some(Access::Pending) => Row::CameraAccessAsking,
             (_, _, _, _, true, ..) => Row::CameraPermissionOff,
             (_, Liveness::Stopped, ..) | (_, _, _, _, _, true, ..) => Row::Stopped,
@@ -5477,6 +5693,9 @@ mod tests {
                 ("state-badge-setup-needed", None)
             }
             Row::Resting => ("state-badge-resting", None),
+            Row::Previewing => ("state-badge-previewing", None),
+            Row::ClosingCamera => ("state-badge-closing-camera", None),
+            Row::CameraNotReleased => ("state-badge-camera-not-released", None),
             Row::FaceNotFoundBlurred
             | Row::FaceNotFoundSolid
             | Row::FaceNotFoundFrozen
@@ -5659,6 +5878,92 @@ mod tests {
         }
     }
 
+    /// Rule 3a: an awaited end reads "closing the camera" with no strip, an
+    /// overdue one reads "camera not released" with its strip in the
+    /// caution tone; neither draws a picture. A permission error the
+    /// stopping loop stood on is hidden while they stand.
+    #[test]
+    fn the_window_shows_closing_the_camera_behind_an_awaited_end_and_not_released_when_overdue() {
+        let closing = plain_view(
+            Row::ClosingCamera,
+            "state-badge-closing-camera",
+            Tone::Neutral,
+            nothing(None),
+        );
+        let not_released = plain_view(
+            Row::CameraNotReleased,
+            "state-badge-camera-not-released",
+            Tone::Warning,
+            nothing(Some("state-strip-camera-not-released")),
+        );
+        for capture_error in [None, Some(CaptureErrorKind::Permission)] {
+            let base = Facts {
+                capture_error,
+                ..facts()
+            };
+            assert_eq!(view(&stopping(&base, CameraEnd::Awaited)), closing);
+            assert_eq!(view(&stopping(&base, CameraEnd::Overdue)), not_released);
+        }
+        assert_eq!(
+            window_row(&stopping(&facts(), CameraEnd::NotAwaited)),
+            Row::Stopped
+        );
+    }
+
+    /// The keeper is inside the camera's end and could not act on a press,
+    /// so neither row offers anything, whatever else the facts say.
+    #[test]
+    fn the_not_released_row_offers_no_action() {
+        for end in [CameraEnd::Awaited, CameraEnd::Overdue] {
+            for start_failed in [false, true] {
+                let input = Facts {
+                    start_failed,
+                    can_reopen: true,
+                    ..stopping(&facts(), end)
+                };
+                for camera_group in [false, true] {
+                    let shown = window_view(&input, camera_group);
+                    assert_eq!(shown.action, None, "{end:?} {start_failed} {camera_group}");
+                }
+            }
+        }
+    }
+
+    /// The sweep reads the camera's end with nothing published only: here
+    /// each published value against both ends. Only a frame a reader may
+    /// hold that went out uncovered outranks rule 3a.
+    #[test]
+    fn an_awaited_or_overdue_end_against_each_published_value() {
+        use CameraEnd::{Awaited, Overdue};
+        let (closing, not_released) = (Row::ClosingCamera, Row::CameraNotReleased);
+        let (last_as_is, last_off) = (Row::BareFaceLastSent, Row::NotCoveringLastSent);
+        // (published, readers, end, row)
+        let table = [
+            (None, Readers::Reading, Awaited, closing),
+            (None, Readers::Reading, Overdue, not_released),
+            (COVERED, Readers::Reading, Awaited, closing),
+            (COVERED, Readers::Reading, Overdue, not_released),
+            (Some(AS_IS), Readers::Reading, Awaited, last_as_is),
+            (Some(AS_IS), Readers::Reading, Overdue, last_as_is),
+            (Some(AS_IS), Readers::Unknown, Overdue, last_as_is),
+            (Some(AS_IS), Readers::NoReader, Awaited, closing),
+            (Some(AS_IS), Readers::NoReader, Overdue, not_released),
+            (Some(NOT_COVERING), Readers::Reading, Awaited, last_off),
+            (Some(NOT_COVERING), Readers::Reading, Overdue, last_off),
+            (Some(NOT_COVERING), Readers::NoReader, Awaited, closing),
+            (Some(NOT_COVERING), Readers::NoReader, Overdue, not_released),
+        ];
+        for (published, readers, end, row) in table {
+            let input = Facts {
+                published,
+                readers,
+                ..stopping(&facts(), end)
+            };
+            assert_eq!(window_row(&input), row, "{input:?}");
+            assert_eq!(expected_row(&input), row, "{input:?}");
+        }
+    }
+
     #[test]
     fn every_fact_maps_to_one_row_and_bare_output_always_warns() {
         let mut returned = ReturnedIds::default();
@@ -5671,7 +5976,7 @@ mod tests {
             returned.add_view(&shown);
             count += 1;
         }
-        assert_eq!(count, 2 * 2 * 4 * 2 * 383_616);
+        assert_eq!(count, EVERY_FACTS);
         // The recovery rows' facts are swept on their own, below, with and
         // without the camera group shown.
         for input in recovery_facts(&facts()) {
@@ -5721,8 +6026,10 @@ mod tests {
             ..facts()
         };
         returned.add_view(&window_view(&on_detector, false));
-        // The resting badge is the tray's word, never a window's.
+        // The resting and previewing badges are the tray's words, never a
+        // window's.
         returned.add_message(&badge_for(Row::Resting, &facts()));
+        returned.add_message(&badge_for(Row::Previewing, &facts()));
         // No identifier comes both with and without a name, and the list
         // holds exactly the identifiers returned and the close label, each
         // once.
@@ -5839,7 +6146,7 @@ mod tests {
         }
     }
 
-    /// The recovery facts are four failed starts with no loop, two live
+    /// The recovery facts are five failed starts with no loop, two live
     /// loops on an unavailable camera (busy, and no usable picture), none
     /// of which can reopen, and the chosen camera not found with
     /// and without a loop: 다시 시도 is offered on the failed starts except
@@ -6353,7 +6660,7 @@ mod tests {
     }
 
     /// Every row, in the order of [`Row`]'s declaration.
-    const ROWS: [Row; 26] = [
+    const ROWS: [Row; 29] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -6361,6 +6668,8 @@ mod tests {
         Row::NotCoveringLastSent,
         Row::NotCoveringShownHere,
         Row::NormalCameraInUse,
+        Row::ClosingCamera,
+        Row::CameraNotReleased,
         Row::CameraPermissionOff,
         Row::CameraAccessAsking,
         Row::Stopped,
@@ -6375,6 +6684,7 @@ mod tests {
         Row::CoverNotStarted,
         Row::InferenceUnavailable,
         Row::Resting,
+        Row::Previewing,
         Row::FaceCovered,
         Row::FaceNotFoundBlurred,
         Row::FaceNotFoundSolid,
@@ -6849,11 +7159,12 @@ mod tests {
             Some(FAILURES[1]),
             Some(FAILURES[2]),
             Some(FAILURES[3]),
+            Some(FAILURES[4]),
         ];
         // (`camera_unavailable`, `camera_silent`): the second only with the
         // first, as `window::pass::facts` sets them.
         let camera = [(false, false), (true, false), (true, true)];
-        let count = 3 * 5 * 5 * 5 * 3 * 4 * 3 * 2 * 2 * 5 * 3 * 4 * 2 * 2;
+        let count = 3 * 5 * 5 * 5 * 3 * 4 * 3 * 2 * 2 * 6 * 3 * 4 * 2 * 2;
         (0..count).map(move |mut i| {
             let session = pick(&sessions, &mut i);
             let (can_reopen, reopening) = pick(&REOPEN_FACTS, &mut i);
@@ -6897,6 +7208,8 @@ mod tests {
                 update_notice: None,
                 replaced: crate::keeper::Replaced::default(),
                 tray_unconfirmed: false,
+                // Swept by `every_facts`, above every row of this sweep.
+                camera_end: CameraEnd::NotAwaited,
             }
         })
     }
@@ -6959,6 +7272,7 @@ mod tests {
             StartFailure::CameraUnavailable => Row::CameraCannotOpen,
             StartFailure::CameraFormat => Row::CameraFormatUnusable,
             StartFailure::Detector => Row::CoverNotStarted,
+            StartFailure::CaptureProcess => Row::Stopped,
         }
     }
 
@@ -7029,9 +7343,17 @@ mod tests {
                 assert_eq!(row, start_row(failure, f.chosen_camera_not_found), "{f:?}");
             }
             assert_running_camera_row_is_reached(&f, row);
+            // The sweep never sets `stopped_on_detector`, so this is exact.
+            let not_started = row == Row::Stopped
+                && f.start_failed
+                && f.liveness != Liveness::Live
+                && f.start_failure == Some(StartFailure::CaptureProcess);
+            let strip = shown.strip().map(Message::id);
+            let named = strip == Some("state-strip-stopped-not-started");
+            assert_eq!(named, not_started, "{f:?}");
             count += 1;
         }
-        assert_eq!(count, 3 * 4 * 2 * 540_000);
+        assert_eq!(count, 3 * 4 * 2 * 648_000);
     }
 
     /// The strip of a camera that gives no usable picture shows exactly on
@@ -8112,8 +8434,12 @@ mod tests {
                 }
             }
         }
-        // `Row::Resting` is the tray's reading, which no window view gives.
-        for row in ROWS.into_iter().filter(|row| *row != Row::Resting) {
+        // `Row::Resting` and `Row::Previewing` are the tray's readings,
+        // which no window view gives.
+        let window_rows = ROWS
+            .into_iter()
+            .filter(|row| !matches!(row, Row::Resting | Row::Previewing));
+        for row in window_rows {
             assert!(rows.contains(&row), "{row:?} is not reached");
         }
     }
@@ -8608,9 +8934,11 @@ mod tests {
         assert_a_background_note_changes_no_other_row(PUBLISHED[3], 18_432);
     }
 
-    /// The four parts above cover `every_facts` exactly: one part per
-    /// published value, each asserting its own count; a fifth value changes
-    /// `PUBLISHED`'s length and fails this.
+    /// The four parts above cover `facts_published(&PUBLISHED)` exactly: one
+    /// part per published value, each asserting its own count; a fifth value
+    /// changes `PUBLISHED`'s length and fails this. The rest of
+    /// `every_facts`, its camera's end awaited or overdue, reaches none of
+    /// the three rows (rule 3a of `window_row` outranks them).
     const _: () = assert!(PUBLISHED.len() * FACTS_PER_PUBLISHED == 2 * 2 * 4 * 2 * 383_616);
 
     /// A part of `facts_published` is the whole's facts of that value, in
@@ -8878,9 +9206,19 @@ mod tests {
         let unit = match locale {
             // French systems show megabytes as "Mo" (mégaoctet).
             Locale::Fr => "Mo",
-            Locale::En | Locale::Ko | Locale::De | Locale::Es | Locale::PtBr | Locale::Pseudo => {
-                "MB"
-            }
+            // Russian and Ukrainian write the unit in Cyrillic: М (U+041C)
+            // and Б (U+0411), "МБ".
+            Locale::Ru | Locale::Uk => "\u{41C}\u{411}",
+            Locale::En
+            | Locale::Ko
+            | Locale::De
+            | Locale::Es
+            | Locale::PtBr
+            | Locale::Pl
+            | Locale::Tr
+            | Locale::Id
+            | Locale::Ja
+            | Locale::Pseudo => "MB",
         };
         let megabytes = format!("{}{unit}", crate::own_cover::MAX_BYTES / (1024 * 1024));
         // `char::is_whitespace` covers U+00A0 and U+202F too.
@@ -10365,6 +10703,7 @@ mod tests {
                         cameras_listed: 0,
                         reader_lately: false,
                         replaced: crate::keeper::Replaced::default(),
+                        camera_end: crate::keeper::CameraEnd::NotAwaited,
                     };
                     let liveness = pass::shown_liveness(&view, still_for);
                     let built = pass::facts(&view, liveness, None, false);
@@ -10403,6 +10742,9 @@ mod tests {
             | Row::CoverNotStarted
             | Row::InferenceUnavailable
             | Row::Resting
+            | Row::Previewing
+            | Row::ClosingCamera
+            | Row::CameraNotReleased
             | Row::FaceCovered
             | Row::FaceNotFoundBlurred
             | Row::FaceNotFoundSolid

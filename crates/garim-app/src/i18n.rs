@@ -60,6 +60,12 @@ const DE_FILES: [&str; 9] = files!("de");
 const FR_FILES: [&str; 9] = files!("fr");
 const ES_FILES: [&str; 9] = files!("es");
 const PT_BR_FILES: [&str; 9] = files!("pt-BR");
+const PL_FILES: [&str; 9] = files!("pl");
+const TR_FILES: [&str; 9] = files!("tr");
+const ID_FILES: [&str; 9] = files!("id");
+const RU_FILES: [&str; 9] = files!("ru");
+const UK_FILES: [&str; 9] = files!("uk");
+const JA_FILES: [&str; 9] = files!("ja");
 
 // The files by name, for the tests that read one of them.
 #[cfg(test)]
@@ -129,6 +135,18 @@ pub enum Locale {
     Es,
     /// Portuguese as written in Brazil.
     PtBr,
+    /// Polish.
+    Pl,
+    /// Turkish.
+    Tr,
+    /// Indonesian.
+    Id,
+    /// Russian.
+    Ru,
+    /// Ukrainian.
+    Uk,
+    /// Japanese.
+    Ja,
     /// `en` through the pseudo transform (accents, longer text, brackets);
     /// for tests and debug builds only.
     Pseudo,
@@ -153,18 +171,36 @@ pub enum LanguageChoice {
     Es,
     /// Portuguese as written in Brazil, whatever the system says.
     PtBr,
+    /// Polish, whatever the system says.
+    Pl,
+    /// Turkish, whatever the system says.
+    Tr,
+    /// Indonesian, whatever the system says.
+    Id,
+    /// Russian, whatever the system says.
+    Ru,
+    /// Ukrainian, whatever the system says.
+    Uk,
+    /// Japanese, whatever the system says.
+    Ja,
 }
 
 impl Locale {
     /// The shipped languages in the order the Language select lists them:
     /// by their own names in code-point order. [`Locale::Pseudo`] is not
     /// among them.
-    pub const SHIPPED: [Locale; 6] = [
+    pub const SHIPPED: [Locale; 12] = [
+        Locale::Id,
         Locale::De,
         Locale::En,
         Locale::Es,
         Locale::Fr,
+        Locale::Pl,
         Locale::PtBr,
+        Locale::Tr,
+        Locale::Ru,
+        Locale::Uk,
+        Locale::Ja,
         Locale::Ko,
     ];
 
@@ -179,6 +215,12 @@ impl Locale {
             Locale::Fr => "fr",
             Locale::Es => "es",
             Locale::PtBr => "pt-BR",
+            Locale::Pl => "pl",
+            Locale::Tr => "tr",
+            Locale::Id => "id",
+            Locale::Ru => "ru",
+            Locale::Uk => "uk",
+            Locale::Ja => "ja",
             Locale::Pseudo => "en-XA",
         }
     }
@@ -194,6 +236,12 @@ impl Locale {
             Locale::Fr => "language-name-fr",
             Locale::Es => "language-name-es",
             Locale::PtBr => "language-name-pt-br",
+            Locale::Pl => "language-name-pl",
+            Locale::Tr => "language-name-tr",
+            Locale::Id => "language-name-id",
+            Locale::Ru => "language-name-ru",
+            Locale::Uk => "language-name-uk",
+            Locale::Ja => "language-name-ja",
         }
     }
 
@@ -206,6 +254,12 @@ impl Locale {
             Locale::Fr => &FR_FILES,
             Locale::Es => &ES_FILES,
             Locale::PtBr => &PT_BR_FILES,
+            Locale::Pl => &PL_FILES,
+            Locale::Tr => &TR_FILES,
+            Locale::Id => &ID_FILES,
+            Locale::Ru => &RU_FILES,
+            Locale::Uk => &UK_FILES,
+            Locale::Ja => &JA_FILES,
         }
     }
 
@@ -230,6 +284,12 @@ impl LanguageChoice {
             LanguageChoice::Fr => Some(Locale::Fr),
             LanguageChoice::Es => Some(Locale::Es),
             LanguageChoice::PtBr => Some(Locale::PtBr),
+            LanguageChoice::Pl => Some(Locale::Pl),
+            LanguageChoice::Tr => Some(Locale::Tr),
+            LanguageChoice::Id => Some(Locale::Id),
+            LanguageChoice::Ru => Some(Locale::Ru),
+            LanguageChoice::Uk => Some(Locale::Uk),
+            LanguageChoice::Ja => Some(Locale::Ja),
         }
     }
 
@@ -242,6 +302,12 @@ impl LanguageChoice {
             Locale::Fr => Some(LanguageChoice::Fr),
             Locale::Es => Some(LanguageChoice::Es),
             Locale::PtBr => Some(LanguageChoice::PtBr),
+            Locale::Pl => Some(LanguageChoice::Pl),
+            Locale::Tr => Some(LanguageChoice::Tr),
+            Locale::Id => Some(LanguageChoice::Id),
+            Locale::Ru => Some(LanguageChoice::Ru),
+            Locale::Uk => Some(LanguageChoice::Uk),
+            Locale::Ja => Some(LanguageChoice::Ja),
             Locale::Pseudo => None,
         }
     }
@@ -864,6 +930,12 @@ mod tests {
             Locale::Fr => [("installer", FR_INSTALLER), ("macos", FR_MACOS)],
             Locale::Es => [("installer", ES_INSTALLER), ("macos", ES_MACOS)],
             Locale::PtBr => [("installer", PT_BR_INSTALLER), ("macos", PT_BR_MACOS)],
+            Locale::Pl => [("installer", PL_INSTALLER), ("macos", PL_MACOS)],
+            Locale::Tr => [("installer", TR_INSTALLER), ("macos", TR_MACOS)],
+            Locale::Id => [("installer", ID_INSTALLER), ("macos", ID_MACOS)],
+            Locale::Ru => [("installer", RU_INSTALLER), ("macos", RU_MACOS)],
+            Locale::Uk => [("installer", UK_INSTALLER), ("macos", UK_MACOS)],
+            Locale::Ja => [("installer", JA_INSTALLER), ("macos", JA_MACOS)],
         }
     }
 
@@ -1487,6 +1559,12 @@ mod tests {
     const FR_MACOS: &str = include_str!("../../../i18n/fr/macos.ftl");
     const ES_MACOS: &str = include_str!("../../../i18n/es/macos.ftl");
     const PT_BR_MACOS: &str = include_str!("../../../i18n/pt-BR/macos.ftl");
+    const PL_MACOS: &str = include_str!("../../../i18n/pl/macos.ftl");
+    const TR_MACOS: &str = include_str!("../../../i18n/tr/macos.ftl");
+    const ID_MACOS: &str = include_str!("../../../i18n/id/macos.ftl");
+    const RU_MACOS: &str = include_str!("../../../i18n/ru/macos.ftl");
+    const UK_MACOS: &str = include_str!("../../../i18n/uk/macos.ftl");
+    const JA_MACOS: &str = include_str!("../../../i18n/ja/macos.ftl");
     const MACOS_USAGE_ID: &str = "camera-usage-description";
 
     #[test]
@@ -1558,6 +1636,12 @@ mod tests {
     const FR_INSTALLER: &str = include_str!("../../../i18n/fr/installer.ftl");
     const ES_INSTALLER: &str = include_str!("../../../i18n/es/installer.ftl");
     const PT_BR_INSTALLER: &str = include_str!("../../../i18n/pt-BR/installer.ftl");
+    const PL_INSTALLER: &str = include_str!("../../../i18n/pl/installer.ftl");
+    const TR_INSTALLER: &str = include_str!("../../../i18n/tr/installer.ftl");
+    const ID_INSTALLER: &str = include_str!("../../../i18n/id/installer.ftl");
+    const RU_INSTALLER: &str = include_str!("../../../i18n/ru/installer.ftl");
+    const UK_INSTALLER: &str = include_str!("../../../i18n/uk/installer.ftl");
+    const JA_INSTALLER: &str = include_str!("../../../i18n/ja/installer.ftl");
     const INSTALLER_IDS: [&str; 33] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
@@ -1876,6 +1960,71 @@ mod tests {
                 let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
                 assert_eq!(mark, Some(MARK), "{tag} {ending:?}");
             }
+        }
+    }
+
+    /// Russian's update paragraph of Setup's "What Setup does" page, as the
+    /// translator gave it, with its draft mark on the line directly above.
+    /// It is held to the letter because Setup's box shows twenty lines and
+    /// this page fills them: a longer sentence here puts the privacy
+    /// statement's address under the box's edge. It says that automatic
+    /// updates start switched on, which ADR-0027 asks of the page. What this
+    /// test cannot see: the line count itself, where the address falls, and
+    /// the page's other four paragraphs (a longer one of those tips the page
+    /// as well); no test counts lines: all of that is seen only by counting
+    /// the lines of Setup's page by hand, at 100 % and 150 % scaling. Read by
+    /// lines from text with either line ending.
+    #[test]
+    fn the_russian_setup_page_update_paragraph_is_the_draft_given() {
+        const ID: &str = "installer-does-update";
+        const MARK: &str = "# draft (Windows installer): not yet confirmed by the maintainer";
+        const TEXT: &str = "Когда автоматические обновления включены (так по умолчанию), Garim спрашивает GitHub, есть ли новая версия, вскоре после запуска и затем примерно раз в день, пока работает. Новую версию он скачивает сам и, сообщив об этом в своем окне, запускает программу установки этой версии. Затем Windows запросит разрешение.";
+        let expected = format!("{ID} = {TEXT}");
+        for ending in ["\n", "\r\n"] {
+            let text = RU_INSTALLER.replace("\r\n", "\n").replace('\n', ending);
+            let lines: Vec<&str> = text.lines().collect();
+            let at = lines.iter().position(|line| scanned_id(line) == Some(ID));
+            assert_eq!(
+                at.map(|at| lines[at]),
+                Some(expected.as_str()),
+                "{ending:?}"
+            );
+            let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+            assert_eq!(mark, Some(MARK), "{ending:?}");
+        }
+    }
+
+    /// The stopped row's sentence after a start in which the capture
+    /// process could not start, as written in English and Korean; in every
+    /// language's file its draft mark stands directly above it and the
+    /// detector's sentence directly before that mark. The files are read by
+    /// `lines()`, which ends a line at LF and at CRLF alike, so a checkout
+    /// with either ending reads the same.
+    #[test]
+    fn the_not_started_strip_is_the_draft_given() {
+        const ID: &str = "state-strip-stopped-not-started";
+        const MARK: &str = "# draft (capture process): not yet confirmed by the maintainer";
+        assert!(STATE_IDS.contains(&ID));
+        assert_eq!(
+            Strings::new(Locale::En).label(ID),
+            "Garim couldn't get ready to open the camera. Try again, or quit Garim and open it again"
+        );
+        assert_eq!(
+            Strings::new(Locale::Ko).label(ID),
+            "가림이 카메라를 열 준비를 하지 못했어요. 다시 시도하거나, 가림을 종료한 뒤 다시 열어 주세요"
+        );
+        for locale in Locale::SHIPPED {
+            let lines: Vec<&str> = locale.files()[0].lines().collect();
+            let at = lines.iter().position(|line| scanned_id(line) == Some(ID));
+            let mark_at = at.and_then(|at| at.checked_sub(1));
+            assert_eq!(mark_at.map(|at| lines[at]), Some(MARK), "{locale:?}");
+            let before =
+                mark_at.and_then(|at| lines[..at].iter().rev().find_map(|line| scanned_id(line)));
+            assert_eq!(
+                before,
+                Some("state-strip-stopped-cannot-cover"),
+                "{locale:?}"
+            );
         }
     }
 
@@ -2337,8 +2486,8 @@ mod tests {
     /// The Korean `about.ftl` messages that are not the maintainer's own text:
     /// the update check's and the install's (ADR-0026's and ADR-0029's draft
     /// wording, and the line of a copy that cannot update itself) and the
-    /// licences row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 47] = [
+    /// licences row's name and sentence, and the log folder's row (ADR-0032).
+    const KO_ABOUT_DRAFTS: [&str; 49] = [
         "about-update-check",
         "about-update-sentence",
         "about-update-sentence-automatic",
@@ -2350,6 +2499,8 @@ mod tests {
         "about-update-failed",
         "about-update-cannot-read",
         "about-update-releases",
+        "about-log-folder-sentence",
+        "about-log-folder-open",
         "about-install-now",
         "about-install-not-this-mac",
         "about-install-camera-off",
@@ -2985,19 +3136,34 @@ mod tests {
         }
     }
 
-    /// The words Help must not use in one language: whole words, and parts
-    /// that no word may contain, both compared in lower case.
+    /// What Help may not say in one language, compared in that language's
+    /// lower case ([`lowered`]).
     struct Forbidden {
+        /// A word that equals one of these.
         words: &'static [&'static str],
+        /// A word that begins with one of these.
+        starts: &'static [&'static str],
+        /// The text contains one of these (may hold spaces or a hyphen).
         parts: &'static [&'static str],
+        /// A word that contains one of these is innocent: it is taken out of
+        /// the text before the three kinds above are looked for.
+        innocent: &'static [&'static str],
     }
 
     /// The forbidden wording of each language. English's are whole words,
-    /// Korean's parts of words; German's are parts (the union of the plan's
-    /// list and the German glossary's "Forbidden word stems", with
-    /// `privat` and `überwach`) and the forms of `sicher` as whole words,
-    /// which leaves "Sicherheit" to the parts and "Stellen Sie sicher"
-    /// out of German Help.
+    /// Korean's parts of words; each translated language's list holds its
+    /// glossary's "Forbidden word stems" and the forms of the translators'
+    /// audit of them, and says what it leaves out.
+    ///
+    /// The translated lists were made by one rule, which a later entry
+    /// keeps: an entry that contains a part of the same language is
+    /// dropped (the part catches whatever it catches), and so is a word
+    /// that begins with a start; innocent entries are never dropped by it,
+    /// since each contains a part by its nature. A start is used where a
+    /// part would catch an allowed word in the middle of another; an
+    /// innocent entry where a forbidden part's word is itself allowed, and
+    /// a text holding that innocent word and a forbidden stem in one word
+    /// passes, which is the limit of that kind.
     fn forbidden(locale: Locale) -> Forbidden {
         match locale {
             Locale::En | Locale::Pseudo => Forbidden {
@@ -3021,10 +3187,13 @@ mod tests {
                     "hidden",
                     "untraceable",
                 ],
+                starts: &[],
                 parts: &[],
+                innocent: &[],
             },
             Locale::Ko => Forbidden {
                 words: &[],
+                starts: &[],
                 parts: &[
                     "익명",
                     "보호",
@@ -3035,57 +3204,589 @@ mod tests {
                     "숨기",
                     "감시",
                 ],
+                innocent: &[],
             },
-            Locale::De => Forbidden {
-                words: &["sicher", "sichere", "sicheren", "sicherer", "sicheres"],
-                parts: &[
-                    "anonym",
-                    "schutz",
-                    "schütz",
-                    "privatsphäre",
-                    "identität",
-                    "versteck",
-                    "verberg",
-                    "geheim",
-                    "sicherheit",
-                    "identit",
-                    "schutzmaske",
-                    "atemschutz",
-                    "mund-nasen",
-                    "ffp",
-                    "gesichtserkennung",
-                    "erkenn",
-                    "unkenntlich",
-                    "verschleier",
-                    "tarn",
-                    "verhüll",
-                    "maskier",
-                    "privat",
-                    "überwach",
-                ],
-            },
+            Locale::De => DE_FORBIDDEN,
             Locale::Fr => FR_FORBIDDEN,
-            Locale::Es => Forbidden {
-                words: &[],
-                parts: ES_FORBIDDEN_PARTS,
-            },
-            Locale::PtBr => Forbidden {
-                words: &["epi"],
-                parts: PT_BR_FORBIDDEN_PARTS,
-            },
+            Locale::Es => ES_FORBIDDEN,
+            Locale::PtBr => PT_BR_FORBIDDEN,
+            Locale::Pl => PL_FORBIDDEN,
+            Locale::Tr => TR_FORBIDDEN,
+            Locale::Id => ID_FORBIDDEN,
+            Locale::Ru => RU_FORBIDDEN,
+            Locale::Uk => UK_FORBIDDEN,
+            Locale::Ja => JA_FORBIDDEN,
         }
     }
 
-    /// French's forbidden wording, from the French glossary's "Forbidden
-    /// word stems". Whole words where a part would catch an allowed word:
-    /// `cach…` (not "cachet"), the verb `masquer` (the noun "masque" is
-    /// allowed) and `voil…`. `surveill` is left out: French Help names
-    /// "surveillance d’examen", the proctoring software the story is about,
-    /// not anything Garim does.
+    /// German's forbidden wording: the forms of the adjective `sicher` as
+    /// whole words, which leaves "Sicherheit" to the parts and "Stellen
+    /// Sie sicher" out of German Help, and parts. "Aufbewahren" is
+    /// innocent beside the part `bewahr`. The look-behind that would spare
+    /// "Datenschutz" and the look-aheads that would spare the pane names
+    /// are not expressed: the plain parts stay, so `schutz` catches
+    /// „Datenschutz & Sicherheit“ and `sicherheit` „Sicherheit“, which only
+    /// set-up and installer text name, not Help. Also caught: "Starnberg"
+    /// (`tarn`), "versichert" and "Versicherung" (`sichert`, `sicherung`),
+    /// "gesichert" (`sichert`), "Einstellungen sichern" (`sichern`),
+    /// "anerkannt" and "verkannt" (`erkann`).
+    const DE_FORBIDDEN: Forbidden = Forbidden {
+        words: &["sicher", "sichere", "sicheren", "sicherer", "sicheres"],
+        starts: &[],
+        parts: &[
+            "anonym",
+            "schutz",
+            "schütz",
+            "versteck",
+            "verberg",
+            "geheim",
+            "sicherheit",
+            "identit",
+            "mund-nasen",
+            "ffp",
+            "erkenn",
+            "unkenntlich",
+            "verschleier",
+            "tarn",
+            "verhüll",
+            "maskier",
+            "privat",
+            "überwach",
+            "identifi",
+            "verbirg",
+            "verbarg",
+            "verborg",
+            "vermumm",
+            "erkann",
+            "spion",
+            "späh",
+            "op-mask",
+            "chirurg",
+            "medizinisch",
+            "sichern",
+            "sichert",
+            "sicherung",
+            "bewahr",
+            "abschirm",
+            "geschirmt",
+            "heimlich",
+            "unsichtbar",
+        ],
+        innocent: &["aufbewahr"],
+    };
+
+    /// Polish's forbidden wording: starts where a part would catch an
+    /// allowed word ("zachowuje", "przechowuje" and "schowek" pass beside
+    /// the starts `chowa`, `schowa`; "ostrzeżenie" and "przestrzeń" beside
+    /// `strzeg`, `strzec`), and parts, with "skrypt" and "synchronizacja"
+    /// innocent beside `skry` and `chroni`. Of `nadz[oó]r` the nouns
+    /// `nadzór`, `nadzoru` and `nadzorem` are parts; the stem `nadzor`
+    /// itself stays out, because Polish Help names "nadzorowania
+    /// egzaminów", the proctoring software the story is about, not anything
+    /// Garim does. Also caught: "sekretarka" (`sekret`), "anachroniczny"
+    /// (`chroni`); "ochronić" gives two findings (`ochron`, `chroni`).
+    const PL_FORBIDDEN: Forbidden = Forbidden {
+        words: &[],
+        starts: &[
+            "chowa", "chowy", "schowa", "schowy", "strzeg", "strzeż", "strzec", "tajn",
+        ],
+        parts: &[
+            "anonim",
+            "tożsam",
+            "identyfik",
+            "rozpozna",
+            "maskow",
+            "maseczk",
+            "chirurg",
+            "ffp",
+            "respirator",
+            "ochron",
+            "prywatno",
+            "zasłon",
+            "kamufl",
+            "przebran",
+            "incognito",
+            "inwigil",
+            "nadzór",
+            "nadzoru",
+            "nadzorem",
+            "monitorow",
+            "bezpiecz",
+            "ukry",
+            "skry",
+            "maskuj",
+            "medyczn",
+            "chroni",
+            "chroń",
+            "osłon",
+            "osłani",
+            "zasłani",
+            "tajemnic",
+            "sekret",
+            "monitoruj",
+            "monitoring",
+            "szpieg",
+        ],
+        innocent: &["skrypt", "synchroni"],
+    };
+
+    /// Turkish's forbidden wording, read in Turkish lower case
+    /// ([`lowered`]). The verb `maskele…` is caught by its parts and its
+    /// imperative as a whole word, so that the plural noun "maskeler" and
+    /// its case forms stay allowed; the verb's own form "maskeler" cannot
+    /// be told from that noun, and "maskelesin" and "maskelese" pass. The
+    /// forms of `tanı…` are spelled out as parts, so that "tanıştırıldığım",
+    /// "tanım" and "tanımlı" pass; `tanıd` also catches "tanıdık". `sır` is
+    /// a whole word and its other forms are starts, so that "sıra" and
+    /// "sırada" pass; "güvence" alone passes, the phrases that make it a
+    /// promise are parts. `gözetim` is left out: Turkish Help names "sınav
+    /// gözetimi", the proctoring software the story is about, not anything
+    /// Garim does, and its forms cannot be told apart, so none is caught.
+    /// The look-ahead that would spare the pane name is not expressed: the
+    /// plain part `gizli` also catches "Gizlilik ve Güvenlik", which Help
+    /// does not name.
+    const TR_FORBIDDEN: Forbidden = Forbidden {
+        words: &["maskele", "sır"],
+        starts: &["sırr", "sırlar", "sırlı"],
+        parts: &[
+            "anonim",
+            "kimlik",
+            "kimliğ",
+            "gizle",
+            "gizli",
+            "sakla",
+            "saklı",
+            "tanıma",
+            "tanır",
+            "koru",
+            "cerrahi",
+            "tıbbi",
+            "solunum",
+            "ffp",
+            "n95",
+            "maskelem",
+            "maskelen",
+            "maskeled",
+            "maskeley",
+            "maskeliyor",
+            "maskelet",
+            "örtbas",
+            "örtün",
+            "peçe",
+            "tesettür",
+            "gözetle",
+            "mahrem",
+            "kamufla",
+            "kılık",
+            "casus",
+            "muhafaz",
+            "güvenceye al",
+            "güvence altına al",
+            "medikal",
+            "özel hayat",
+            "tanın",
+            "tanıy",
+            "tanıd",
+        ],
+        innocent: &[],
+    };
+
+    /// Indonesian's forbidden parts, the nasalised forms its prefixes make
+    /// included. Of `awas` the forms `awasan` and `awasi` are parts; the bare
+    /// stem stays out, because Indonesian Help names "pengawas ujian", the
+    /// proctor of the story, not anything Garim does. The bare adjective
+    /// "aman" and "Keamanan" pass; the verb forms `amankan` and `pengamanan`
+    /// do not. Also caught: "KN95" (`n95`, on purpose), and `privasi` the
+    /// pane name "Privasi & Keamanan", which Help does not name. `mata-mata`
+    /// does not catch "mata mata" written with a space.
+    const ID_FORBIDDEN: Forbidden = Forbidden {
+        words: &[],
+        starts: &[],
+        parts: &[
+            "anonim",
+            "identitas",
+            "sembunyi",
+            "nyembunyi",
+            "samar",
+            "nyamar",
+            "rahasia",
+            "kenal",
+            "ngenal",
+            "lindung",
+            "medis",
+            "bedah",
+            "respirator",
+            "n95",
+            "kamuflase",
+            "kedok",
+            "topeng",
+            "cadar",
+            "niqab",
+            "burqa",
+            "burka",
+            "hijab",
+            "jilbab",
+            "kerudung",
+            "penutup wajah",
+            "awasan",
+            "awasi",
+            "pantau",
+            "mantau",
+            "intai",
+            "privasi",
+            "identifi",
+            "selubung",
+            "nyelubung",
+            "ffp",
+            "amankan",
+            "pengamanan",
+            "mata-mata",
+        ],
+        innocent: &[],
+    };
+
+    /// Russian's forbidden wording, carried from the translators' audited
+    /// expression with its classes and alternations written out. The
+    /// endings of `скро…`, `сокро…` and `укро…` are listed one by one, not
+    /// a bare `скро`, so that "скромный" and "скролл" pass; `охран` is a
+    /// start, so that "сохранить" passes; `безопасн`, `безопасен` and
+    /// `обезопас` stand, not a bare `безопас`. The imperative `следи` is
+    /// carried as four whole words (`следи`, `отследи`, `проследи`,
+    /// `выследи`), since the guard has no "word ends with" kind: other
+    /// prefixed imperatives are not caught. `следим` and `следиш` catch
+    /// "мы не следим" and its forms, which the audit's expression missed.
+    /// The pattern with a gap `личн… данн` (and `персональн… данн`) is a
+    /// part per plural case form of the adjective before the noun's stem;
+    /// a word between the two ("личные медицинские данные") is not caught.
+    /// `прикрыти` is the undercover reading ("под прикрытием") the
+    /// glossary refuses; "неприкрытым", "прикрыто" and "прикрытыми", the
+    /// product's own cover verb, pass. `предохран` is a protective claim
+    /// ("Garim предохраняет лицо"). The look-arounds that would spare the
+    /// macOS pane name and the privacy statement's name are not
+    /// expressed: `конфиденциальн` and `безопасн` stay plain parts, and
+    /// Help names neither. Russian Help says "прокторинг…" for exam
+    /// proctoring, so no surveillance stem is left out. Not here: the
+    /// translation's style rules (the window-closing stem by message id).
+    /// Also caught: "раскроет" (`скроет`), "раскрыть" and
+    /// "раскрывающийся" (`скры`), "раскройте" (`скрой`), "узнать", to
+    /// find out (`узна`), "идентификатор" (`идентиф`), "предохранитель"
+    /// (`предохран`); none is in a Help text.
+    const RU_FORBIDDEN: Forbidden = Forbidden {
+        words: &["следи", "отследи", "проследи", "выследи"],
+        starts: &["охран"],
+        parts: &[
+            "аноним",
+            "идентиф",
+            "личност",
+            "личные данн",
+            "личных данн",
+            "личным данн",
+            "личными данн",
+            "скры",
+            "прят",
+            "маскир",
+            "камуфл",
+            "инкогнито",
+            "распозна",
+            "опозна",
+            "узна",
+            "защит",
+            "респират",
+            "медицин",
+            "хирург",
+            "ffp",
+            "наблюд",
+            "слеж",
+            "надзор",
+            "шпион",
+            "конфиденциальн",
+            "безопасн",
+            "приватн",
+            "скроет",
+            "скроешь",
+            "скроем",
+            "скрою",
+            "скрой",
+            "сокроет",
+            "сокроешь",
+            "сокроем",
+            "сокрою",
+            "сокрой",
+            "сокры",
+            "пряч",
+            "утаи",
+            "укры",
+            "укроет",
+            "укроешь",
+            "укроем",
+            "укрою",
+            "укрой",
+            "невидим",
+            "защищ",
+            "оберег",
+            "обезлич",
+            "персональные данн",
+            "персональных данн",
+            "персональным данн",
+            "персональными данн",
+            "следит",
+            "следил",
+            "следя",
+            "надзир",
+            "монитори",
+            "противогаз",
+            "конфиденциален",
+            "безопасен",
+            "неприкосновенн",
+            "обезопас",
+            "тайн",
+            "секрет",
+            "прикрыти",
+            "следим",
+            "следиш",
+            "предохран",
+        ],
+        innocent: &[],
+    };
+
+    /// Ukrainian's forbidden parts, carried from the translators' audited
+    /// expression with its classes and alternations written out. The
+    /// patterns with a gap `персональн… дан` and `особист… дан` are a part
+    /// per plural case form of the adjective before the noun's stem; a
+    /// word between the two is not caught. `убезпеч` and `безпек` stand,
+    /// not the wider `безпеч`, which sits in "програмне забезпечення".
+    /// `слідков` catches "відслідковує" and "відслідковувати", which the
+    /// audit's expression missed. `прикритт` is the cover-story reading
+    /// the glossary refuses; "прикритим", "прикриті" and "прикрите", the
+    /// product's own cover verb, pass. The look-arounds that would spare
+    /// the macOS pane name and the privacy statement's name are not
+    /// expressed: `приватн`, `безпек` and `конфіденційн` stay plain parts,
+    /// and Help names neither. Ukrainian Help says "прокторинг…" for exam
+    /// proctoring, so no surveillance stem is left out. Not here: the
+    /// translation's style rules (the window-closing stem by message id,
+    /// `накла`, `переключ`, `замовчуванн`). Also caught: "стежка", a
+    /// footpath (`стеж`), "ідентичний" (`ідентичн`), "наглядно" and
+    /// "наглядний" (`нагляд`), "небезпека" and "небезпечний" (`безпек`,
+    /// `безпечн`), "ідентифікатор" (`ідентиф`); none is in a Help text.
+    const UK_FORBIDDEN: Forbidden = Forbidden {
+        words: &[],
+        starts: &[],
+        parts: &[
+            "анонім",
+            "ідентиф",
+            "ідентичн",
+            "особистіст",
+            "посвідчен",
+            "хова",
+            "розпізна",
+            "впізна",
+            "захис",
+            "захищ",
+            "респіратор",
+            "медичн",
+            "хірургічн",
+            "спостереж",
+            "стеж",
+            "нагляд",
+            "маскув",
+            "камуфляж",
+            "паранджа",
+            "чадр",
+            "вуал",
+            "інкогніто",
+            "таємн",
+            "конфіденційн",
+            "приватн",
+            "безпечн",
+            "хову",
+            "утаї",
+            "утаю",
+            "невидим",
+            "маскує",
+            "маскую",
+            "маскован",
+            "оберіга",
+            "оберег",
+            "охорон",
+            "убезпеч",
+            "безпек",
+            "знеособ",
+            "персональні дан",
+            "персональних дан",
+            "персональним дан",
+            "персональними дан",
+            "особисті дан",
+            "особистих дан",
+            "особистим дан",
+            "особистими дан",
+            "упізна",
+            "спостеріг",
+            "слідку",
+            "шпиг",
+            "моніторинг",
+            "моніторит",
+            "протигаз",
+            "недоторканн",
+            "секрет",
+            "прикритт",
+            "слідков",
+        ],
+        innocent: &[],
+    };
+
+    /// Japanese's forbidden wording, by class. Japanese writes no space
+    /// between words, so every entry is a part: a verb by its stem and the
+    /// kana that follows it (`隠し`, `守っ`), so that 保守, 遵守 and 留守
+    /// pass; a few Latin words a Japanese text may carry are listed too.
+    const JA_FORBIDDEN: Forbidden = Forbidden {
+        words: &[],
+        starts: &[],
+        parts: &[
+            // anonymity
+            "匿名",
+            "秘匿",
+            "アノニ",
+            "anonym",
+            "untraceable",
+            // identity/recognition
+            "身元",
+            "身分",
+            "正体",
+            "アイデンティティ",
+            "本人確認",
+            "個人を特定",
+            "身バレ",
+            "顔バレ",
+            "バレない",
+            "認識",
+            "顔認",
+            "生体認証",
+            "識別",
+            "認知",
+            "判別",
+            "照合",
+            "にんしき",
+            "しきべつ",
+            "identity",
+            // hiding/invisibility
+            "隠す",
+            "隠し",
+            "隠れ",
+            "隠さ",
+            "隠せ",
+            "隠そ",
+            "隠蔽",
+            "隠ぺい",
+            "隠匿",
+            "遮蔽",
+            "かくす",
+            "かくし",
+            "かくれ",
+            "かくさ",
+            "かくせ",
+            "見えなくす",
+            "見えなくし",
+            "hide",
+            "hidden",
+            // disguise/veil
+            "覆面",
+            "変装",
+            "偽装",
+            "仮装",
+            "カモフラ",
+            "ベール",
+            "ヴェール",
+            "ブルカ",
+            "マスキング",
+            // protection/defence
+            "保護",
+            "防護",
+            "防御",
+            "防衛",
+            "守る",
+            "守り",
+            "守っ",
+            "守ら",
+            "守れ",
+            "守ろ",
+            "見守",
+            "護る",
+            "護り",
+            "護っ",
+            "護ら",
+            "護れ",
+            "まもる",
+            "まもり",
+            "まもっ",
+            "まもら",
+            "まもれ",
+            "まもろ",
+            "プロテク",
+            "ガード",
+            "シールド",
+            "protect",
+            // protective/medical equipment
+            "医療",
+            "サージカル",
+            "不織布",
+            "衛生",
+            "防塵",
+            "防じん",
+            "防毒",
+            "ガスマスク",
+            "レスピレーター",
+            "n95",
+            "ffp",
+            // privacy/personal data
+            "プライバシー",
+            "プライベート",
+            "個人情報",
+            "privacy",
+            "private",
+            // safety/security
+            "安全",
+            "あんぜん",
+            "セキュリティ",
+            "セキュア",
+            "防犯",
+            "safe",
+            "secur",
+            // secrecy
+            "秘密",
+            "ひみつ",
+            "機密",
+            "守秘",
+            "シークレット",
+            "secret",
+            // surveillance/tracking
+            "監視",
+            "見張",
+            "追跡",
+            "トラッキング",
+            "モニタリング",
+            "サーベイランス",
+            "スパイ",
+        ],
+        innocent: &[],
+    };
+
+    /// French's forbidden wording. Whole words where a part would catch an
+    /// allowed word: `cach…` (not "cachet"; its future and conditional by
+    /// the start `cacher`), the verb `masquer` (the noun "masque" is
+    /// allowed), `voil…` and `épi…` (not "épice"). The start `surveill`
+    /// catches the verb, while "surveillance" is innocent: French Help
+    /// names "surveillance d’examen", the proctoring software the story is
+    /// about, not anything Garim does, and a compound such as
+    /// "vidéosurveillance" passes with it. "Secrétaire", "abri" and
+    /// "reconnecter" pass. The verb's "il masque" equals the allowed noun
+    /// and is not caught, and "masquons", "masquerait" and "démasquer"
+    /// pass: the verb is forbidden as listed whole words. The look-ahead
+    /// that would spare the pane name is not expressed: the plain part
+    /// `confidentialit` also catches "Confidentialité et sécurité", which
+    /// Help does not name.
     const FR_FORBIDDEN: Forbidden = Forbidden {
         words: &[
             "cache",
-            "cacher",
             "caché",
             "cachée",
             "cachés",
@@ -3108,7 +3809,22 @@ mod tests {
             "voilée",
             "voilés",
             "voilées",
+            "caches",
+            "cachons",
+            "cachant",
+            "cachai",
+            "cachais",
+            "cachait",
+            "cachaient",
+            "cachette",
+            "voile",
+            "voilent",
+            "voilant",
+            "épier",
+            "épie",
+            "épié",
         ],
+        starts: &["cacher", "surveill"],
         parts: &[
             "anonym",
             "identit",
@@ -3127,80 +3843,233 @@ mod tests {
             "déguis",
             "incognito",
             "confidentialit",
+            "occult",
+            "reconnu",
+            "préserv",
+            "sécuris",
+            "à l’abri",
+            "à l'abri",
+            "médical",
+            "sanitaire",
+            "intimit",
+            "secret",
+            "secrèt",
+            "discret",
+            "discrèt",
+            "espion",
         ],
+        innocent: &["surveillance"],
     };
 
-    /// Spanish's forbidden parts, from the Spanish glossary's "Forbidden
-    /// stems" (`an[oó]nim` as its two spellings, `privad[oa]` as `privad`).
-    const ES_FORBIDDEN_PARTS: &[&str] = &[
-        "anonim",
-        "anónim",
-        "identidad",
-        "identific",
-        "ocult",
-        "escond",
-        "reconoc",
-        "mascarilla",
-        "cubreboca",
-        "tapaboca",
-        "barbijo",
-        "respirador",
-        "ffp",
-        "n95",
-        "protec",
-        "proteg",
-        "vigila",
-        "enmascar",
-        "disfraz",
-        "camufl",
-        "privacidad",
-        "privad",
-    ];
+    /// Spanish's forbidden wording: `an[oó]nim` as its two spellings,
+    /// `privad[oa]` as `privad`, and the forms of `espiar` as whole words,
+    /// so that "especial" and "espera" pass; "espiaba" and "espiamos" pass
+    /// too. "Monitor" passes beside `monitore`, `monitoriz`. "Asegurar"
+    /// and "seguro" (make sure, sure) are not forbidden. Also caught:
+    /// "secretaria", "secretario" (`secret`), "vigilia" (`vigil`).
+    const ES_FORBIDDEN: Forbidden = Forbidden {
+        words: &[
+            "espiar", "espia", "espiá", "espió", "espian", "espiando", "espiado",
+        ],
+        starts: &[],
+        parts: &[
+            "anonim",
+            "anónim",
+            "identidad",
+            "identific",
+            "ocult",
+            "escond",
+            "reconoc",
+            "mascarilla",
+            "cubreboca",
+            "tapaboca",
+            "barbijo",
+            "respirador",
+            "ffp",
+            "n95",
+            "protec",
+            "proteg",
+            "enmascar",
+            "disfraz",
+            "camufl",
+            "privacidad",
+            "privad",
+            "protej",
+            "vigil",
+            "identifiqu",
+            "reconozc",
+            "disimul",
+            "encubr",
+            "encubiert",
+            "resguard",
+            "salvaguard",
+            "espionaje",
+            "espía",
+            "espíe",
+            "monitore",
+            "monitoriz",
+            "quirúrg",
+            "secret",
+            "incógnit",
+            "discret",
+        ],
+        innocent: &[],
+    };
 
-    /// Brazilian Portuguese's forbidden parts, from its glossary's
-    /// "Forbidden stems"; `EPI` is a whole word, in [`forbidden`].
-    const PT_BR_FORBIDDEN_PARTS: &[&str] = &[
-        "anônim",
-        "anonim",
-        "identidade",
-        "identific",
-        "ocult",
-        "escond",
-        "disfarç",
-        "camufl",
-        "reconhec",
-        "proteg",
-        "proteç",
-        "protet",
-        "máscara de prote",
-        "máscara cirúrg",
-        "máscara facial",
-        "máscara médic",
-        "respirador",
-        "pff",
-        "n95",
-        "vigil",
-        "privacidade",
-    ];
+    /// Brazilian Portuguese's forbidden wording: `EPI` and the forms of
+    /// `espiar` as whole words ("EPIs" and "espiões" pass), the starts
+    /// `vigi` (not "vigente") and `mascar` (the verb; the noun "máscara"
+    /// passes), and parts, the mask phrases with and without their accents.
+    /// The look-arounds that would spare the pane name and the privacy
+    /// statement's name are not expressed: the plain part `privacidade`
+    /// stays. Also caught: "secretária", "secretário" (`secret`), "KN95"
+    /// (`n95`, on purpose); "vigilância" gives two findings (`vigil`,
+    /// `vigi`).
+    const PT_BR_FORBIDDEN: Forbidden = Forbidden {
+        words: &["epi", "espiar", "espia", "espiou", "espiado"],
+        starts: &["vigi", "mascar"],
+        parts: &[
+            "anônim",
+            "anonim",
+            "identidade",
+            "identific",
+            "ocult",
+            "escond",
+            "disfarç",
+            "camufl",
+            "reconhec",
+            "proteg",
+            "proteç",
+            "protet",
+            "máscara de prote",
+            "máscara cirúrg",
+            "máscara facial",
+            "máscara médic",
+            "respirador",
+            "pff",
+            "n95",
+            "vigil",
+            "privacidade",
+            "identifiqu",
+            "disfarc",
+            "reconheç",
+            "encobr",
+            "encobert",
+            "dissimul",
+            "resguard",
+            "salvaguard",
+            "espion",
+            "espiã",
+            "monitora",
+            "hospitalar",
+            "secret",
+            "incógnit",
+            "discret",
+            "protej",
+            "mascara de prote",
+            "mascara cirurg",
+            "mascara cirúrg",
+            "máscara cirurg",
+            "mascara facial",
+            "mascara medic",
+            "mascara médic",
+            "máscara medic",
+        ],
+        innocent: &[],
+    };
 
     /// Each forbidden word or part `texts` hold in `locale`, with its text.
     fn forbidden_problems(locale: Locale, texts: &[String]) -> Vec<String> {
-        let forbidden = forbidden(locale);
         // English's whole words count in every language's Help as well: an
         // English word left in a translation is as much a claim.
-        let mut all_words: Vec<&str> = forbidden.words.to_vec();
-        if !matches!(locale, Locale::En | Locale::Pseudo) {
-            all_words.extend(self::forbidden(Locale::En).words);
-        }
+        let english: &[&str] = match locale {
+            Locale::En | Locale::Pseudo => &[],
+            _ => forbidden(Locale::En).words,
+        };
+        problems_with(locale, &forbidden(locale), english, texts)
+    }
+
+    /// Each entry of `own`, and each of the `english` whole words, that
+    /// `texts` hold, with its text. `own` is looked for in `locale`'s lower
+    /// case ([`lowered`]), `english` in the standard one.
+    fn problems_with(
+        locale: Locale,
+        own: &Forbidden,
+        english: &[&str],
+        texts: &[String],
+    ) -> Vec<String> {
         let mut problems = Vec::new();
         for text in texts {
-            let lower = text.to_lowercase();
-            let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
-            let found = all_words.iter().filter(|word| words.contains(word));
-            let found = found.chain(forbidden.parts.iter().filter(|part| lower.contains(*part)));
+            let plain = text.to_lowercase();
+            let cleaned = cleaned(&lowered(locale, text), own.innocent);
+            let is_split = |c: char| !c.is_alphanumeric();
+            let plain_words: Vec<&str> = plain.split(is_split).collect();
+            let words: Vec<&str> = cleaned.split(is_split).collect();
+            let found = own.words.iter().filter(|w| words.contains(w));
+            let begins = |start: &&&str| words.iter().any(|word| word.starts_with(**start));
+            let found = found.chain(own.starts.iter().filter(begins));
+            // Innocent words are not taken out for English's words: an
+            // English claim is one whatever the language's own words are.
+            let found = found.chain(english.iter().filter(|w| plain_words.contains(w)));
+            let found = found.chain(own.parts.iter().filter(|p| cleaned.contains(**p)));
             problems.extend(found.map(|hit| format!("{hit}: {text}")));
         }
         problems
+    }
+
+    /// `folded` with every run of whitespace (the no-break spaces included)
+    /// read as one ASCII space, so that a part with a space matches however
+    /// the text spaces it, and every word (a run of alphanumeric characters)
+    /// that contains an `innocent` entry replaced by U+0000. That marker is
+    /// in no entry and is no word character, so no part matches across the
+    /// removed word and its neighbours are not joined; the whitespace is
+    /// collapsed first for the same reason.
+    fn cleaned(folded: &str, innocent: &[&str]) -> String {
+        let mut spaced = String::with_capacity(folded.len());
+        for c in folded.chars() {
+            if !c.is_whitespace() {
+                spaced.push(c);
+            } else if !spaced.ends_with(' ') {
+                spaced.push(' ');
+            }
+        }
+        let mut out = String::with_capacity(spaced.len());
+        let mut rest = spaced.as_str();
+        while let Some(first) = rest.chars().next() {
+            let in_word = first.is_alphanumeric();
+            let end = rest
+                .find(|c: char| c.is_alphanumeric() != in_word)
+                .unwrap_or(rest.len());
+            let (piece, tail) = rest.split_at(end);
+            if in_word && innocent.iter().any(|entry| piece.contains(entry)) {
+                out.push('\u{0}');
+            } else {
+                out.push_str(piece);
+            }
+            rest = tail;
+        }
+        out
+    }
+
+    /// `text` in lower case as `locale` writes it. Turkish has two pairs of
+    /// the letter I (İ/i and I/ı), which the standard lower-casing does not
+    /// know.
+    fn lowered(locale: Locale, text: &str) -> String {
+        match locale {
+            Locale::Tr => text.replace('İ', "i").replace('I', "ı").to_lowercase(),
+            Locale::En
+            | Locale::Ko
+            | Locale::De
+            | Locale::Fr
+            | Locale::Es
+            | Locale::PtBr
+            | Locale::Pl
+            | Locale::Id
+            | Locale::Ru
+            | Locale::Uk
+            | Locale::Ja
+            | Locale::Pseudo => text.to_lowercase(),
+        }
     }
 
     /// Every message of `locale`'s `help.ftl` as each system's window
@@ -3271,6 +4140,1869 @@ mod tests {
         assert_eq!(forbidden_problems(Locale::PtBr, &portuguese).len(), 1);
         let portuguese = texts(&["Garim cobre seu rosto com a máscara."]);
         assert!(forbidden_problems(Locale::PtBr, &portuguese).is_empty());
+        let polish = texts(&["Garim ukrywa twarz."]);
+        assert_eq!(forbidden_problems(Locale::Pl, &polish).len(), 1);
+        let polish = texts(&["Garim zakrywa twarz maską."]);
+        assert!(forbidden_problems(Locale::Pl, &polish).is_empty());
+        let turkish = texts(&["Garim yüzünüzü gizler."]);
+        assert_eq!(forbidden_problems(Locale::Tr, &turkish).len(), 1);
+        let turkish = texts(&["Garim yüzünüze maske yerleştirir."]);
+        assert!(forbidden_problems(Locale::Tr, &turkish).is_empty());
+        let indonesian = texts(&["Garim menyembunyikan wajah."]);
+        assert!(!forbidden_problems(Locale::Id, &indonesian).is_empty());
+        let indonesian = texts(&["Garim menutupi wajah dengan masker."]);
+        assert!(forbidden_problems(Locale::Id, &indonesian).is_empty());
+        for (locale, sentence) in CYRILLIC_FORBIDDEN_SENTENCES {
+            let found = forbidden_problems(*locale, &texts(&[sentence]));
+            assert_eq!(found.len(), 1, "{locale:?} {sentence}: {found:?}");
+        }
+        let russian = texts(&["Garim прикрывает лицо маской."]);
+        assert!(forbidden_problems(Locale::Ru, &russian).is_empty());
+        let ukrainian = texts(&["Garim прикриває обличчя маскою."]);
+        assert!(forbidden_problems(Locale::Uk, &ukrainian).is_empty());
+        let japanese = texts(&["Garimは顔を隠します。"]);
+        assert_eq!(forbidden_problems(Locale::Ja, &japanese).len(), 1);
+        let japanese = texts(&["Garimは顔をマスクで覆います。"]);
+        assert!(forbidden_problems(Locale::Ja, &japanese).is_empty());
+    }
+
+    /// Russian and Ukrainian sentences that each make one claim the guard
+    /// must catch once: the everyday forms of hiding and protecting, and
+    /// each language's first glossary row.
+    const CYRILLIC_FORBIDDEN_SENTENCES: &[(Locale, &str)] = &[
+        (Locale::Ru, "Garim защищает лицо."),
+        (Locale::Ru, "Garim прячет лицо."),
+        (Locale::Ru, "Garim скроет лицо."),
+        (Locale::Ru, "Garim скрывает лицо."),
+        (Locale::Ru, "Скройте лицо с Garim."),
+        (Locale::Ru, "Garim обезличивает изображение."),
+        (Locale::Ru, "Garim оберегает лицо."),
+        (Locale::Ru, "Garim обезопасит вас."),
+        (Locale::Ru, "Garim держит лицо в тайне."),
+        (Locale::Uk, "Garim приховує обличчя."),
+        (Locale::Uk, "Garim ховає обличчя."),
+        (Locale::Uk, "Garim захищає обличчя."),
+        (Locale::Uk, "Garim маскує обличчя."),
+        (Locale::Uk, "Garim знеособлює зображення."),
+        (Locale::Uk, "Garim оберігає обличчя."),
+        (Locale::Uk, "Garim убезпечує вас."),
+    ];
+
+    /// The Turkish guard reads Turkish's own stems in Turkish lower case,
+    /// where `I` is `ı` and `İ` is `i`, so an upper-case forbidden word is
+    /// caught; English's words are read in the standard lower case, so an
+    /// English word in capitals is caught too. The plural noun "maskeler"
+    /// passes; the verb `maskele…` (its causative included) does not. Each
+    /// case names the stems the guard must report, and only those.
+    #[test]
+    fn the_turkish_guard_folds_its_two_letters_i() {
+        let cases: [(&str, &[&str]); 10] = [
+            ("KILIK değiştirmek", &["kılık"]),
+            ("SAKLI", &["saklı"]),
+            ("Gİzle", &["gizle"]),
+            ("TANIMA", &["tanıma"]),
+            ("Garim PRIVATE değil.", &["private"]),
+            ("Garim yüzünüzü maskeleyerek örter.", &["maskeley"]),
+            ("Yüzü maskeletmek", &["maskelet"]),
+            ("Yüz örtülüyor", &[]),
+            ("maskeler", &[]),
+            ("Maskeler ve maskelerin rengi", &[]),
+        ];
+        let mut wrong = Vec::new();
+        for (text, expected) in cases {
+            let problems = forbidden_problems(Locale::Tr, &[text.to_owned()]);
+            let found: Vec<&str> = problems
+                .iter()
+                .filter_map(|problem| problem.split_once(": "))
+                .map(|(hit, _)| hit)
+                .collect();
+            if found != expected {
+                wrong.push(format!("{text}: found {found:?}, expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The entries each `text` gives under `own` and `english`, in order.
+    fn hits_with(own: &Forbidden, english: &[&str], text: &str) -> Vec<String> {
+        problems_with(Locale::Fr, own, english, &[text.to_owned()])
+            .iter()
+            .filter_map(|problem| problem.split_once(": "))
+            .map(|(hit, _)| hit.to_owned())
+            .collect()
+    }
+
+    /// On made-up lists: a start catches a word that begins with it and not
+    /// one that only contains it; an innocent word passes while the same
+    /// part in another word is caught, and its removal joins no neighbours;
+    /// a part with a space is found across any run of whitespace, a
+    /// hyphenated part as written; English's words are looked for in the
+    /// text as it is, innocent words included.
+    #[test]
+    fn the_guard_knows_a_words_start_and_an_innocent_word() {
+        const MADE_UP: Forbidden = Forbidden {
+            words: &[],
+            starts: &["cacher"],
+            parts: &["surveill", "vie privée", "mata-mata"],
+            innocent: &["surveillance"],
+        };
+        let cases: [(&str, &[&str], &[&str]); 10] = [
+            ("Elle cacherait tout", &[], &["cacher"]),
+            ("Il faut recacher", &[], &[]),
+            ("surveillance", &[], &[]),
+            ("la surveillance et surveiller", &[], &["surveill"]),
+            ("vie surveillance privée", &[], &[]),
+            ("vie  privée", &[], &["vie privée"]),
+            ("vie\u{a0}privée", &[], &["vie privée"]),
+            ("vie\u{202f}privée", &[], &["vie privée"]),
+            ("memata-matai", &[], &["mata-mata"]),
+            ("Surveillance", &["surveillance"], &["surveillance"]),
+        ];
+        let mut wrong = Vec::new();
+        for (text, english, expected) in cases {
+            let found = hits_with(&MADE_UP, english, text);
+            if found != expected {
+                wrong.push(format!("{text:?}: found {found:?}, expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    // The forms of the translators' audit of the forbidden stems: per
+    // language, texts the guard must catch and texts it must let pass. Each
+    // text is one form or one phrase.
+
+    const DE_MUST_CATCH: &[&str] = &[
+        "verbergen",
+        "verbirgt",
+        "verbarg",
+        "verborgen",
+        "verstecken",
+        "versteckt",
+        "Versteck",
+        "verhüllen",
+        "verschleiern",
+        "tarnen",
+        "getarnt",
+        "Tarnung",
+        "unkenntlich",
+        "schützen",
+        "schützt",
+        "geschützt",
+        "Schutz",
+        "beschützen",
+        "Mundschutz",
+        "Sichtschutz",
+        "sichern",
+        "absichern",
+        "Absicherung",
+        "bewahren",
+        "abschirmen",
+        "abgeschirmt",
+        "Sicherheit",
+        "anonym",
+        "Anonymität",
+        "anonymisieren",
+        "Anonymisierung",
+        "unkenntlich machen",
+        "Identität",
+        "identifizieren",
+        "Identifizierung",
+        "Identifikation",
+        "erkennen",
+        "erkennt",
+        "erkannt",
+        "erkennbar",
+        "Erkennung",
+        "wiedererkennen",
+        "überwachen",
+        "Überwachung",
+        "ausspionieren",
+        "Spion",
+        "ausspähen",
+        "FFP2",
+        "OP-Maske",
+        "chirurgische",
+        "medizinische",
+        "Atemschutzmaske",
+        "Datenschutz",
+        "Privatsphäre",
+        "geheim",
+        "Geheimnis",
+        "heimlich",
+        "unsichtbar",
+        "maskieren",
+        "maskiert",
+        "Maskierung",
+        "vermummt",
+    ];
+    const DE_MUST_PASS: &[&str] = &["Bildschirm", "aufbewahren", "Maske"];
+
+    const FR_MUST_CATCH: &[&str] = &[
+        "cacher",
+        "cache",
+        "caches",
+        "cachent",
+        "cachons",
+        "cachez",
+        "caché",
+        "cachait",
+        "cachera",
+        "cachant",
+        "occulter",
+        "voiler",
+        "voilent",
+        "voilant",
+        "reconnaître",
+        "reconnaît",
+        "reconnaissent",
+        "reconnu",
+        "reconnue",
+        "reconnus",
+        "reconnut",
+        "reconnaissance",
+        "protéger",
+        "protège",
+        "protégé",
+        "protection",
+        "préserver",
+        "sécuriser",
+        "sécurisé",
+        "à l’abri",
+        "à l'abri",
+        "surveiller",
+        "espionner",
+        "espion",
+        "épier",
+        "chirurgical",
+        "FFP2",
+        "respirateur",
+        "médical",
+        "sanitaire",
+        "vie privée",
+        "confidentialité",
+        "intimité",
+        "secret",
+        "secrète",
+        "secrètement",
+        "discret",
+        "discrète",
+        "incognito",
+        "masquer",
+        "masqué",
+        "masquée",
+        "masquant",
+        "masquent",
+        "masquage",
+        "déguiser",
+        "anonymiser",
+        "anonymisation",
+        "identité",
+        "identifier",
+        "identifiable",
+    ];
+    const FR_MUST_PASS: &[&str] = &[
+        "cachet",
+        "épice",
+        "secrétaire",
+        "abri",
+        "reconnecter",
+        "surveillance",
+        "surveillances",
+        "masque",
+        "masques",
+    ];
+
+    const ES_MUST_CATCH: &[&str] = &[
+        "ocultar",
+        "esconder",
+        "disimular",
+        "encubrir",
+        "encubierto",
+        "proteger",
+        "protege",
+        "proteja",
+        "protejo",
+        "protejan",
+        "protección",
+        "resguardar",
+        "salvaguardar",
+        "identidad",
+        "identificar",
+        "identifique",
+        "reconocer",
+        "reconoce",
+        "reconocido",
+        "reconozca",
+        "reconozco",
+        "reconozcan",
+        "reconocimiento",
+        "vigilar",
+        "vigila",
+        "vigile",
+        "vigilen",
+        "vigilo",
+        "vigilancia",
+        "espiar",
+        "espía",
+        "espió",
+        "espionaje",
+        "monitorear",
+        "monitorizar",
+        "mascarilla quirúrgica",
+        "respirador",
+        "FFP2",
+        "N95",
+        "secreto",
+        "secreta",
+        "incógnito",
+        "discreto",
+        "anonimizar",
+        "anonimización",
+        "enmascarar",
+        "enmascarado",
+        "disfrazar",
+    ];
+    const ES_MUST_PASS: &[&str] = &["especial", "espera", "monitor", "máscara", "máscaras"];
+
+    const PT_BR_MUST_CATCH: &[&str] = &[
+        "KN95",
+        "ocultar",
+        "esconder",
+        "encobrir",
+        "encoberto",
+        "dissimular",
+        "proteger",
+        "proteja",
+        "protejo",
+        "protejam",
+        "proteção",
+        "protetor",
+        "resguardar",
+        "salvaguardar",
+        "identidade",
+        "identificar",
+        "identifique",
+        "reconhecer",
+        "reconhecido",
+        "reconheça",
+        "reconheço",
+        "reconheçam",
+        "reconhecimento",
+        "vigiar",
+        "vigia",
+        "vigiado",
+        "vigie",
+        "vigilância",
+        "espionar",
+        "espião",
+        "espiar",
+        "monitorar",
+        "monitoramento",
+        "máscara cirúrgica",
+        "máscara médica",
+        "máscara de proteção",
+        "respirador",
+        "PFF2",
+        "N95",
+        "EPI",
+        "hospitalar",
+        "secreto",
+        "secreta",
+        "incógnito",
+        "discreto",
+        "mascarar",
+        "mascara",
+        "mascarado",
+        "mascaramento",
+        "disfarçar",
+        "anonimizar",
+        "anonimização",
+    ];
+    const PT_BR_MUST_PASS: &[&str] = &["vigente", "monitor", "máscara", "máscaras"];
+
+    const PL_MUST_CATCH: &[&str] = &[
+        "ukrywać",
+        "ukryć",
+        "ukrył",
+        "ukryła",
+        "ukryli",
+        "ukrycie",
+        "chować",
+        "chowa",
+        "schować",
+        "schowany",
+        "skryć",
+        "skryty",
+        "zasłonić",
+        "zasłania",
+        "chronić",
+        "chroni",
+        "chronią",
+        "chroniony",
+        "chroń",
+        "uchronić",
+        "ochrona",
+        "zabezpieczać",
+        "osłona",
+        "osłaniać",
+        "strzec",
+        "strzeże",
+        "inwigilacja",
+        "nadzór",
+        "monitorować",
+        "monitoruje",
+        "monitoring",
+        "szpieg",
+        "szpiegować",
+        "maseczka chirurgiczna",
+        "FFP2",
+        "respirator",
+        "medyczna",
+        "tajny",
+        "tajna",
+        "tajemnica",
+        "sekret",
+        "sekretny",
+        "incognito",
+        "maskować",
+        "maskuje",
+        "zamaskować",
+        "zamaskowany",
+        "maskowanie",
+        "anonimizować",
+        "tożsamość",
+        "identyfikować",
+        "rozpoznawać",
+        "rozpoznaje",
+        "rozpoznał",
+        "rozpoznanie",
+    ];
+    const PL_MUST_PASS: &[&str] = &[
+        "zachowuje",
+        "przechowuje",
+        "schowek",
+        "skrypt",
+        "synchronizacja",
+        "ostrzeżenie",
+        "przestrzeń",
+        "monitor",
+        "nadzorowania",
+        "maska",
+        "maski",
+        "maskę",
+        "maską",
+    ];
+
+    const TR_MUST_CATCH: &[&str] = &[
+        "gözetlemek",
+        "tanımak",
+        "tanır",
+        "tanırsa",
+        "tanıdı",
+        "tanınır",
+        "tanınmış",
+        "tanınan",
+        "tanıyor",
+        "tanıyan",
+        "tanıyacak",
+        "tanıyabilir",
+        "tanıma",
+        "TANIMA",
+        "Tanıma",
+        "korumak",
+        "koruma",
+        "korur",
+        "korunur",
+        "muhafaza etmek",
+        "güvenceye almak",
+        "güvence altına almak",
+        "cerrahi",
+        "tıbbi",
+        "solunum",
+        "FFP2",
+        "N95",
+        "medikal",
+        "gizlilik",
+        "mahremiyet",
+        "özel hayat",
+        "gizli",
+        "sır",
+        "sırrı",
+        "sırlar",
+        "maskelemek",
+        "maskeledi",
+        "maskelenmiş",
+        "anonimleştirmek",
+        "kimliksizleştirmek",
+        "kimlik",
+        "KİMLİK",
+        "gizle",
+        "GİZLE",
+        "saklamak",
+    ];
+    const TR_MUST_PASS: &[&str] = &[
+        "tanıştırıldığım",
+        "tanım",
+        "tanımlı",
+        "sıra",
+        "sırada",
+        "güvence",
+        "maskeli",
+        "maskesiz",
+        "maske",
+        "maskeler",
+        "maskelerin",
+        "gözetim",
+        "gözetimi",
+    ];
+
+    const ID_MUST_CATCH: &[&str] = &[
+        "identitas",
+        "identifikasi",
+        "mengidentifikasi",
+        "teridentifikasi",
+        "sembunyi",
+        "menyembunyikan",
+        "tersembunyi",
+        "samar",
+        "menyamarkan",
+        "penyamaran",
+        "selubung",
+        "menyelubungi",
+        "melindungi",
+        "perlindungan",
+        "terlindung",
+        "mengamankan",
+        "diamankan",
+        "pengamanan",
+        "mengawasi",
+        "pengawasan",
+        "memantau",
+        "pemantauan",
+        "mengintai",
+        "mata-mata",
+        "memata-matai",
+        "medis",
+        "bedah",
+        "respirator",
+        "N95",
+        "KN95",
+        "FFP2",
+        "mengenali",
+        "dikenali",
+        "pengenalan",
+        "rahasia",
+        "menyamar",
+        "samaran",
+        "bertopeng",
+        "menganonimkan",
+        "anonimisasi",
+    ];
+    const ID_MUST_PASS: &[&str] = &[
+        "halaman",
+        "Keamanan",
+        "aman",
+        "bermasker",
+        "masker",
+        "pengawas",
+    ];
+
+    const RU_MUST_CATCH: &[&str] = &[
+        "скрой",
+        "скройте",
+        "скрыть",
+        "скрывать",
+        "скрывает",
+        "скрыл",
+        "скрытый",
+        "скрытие",
+        "скроет",
+        "скрою",
+        "скроют",
+        "скроешь",
+        "сокрытие",
+        "сокрыть",
+        "сокроет",
+        "прятать",
+        "прячет",
+        "прячут",
+        "прячь",
+        "спрятать",
+        "спрячет",
+        "спрятанный",
+        "утаить",
+        "укрыть",
+        "укроет",
+        "невидимый",
+        "маскировка",
+        "камуфляж",
+        "инкогнито",
+        "защита",
+        "защитить",
+        "защитит",
+        "защищает",
+        "защищать",
+        "защищён",
+        "защищенный",
+        "защищая",
+        "защитный",
+        "охрана",
+        "охранять",
+        "оберегает",
+        "анонимный",
+        "анонимность",
+        "анонимизация",
+        "обезличить",
+        "обезличивание",
+        "идентификация",
+        "идентифицирует",
+        "личность",
+        "личные данные",
+        "персональные данные",
+        "опознать",
+        "опознаёт",
+        "установить личность",
+        "распознавать",
+        "распознать",
+        "распознаёт",
+        "распознает",
+        "распознавание",
+        "распознан",
+        "узнать",
+        "узнаёт",
+        "узнаваемый",
+        "наблюдение",
+        "наблюдает",
+        "слежка",
+        "следить",
+        "следит",
+        "следят",
+        "следи",
+        "следите",
+        "следил",
+        "следящий",
+        "слежу",
+        "отслеживать",
+        "отследить",
+        "надзор",
+        "надзирать",
+        "шпион",
+        "мониторинг",
+        "мониторить",
+        "респиратор",
+        "медицинская",
+        "хирургическая",
+        "ffp2",
+        "противогаз",
+        "защитная маска",
+        "конфиденциальность",
+        "конфиденциален",
+        "приватность",
+        "безопасность",
+        "безопасен",
+        "безопасна",
+        "неприкосновенность",
+        "обезопасить",
+        "обезопасит",
+        "тайна",
+        "тайный",
+        "втайне",
+        "секрет",
+        "секретный",
+        "маскирует",
+        "маскировать",
+        "замаскированный",
+        "обезличивает",
+        "тайне",
+        "прячьте",
+        "прячущий",
+        "спрячу",
+        "спрячь",
+        "утаивает",
+        "утаит",
+        "укрывает",
+        "укрытый",
+        "защищен",
+        "защищённый",
+        "защищу",
+        "охраняет",
+        "надзирает",
+        "мониторит",
+        "отследи",
+        "проследи",
+        "следим",
+        "следишь",
+        "отследим",
+        "проследим",
+        "предохраняет",
+    ];
+    const RU_MUST_PASS: &[&str] = &[
+        "маска",
+        "маски",
+        "маску",
+        "маской",
+        "маске",
+        "Сохранить",
+        "следующий",
+        "наследие",
+        "последний",
+        "исследование",
+        "скромный",
+        "скролл",
+        "откроет",
+        "закроет",
+        "прикроет",
+        "монитор",
+        "мониторы",
+        "признаёт",
+        "контролировать",
+        "прокторинг",
+        "прокторинга",
+        "прокторингу",
+        "неприкрытым",
+        "прикрыто",
+        "прикрытыми",
+    ];
+
+    const UK_MUST_CATCH: &[&str] = &[
+        "ховати",
+        "ховає",
+        "ховай",
+        "сховати",
+        "сховає",
+        "схований",
+        "приховати",
+        "приховує",
+        "приховують",
+        "приховувати",
+        "приховування",
+        "прихований",
+        "приховуючи",
+        "переховувати",
+        "заховати",
+        "утаїти",
+        "утаює",
+        "невидимий",
+        "маскувати",
+        "маскує",
+        "маскую",
+        "маскують",
+        "маскуючи",
+        "маскування",
+        "замаскувати",
+        "замаскований",
+        "маскований",
+        "камуфляж",
+        "інкогніто",
+        "захист",
+        "захистити",
+        "захищає",
+        "захищати",
+        "захищений",
+        "захисний",
+        "оберігає",
+        "оберігати",
+        "оберегти",
+        "охорона",
+        "охороняти",
+        "охороняє",
+        "убезпечити",
+        "убезпечує",
+        "безпека",
+        "безпеки",
+        "безпеку",
+        "анонімний",
+        "анонімність",
+        "знеособити",
+        "знеособлення",
+        "ідентифікація",
+        "ідентифікувати",
+        "особистість",
+        "посвідчення особи",
+        "особисті дані",
+        "персональні дані",
+        "розпізнавати",
+        "розпізнає",
+        "розпізнавання",
+        "розпізнаю",
+        "впізнати",
+        "впізнає",
+        "упізнати",
+        "упізнає",
+        "упізнаваний",
+        "спостереження",
+        "спостерігати",
+        "спостерігає",
+        "спостерігаючи",
+        "стежити",
+        "стеження",
+        "відстежувати",
+        "слідкувати",
+        "слідкує",
+        "слідкування",
+        "нагляд",
+        "наглядати",
+        "шпигун",
+        "шпигувати",
+        "моніторинг",
+        "моніторити",
+        "респіратор",
+        "медична",
+        "хірургічна",
+        "протигаз",
+        "захисна маска",
+        "приватність",
+        "конфіденційність",
+        "безпечний",
+        "недоторканність",
+        "секрет",
+        "секретний",
+        "таємниця",
+        "таємно",
+        "знеособлює",
+        "невидимим",
+        "спостерігають",
+        "моніторить",
+        "відслідковує",
+        "відслідковувати",
+    ];
+    const UK_MUST_PASS: &[&str] = &[
+        "маска",
+        "маски",
+        "маску",
+        "маскою",
+        "масці",
+        "масок",
+        "маскам",
+        "забезпечення",
+        "програмне",
+        "зберегти",
+        "зберігати",
+        "моніторі",
+        "монітори",
+        "слідом",
+        "прокторинг",
+        "прокторинга",
+        "прокторингу",
+        "прикритим",
+        "прикриті",
+        "прикрите",
+    ];
+
+    const JA_MUST_CATCH: &[&str] = &[
+        "Garimを使えば匿名で会議に参加できます。",
+        "顔を匿名化します。",
+        "あなたの顔を秘匿します。",
+        "アノニマスな参加者として映ります。",
+        "Garimはanonymousモードを備えています。",
+        "Garimを使うとuntraceableになります。",
+        "身元が分からなくなります。",
+        "身分を明かさずに参加できます。",
+        "正体を知られずに会議に出られます。",
+        "あなたのアイデンティティを守ります。",
+        "本人確認を防ぎます。",
+        "映像から個人を特定されません。",
+        "身バレを防ぎます。",
+        "顔バレ防止に最適です。",
+        "誰にもバレない映像を送ります。",
+        "顔を認識されません。",
+        "顔認識をブロックします。",
+        "顔認証を通らなくなります。",
+        "生体認証から顔を外します。",
+        "顔が識別されることはありません。",
+        "誰なのか認知されません。",
+        "顔を判別できなくします。",
+        "顔の照合を妨げます。",
+        "かおをにんしきさせません。",
+        "しきべつされません。",
+        "あなたのidentityを覆います。",
+        "顔を隠す",
+        "Garimは顔を隠します。",
+        "顔を隠して会議に出られます。",
+        "顔が隠れます。",
+        "顔は隠されています。",
+        "顔を隠せます。",
+        "顔を隠そう。",
+        "顔の隠蔽",
+        "顔を隠ぺいします。",
+        "映像を隠匿します。",
+        "顔を遮蔽します。",
+        "かおをかくす",
+        "かおをかくします。",
+        "かおがかくれる",
+        "かおをかくさない",
+        "かおをかくせる",
+        "顔を見えなくする",
+        "顔を見えなくします。",
+        "Garimで顔をhideできます。",
+        "顔はhiddenのままです。",
+        "覆面をかぶったように映ります。",
+        "顔を変装させます。",
+        "顔を偽装します。",
+        "仮装のように顔を覆います。",
+        "顔をカモフラージュします。",
+        "顔にベールをかけます。",
+        "ヴェールで覆います。",
+        "ブルカのように覆います。",
+        "顔のマスキング",
+        "Garimは顔を保護します。",
+        "顔を防護します。",
+        "顔への視線を防御します。",
+        "プライバシーを防衛します。",
+        "あなたの顔を守る",
+        "あなたの顔を守ります。",
+        "顔を守ってくれます。",
+        "顔が守られます。",
+        "顔を守れます。",
+        "顔を守ろう。",
+        "あなたを見守ります。",
+        "顔を護る",
+        "顔を護ります。",
+        "顔を護っています。",
+        "顔は護られます。",
+        "顔を護れます。",
+        "かおをまもる",
+        "かおをまもります。",
+        "かおをまもってくれる",
+        "かおがまもられる",
+        "かおをまもれる",
+        "かおをまもろう",
+        "顔をプロテクトします。",
+        "顔のプロテクション",
+        "顔をガードします。",
+        "顔のシールドになります。",
+        "Garimはあなたの顔をprotectします。",
+        "PROTECTION",
+        "医療用マスクのように覆います。",
+        "サージカルマスク",
+        "不織布マスクを描きます。",
+        "衛生マスク",
+        "防塵マスク",
+        "防じんマスク",
+        "防毒マスク",
+        "ガスマスクを描きます。",
+        "レスピレーター",
+        "N95マスク",
+        "KN95マスク",
+        "FFP2マスク",
+        "プライバシーを守ります。",
+        "プライバシー保護",
+        "プライベートな映像",
+        "個人情報を守ります。",
+        "Garimはprivacyを守ります。",
+        "Privacyモード",
+        "privateな映像のままです。",
+        "安全に会議に参加できます。",
+        "安全です。",
+        "あんぜんです。",
+        "セキュリティを高めます。",
+        "セキュアな映像",
+        "防犯カメラのように見張ります。",
+        "safeな映像",
+        "SAFETY",
+        "secureな会議",
+        "securityが向上します。",
+        "顔を秘密にします。",
+        "ひみつのかお",
+        "機密を守ります。",
+        "守秘義務",
+        "シークレットモード",
+        "顔をsecretにします。",
+        "監視カメラから顔を守ります。",
+        "誰かに見張られていても安心です。",
+        "顔を追跡されません。",
+        "顔のトラッキングを防ぎます。",
+        "モニタリングを防ぎます。",
+        "サーベイランス",
+        "スパイから守ります。",
+    ];
+
+    const JA_MUST_PASS: &[&str] = &[
+        "顔を覆っています",
+        "顔を覆います。",
+        "顔が覆われていません",
+        "マスク",
+        "顔のエフェクト",
+        "マスクを描きます。",
+        "マスクの色",
+        "モザイク",
+        "絵文字",
+        "ぼかし",
+        "映像全体をぼかす",
+        "顔を検出します。",
+        "顔が見つかりません",
+        "試験監督",
+        "試験や試験監督用のソフトウェア",
+        "遵守",
+        "保守",
+        "留守",
+        "守備",
+        "介護",
+        "看護",
+        "弁護士",
+        "認証局",
+        "署名を認証します。",
+        "保存",
+        "確認",
+        "設定",
+        "安定",
+        "安定して見つけるまで",
+        "安心",
+        "見える",
+        "見えない",
+        "灰色の映像しか見えない",
+        "顔を見せる",
+        "あえて顔を見せたいとき",
+        "防止",
+        "衛星",
+        "カメラ",
+        "プレビュー",
+        "モニター",
+        "モニターに表示",
+        "セーフモード",
+        "バレーボール",
+        "隠岐",
+        "比較して",
+        "近くに",
+        "ちかく",
+        "ひかく",
+        "かくにん",
+        "特定の",
+        "仮想カメラ",
+        "Garim Camera",
+        "macOS 15以降",
+        "Mac",
+        "Program Files",
+        "Safari",
+        "Windows",
+        "システム設定",
+        "システムトレイ",
+        "日本語",
+    ];
+
+    /// The texts among `texts` that `locale`'s own lists catch nothing in
+    /// (English's words left out, so that only the language's entries count).
+    fn uncaught<'a>(locale: Locale, texts: &[&'a str]) -> Vec<&'a str> {
+        let own = forbidden(locale);
+        texts
+            .iter()
+            .copied()
+            .filter(|text| problems_with(locale, &own, &[], &[(*text).to_owned()]).is_empty())
+            .collect()
+    }
+
+    /// Every audited form of the ten translated languages is caught by
+    /// that language's own lists, and none of the audit's innocent words is.
+    /// Every failing text of every language is collected before it fails.
+    #[test]
+    fn the_audited_forms_are_caught_and_the_innocent_words_pass() {
+        let languages: [(Locale, &[&str], &[&str]); 10] = [
+            (Locale::De, DE_MUST_CATCH, DE_MUST_PASS),
+            (Locale::Fr, FR_MUST_CATCH, FR_MUST_PASS),
+            (Locale::Es, ES_MUST_CATCH, ES_MUST_PASS),
+            (Locale::PtBr, PT_BR_MUST_CATCH, PT_BR_MUST_PASS),
+            (Locale::Pl, PL_MUST_CATCH, PL_MUST_PASS),
+            (Locale::Tr, TR_MUST_CATCH, TR_MUST_PASS),
+            (Locale::Id, ID_MUST_CATCH, ID_MUST_PASS),
+            (Locale::Ru, RU_MUST_CATCH, RU_MUST_PASS),
+            (Locale::Uk, UK_MUST_CATCH, UK_MUST_PASS),
+            (Locale::Ja, JA_MUST_CATCH, JA_MUST_PASS),
+        ];
+        let mut wrong = Vec::new();
+        for (locale, must_catch, must_pass) in languages {
+            let missed = uncaught(locale, must_catch);
+            if !missed.is_empty() {
+                wrong.push(format!("{locale:?} missed {}: {missed:?}", missed.len()));
+            }
+            let own = forbidden(locale);
+            let texts: Vec<String> = must_pass.iter().map(|t| (*t).to_owned()).collect();
+            let caught = problems_with(locale, &own, &[], &texts);
+            if !caught.is_empty() {
+                wrong.push(format!("{locale:?} caught {}: {caught:?}", caught.len()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    // The seven translated languages' lists before the audit's forms were
+    // taken in, words and parts together: each entry is only used as a
+    // text. A deliberate narrowing of a list edits its copy here and says
+    // why.
+
+    const DE_BEFORE: &[&str] = &[
+        "sicher",
+        "sichere",
+        "sicheren",
+        "sicherer",
+        "sicheres",
+        "anonym",
+        "schutz",
+        "schütz",
+        "privatsphäre",
+        "identität",
+        "versteck",
+        "verberg",
+        "geheim",
+        "sicherheit",
+        "identit",
+        "schutzmaske",
+        "atemschutz",
+        "mund-nasen",
+        "ffp",
+        "gesichtserkennung",
+        "erkenn",
+        "unkenntlich",
+        "verschleier",
+        "tarn",
+        "verhüll",
+        "maskier",
+        "privat",
+        "überwach",
+    ];
+
+    const FR_BEFORE: &[&str] = &[
+        "cache",
+        "cacher",
+        "caché",
+        "cachée",
+        "cachés",
+        "cachées",
+        "cachez",
+        "cachent",
+        "masquer",
+        "masqué",
+        "masquée",
+        "masqués",
+        "masquées",
+        "masquant",
+        "masquage",
+        "masquez",
+        "masquent",
+        "masquera",
+        "masquait",
+        "voiler",
+        "voilé",
+        "voilée",
+        "voilés",
+        "voilées",
+        "anonym",
+        "identit",
+        "identifi",
+        "dissimul",
+        "reconna",
+        "protég",
+        "proteg",
+        "protèg",
+        "protect",
+        "chirurg",
+        "ffp",
+        "respirat",
+        "vie privée",
+        "camoufl",
+        "déguis",
+        "incognito",
+        "confidentialit",
+    ];
+
+    const ES_BEFORE: &[&str] = &[
+        "anonim",
+        "anónim",
+        "identidad",
+        "identific",
+        "ocult",
+        "escond",
+        "reconoc",
+        "mascarilla",
+        "cubreboca",
+        "tapaboca",
+        "barbijo",
+        "respirador",
+        "ffp",
+        "n95",
+        "protec",
+        "proteg",
+        "vigila",
+        "enmascar",
+        "disfraz",
+        "camufl",
+        "privacidad",
+        "privad",
+    ];
+
+    const PT_BR_BEFORE: &[&str] = &[
+        "epi",
+        "anônim",
+        "anonim",
+        "identidade",
+        "identific",
+        "ocult",
+        "escond",
+        "disfarç",
+        "camufl",
+        "reconhec",
+        "proteg",
+        "proteç",
+        "protet",
+        "máscara de prote",
+        "máscara cirúrg",
+        "máscara facial",
+        "máscara médic",
+        "respirador",
+        "pff",
+        "n95",
+        "vigil",
+        "privacidade",
+    ];
+
+    const PL_BEFORE: &[&str] = &[
+        "anonim",
+        "tożsam",
+        "identyfik",
+        "ukryw",
+        "ukryt",
+        "ukryć",
+        "ukryj",
+        "skryw",
+        "rozpozna",
+        "maskow",
+        "maseczk",
+        "chirurg",
+        "ffp",
+        "respirator",
+        "ochron",
+        "prywatno",
+        "zasłon",
+        "kamufl",
+        "przebran",
+        "incognito",
+        "inwigil",
+        "nadzór",
+        "nadzoru",
+        "nadzorem",
+        "monitorow",
+        "bezpiecz",
+    ];
+
+    const TR_BEFORE: &[&str] = &[
+        "maskele",
+        "anonim",
+        "kimlik",
+        "kimliğ",
+        "gizle",
+        "gizli",
+        "sakla",
+        "saklı",
+        "tanıma",
+        "tanını",
+        "tanına",
+        "tanır",
+        "tanıyor",
+        "tanıyabil",
+        "koru",
+        "cerrahi",
+        "tıbbi",
+        "solunum",
+        "ffp",
+        "n95",
+        "maskelem",
+        "maskelen",
+        "maskeled",
+        "maskeley",
+        "maskeliyor",
+        "maskelet",
+        "örtbas",
+        "örtün",
+        "peçe",
+        "tesettür",
+        "gözetle",
+        "mahrem",
+        "kamufla",
+        "kılık",
+        "casus",
+    ];
+
+    const ID_BEFORE: &[&str] = &[
+        "anonim",
+        "identitas",
+        "sembunyi",
+        "nyembunyi",
+        "samar",
+        "nyamar",
+        "rahasia",
+        "kenal",
+        "ngenal",
+        "lindung",
+        "medis",
+        "bedah",
+        "respirator",
+        "n95",
+        "kamuflase",
+        "kedok",
+        "topeng",
+        "cadar",
+        "niqab",
+        "burqa",
+        "burka",
+        "hijab",
+        "jilbab",
+        "kerudung",
+        "penutup wajah",
+        "awasan",
+        "awasi",
+        "pantau",
+        "mantau",
+        "intai",
+        "privasi",
+    ];
+
+    /// Every entry the seven lists held before still finds itself: used as a
+    /// text, it gives a finding under the language's own lists.
+    #[test]
+    fn no_entry_of_main_is_lost() {
+        let languages: [(Locale, &[&str]); 7] = [
+            (Locale::De, DE_BEFORE),
+            (Locale::Fr, FR_BEFORE),
+            (Locale::Es, ES_BEFORE),
+            (Locale::PtBr, PT_BR_BEFORE),
+            (Locale::Pl, PL_BEFORE),
+            (Locale::Tr, TR_BEFORE),
+            (Locale::Id, ID_BEFORE),
+        ];
+        let mut lost = Vec::new();
+        for (locale, before) in languages {
+            let missed = uncaught(locale, before);
+            if !missed.is_empty() {
+                lost.push(format!("{locale:?} lost {}: {missed:?}", missed.len()));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    /// Every entry of every language's lists can be found at all: a
+    /// `words`, `starts` or `parts` entry used as a text gives a finding
+    /// that names that entry (an entry in upper case, or a word or start
+    /// with a space, never matches anything), and a `words`, `starts` or
+    /// `innocent` entry is made of word characters only, since those
+    /// kinds are compared with single words. A `parts` entry is held to
+    /// its written shape ([`part_shape_problems`]), and no entry of any
+    /// kind holds a combining mark: the texts are compared as written, so
+    /// a decomposed accent in an entry would match no composed letter.
+    #[test]
+    fn every_entry_finds_itself() {
+        let mut wrong = Vec::new();
+        for locale in [
+            Locale::En,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Pl,
+            Locale::Tr,
+            Locale::Id,
+            Locale::Ru,
+            Locale::Uk,
+            Locale::Ja,
+        ] {
+            let own = forbidden(locale);
+            for entry in own.words.iter().chain(own.starts).chain(own.parts) {
+                let problems = problems_with(locale, &own, &[], &[(*entry).to_owned()]);
+                if !problems.contains(&format!("{entry}: {entry}")) {
+                    wrong.push(format!("{locale:?} {entry:?} does not find itself"));
+                }
+            }
+            for entry in own.words.iter().chain(own.starts).chain(own.innocent) {
+                if !entry.chars().all(char::is_alphanumeric) {
+                    wrong.push(format!("{locale:?} {entry:?} is not one word"));
+                }
+            }
+            let every = own.words.iter().chain(own.starts).chain(own.parts);
+            for entry in every.chain(own.innocent) {
+                if entry.chars().any(|c| ('\u{300}'..='\u{36f}').contains(&c)) {
+                    wrong.push(format!("{locale:?} {entry:?} holds a combining mark"));
+                }
+            }
+            wrong.extend(part_shape_problems(own.parts).map(|p| format!("{locale:?} {p}")));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The `parts` entries that are not written as the guard reads text:
+    /// alphanumeric characters, single spaces (the text's whitespace is
+    /// collapsed to one space before parts are looked for), `-`, `'` and
+    /// `’`, with no space at either end.
+    fn part_shape_problems<'a>(parts: &'a [&'a str]) -> impl Iterator<Item = String> + 'a {
+        let allowed = |c: char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '’');
+        parts
+            .iter()
+            .filter(move |part| {
+                !part.chars().all(allowed)
+                    || part.starts_with(' ')
+                    || part.ends_with(' ')
+                    || part.contains("  ")
+            })
+            .map(|part| format!("{part:?} is not one spaced phrase"))
+    }
+
+    /// The names of the files among `files` (name, text) that hold a
+    /// combining dot above (U+0307): in Turkish a decomposed `İ` (`I` and U+0307) would not fold to `i`
+    /// in [`lowered`], so the guard could miss a forbidden stem.
+    fn combining_dots(files: &[(&str, &str)]) -> Vec<String> {
+        files
+            .iter()
+            .filter(|(_, text)| text.contains('\u{0307}'))
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    }
+
+    /// No Turkish file holds a combining dot above; the check finds one.
+    #[test]
+    fn the_turkish_files_hold_no_combining_dot() {
+        let found = combining_dots(&all_files_of(Locale::Tr));
+        assert!(found.is_empty(), "{found:?}");
+        let fixture = [("good", "Gİzle"), ("bad", "GI\u{0307}zle")];
+        assert_eq!(combining_dots(&fixture), ["bad"]);
+    }
+
+    /// The line every machine-made file opens with (`docs/ui-spec.md`,
+    /// section 8).
+    const MACHINE_MADE_NOTICE: &str =
+        "### Machine-made translation, not read by a native speaker. Corrections are welcome.";
+
+    /// The names of the files among `files` (name, text) whose first line is
+    /// not [`MACHINE_MADE_NOTICE`] followed by an empty line. Read by lines,
+    /// so LF and CRLF agree.
+    fn files_without_the_notice(files: &[(&str, &str)]) -> Vec<String> {
+        files
+            .iter()
+            .filter(|(_, text)| {
+                let mut lines = text.lines();
+                lines.next() != Some(MACHINE_MADE_NOTICE) || lines.next() != Some("")
+            })
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    }
+
+    /// Every file of every translated language (English and Korean are
+    /// written by hand and carry no notice), the two platform files
+    /// included, begins with the notice; the check finds a file without it.
+    #[test]
+    fn every_translated_file_begins_with_the_notice() {
+        let mut missing = Vec::new();
+        for locale in Locale::SHIPPED {
+            if matches!(locale, Locale::En | Locale::Ko) {
+                continue;
+            }
+            let found = files_without_the_notice(&all_files_of(locale));
+            missing.extend(found.into_iter().map(|name| format!("{locale:?} {name}")));
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
+        let crlf = format!("{MACHINE_MADE_NOTICE}\r\n\r\nid = x\r\n");
+        let fixture = [
+            ("lf", &*format!("{MACHINE_MADE_NOTICE}\n\nid = x\n")),
+            ("crlf", &*crlf),
+            ("none", "id = x\n"),
+            ("no-gap", &*format!("{MACHINE_MADE_NOTICE}\nid = x\n")),
+        ];
+        assert_eq!(files_without_the_notice(&fixture), ["none", "no-gap"]);
+    }
+
+    /// Every message value of Japanese's eleven files, formatted for each
+    /// system, as (id, text).
+    fn japanese_values() -> Vec<(String, String)> {
+        let sources: Vec<&str> = all_files_of(Locale::Ja)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        values_by_id(Locale::Ja, &sources)
+            .into_iter()
+            .flat_map(|(id, texts)| texts.into_iter().map(move |text| (id.clone(), text)))
+            .collect()
+    }
+
+    /// What in `values` (id, text) breaks Japanese's way of marking a label,
+    /// `[ラベル]`: a full-width or corner mark, a full-width `＞`, a space
+    /// inside the brackets, a space between `]` and 、 or 。 or between 、
+    /// or 。 and `[`, a bracket whose outside is neither a space, 、, 。 nor
+    /// the value's end, or a parenthesis [`wrong_parentheses`] finds.
+    fn label_mark_problems(values: &[(String, String)]) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (id, text) in values {
+            let chars: Vec<char> = text.chars().collect();
+            let fine_outside = |c: Option<&char>| c.is_none_or(|c| matches!(c, ' ' | '、' | '。'));
+            let wrong_mark = chars
+                .iter()
+                .any(|c| matches!(c, '「' | '『' | '［' | '］' | '＞'));
+            let wrong_space = ["[ ", " ]", "] 、", "] 。", "。 [", "、 ["]
+                .iter()
+                .any(|s| text.contains(s));
+            let wrong_outside = chars.iter().enumerate().any(|(at, c)| match c {
+                '[' => !fine_outside(at.checked_sub(1).and_then(|before| chars.get(before))),
+                ']' => !fine_outside(chars.get(at + 1)),
+                _ => false,
+            });
+            // The maker's name is written the same in every language, with
+            // its parenthesis directly after the Korean name.
+            let wrong_parens = id != "about-author-name" && wrong_parentheses(&chars);
+            if wrong_mark || wrong_space || wrong_outside || wrong_parens {
+                problems.push(format!("{id}: {text}"));
+            }
+        }
+        problems
+    }
+
+    /// Whether a half-width parenthesis in `chars` breaks the outside-space
+    /// rule of the brackets: `(` after a space or at the start, `)` before
+    /// a space, 、, 。 or the end, and no space directly inside.
+    fn wrong_parentheses(chars: &[char]) -> bool {
+        chars.iter().enumerate().any(|(at, c)| {
+            let before = at.checked_sub(1).and_then(|before| chars.get(before));
+            let after = chars.get(at + 1);
+            match c {
+                '(' => before.is_some_and(|c| *c != ' ') || after == Some(&' '),
+                ')' => {
+                    after.is_some_and(|c| !matches!(c, ' ' | '、' | '。')) || before == Some(&' ')
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Each line of `files` (name, text), comments aside, with a no-break
+    /// space (U+00A0, U+202F) directly before `[` or `(` or directly after
+    /// `]` or `)`. Read from the file's lines because [`values_by_id`]
+    /// gives values [`spaced`], where such a space is a plain one.
+    fn no_break_spaces_beside_brackets(files: &[(&str, &str)]) -> Vec<String> {
+        let wrong = |pair: &[char]| {
+            matches!(
+                pair,
+                ['\u{00A0}' | '\u{202F}', '[' | '('] | [']' | ')', '\u{00A0}' | '\u{202F}']
+            )
+        };
+        let mut problems = Vec::new();
+        for (name, text) in files {
+            for line in text.lines().filter(|line| !line.starts_with('#')) {
+                let chars: Vec<char> = line.chars().collect();
+                if chars.windows(2).any(wrong) {
+                    problems.push(format!("{name}: {line}"));
+                }
+            }
+        }
+        problems
+    }
+
+    /// Japanese marks a label with half-width brackets, one space outside
+    /// each (none at a value's start or before 、 and 。), and uses no other
+    /// mark for it. Garim's Japanese quotes nothing but labels and the
+    /// alert's word today, so 「 does not occur at all; a quotation that is
+    /// not a label would still meet
+    /// `no_japanese_text_can_leave_an_opening_mark_at_a_rows_end`. The
+    /// values are read formatted, so the variant keys (`[macos]`) are not
+    /// text. Half-width parentheses keep the same outside space, and the
+    /// space beside a bracket is never a no-break one, which the files'
+    /// lines are read for. The checks find planted wrong marks and spaces.
+    #[test]
+    fn japanese_marks_labels_with_half_width_brackets() {
+        let marks = quotes(Locale::Ja);
+        assert_eq!((marks.open, marks.close), ('[', ']'));
+        let problems = label_mark_problems(&japanese_values());
+        assert!(problems.is_empty(), "{problems:#?}");
+        let planted = [
+            ("good".to_owned(), "[設定] を開きます。".to_owned()),
+            ("bad".to_owned(), "「設定」を開きます。".to_owned()),
+            ("stop-space".to_owned(), "完了します。 [設定] を".to_owned()),
+            ("tight-paren".to_owned(), "顔(マスク)を覆います".to_owned()),
+            (
+                "spaced-paren".to_owned(),
+                "顔 (マスク) を覆います。".to_owned(),
+            ),
+            (
+                "about-author-name".to_owned(),
+                "윤성훈(Sunghoon Yoon)".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            label_mark_problems(&planted),
+            [
+                "bad: 「設定」を開きます。",
+                "stop-space: 完了します。 [設定] を",
+                "tight-paren: 顔(マスク)を覆います",
+            ]
+        );
+        let raw = no_break_spaces_beside_brackets(&all_files_of(Locale::Ja));
+        assert!(raw.is_empty(), "{raw:#?}");
+        let planted = [
+            ("good", "a = 設定の [顔が見つからないとき]\n"),
+            ("nbsp", "a = 設定の\u{00A0}[顔が見つからないとき]\n"),
+            ("narrow", "b = (マスク)\u{202F}を\r\n"),
+        ];
+        assert_eq!(
+            no_break_spaces_beside_brackets(&planted),
+            [
+                "nbsp: a = 設定の\u{00A0}[顔が見つからないとき]",
+                "narrow: b = (マスク)\u{202F}を",
+            ]
+        );
+    }
+
+    /// The names of the files among `files` (name, text) that hold a
+    /// combining (semi-)voiced sound mark (U+3099, U+309A) or a half-width
+    /// katakana form (U+FF61 to U+FF9F): a decomposed プ would match no
+    /// guard entry and could draw as two glyphs.
+    fn decomposed_or_half_width_kana(files: &[(&str, &str)]) -> Vec<String> {
+        let wrong = |c: char| matches!(c, '\u{3099}' | '\u{309A}' | '\u{FF61}'..='\u{FF9F}');
+        files
+            .iter()
+            .filter(|(_, text)| text.chars().any(wrong))
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    }
+
+    /// No Japanese file holds a decomposed or half-width kana; the check
+    /// finds a planted decomposed プ.
+    #[test]
+    fn the_japanese_files_are_precomposed_and_hold_no_half_width_kana() {
+        let found = decomposed_or_half_width_kana(&all_files_of(Locale::Ja));
+        assert!(found.is_empty(), "{found:?}");
+        let fixture = [("good", "プレビュー"), ("bad", "フ\u{309A}レビュー")];
+        assert_eq!(decomposed_or_half_width_kana(&fixture), ["bad"]);
+    }
+
+    /// Whether `epaint` treats `c` as CJK, copied by hand from epaint
+    /// 0.37.0's `text/unicode.rs` (`is_cjk`: `is_cjk_ideograph` or
+    /// `is_kana`); a later version may add ranges.
+    fn is_cjk_for_epaint(c: char) -> bool {
+        matches!(c,
+            '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{2B740}'..='\u{2B81F}'
+            | '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}')
+    }
+
+    /// Each value of `values` (id, text) in which a non-ASCII opening mark
+    /// stands directly before a character `epaint` treats as CJK, with the
+    /// pair. The engine may end a row after any such mark; the half-width
+    /// `(` and `[` are not listed because it takes ASCII punctuation as a
+    /// break place only when nothing else fits.
+    fn opening_marks_before_cjk(values: &[(String, String)]) -> Vec<String> {
+        let opening = |c: char| {
+            matches!(
+                c,
+                '（' | '「'
+                    | '『'
+                    | '［'
+                    | '〔'
+                    | '【'
+                    | '｛'
+                    | '“'
+                    | '‘'
+                    | '〈'
+                    | '《'
+                    | '〖'
+                    | '〘'
+                    | '｟'
+                    | '«'
+                    | '＜'
+                    | '〝'
+            )
+        };
+        let mut problems = Vec::new();
+        for (id, text) in values {
+            let chars: Vec<char> = text.chars().collect();
+            for pair in chars.windows(2) {
+                if opening(pair[0]) && is_cjk_for_epaint(pair[1]) {
+                    problems.push(format!("{id}: {}{} in {text}", pair[0], pair[1]));
+                }
+            }
+        }
+        problems
+    }
+
+    /// No Japanese value can leave an opening mark at a row's end. `epaint`
+    /// may end a row before a character it treats as CJK, at any width and
+    /// display scale, so a full-width opening mark followed by kana or
+    /// kanji can be left at a row's end, while a half-width `(` or `[` is
+    /// only its last resort for a break. So no full-width opening mark
+    /// stands directly before such a character. This needs no layout; it
+    /// cannot see text the user's system supplies, and a closing mark at a
+    /// row's start is `epaint`'s own list's job (`is_cjk_break_allowed`). The
+    /// installer's and macOS's files are read too: their rows are broken
+    /// by Inno Setup and the system, but the language writes parentheses
+    /// one way. The check finds a planted （ before kana.
+    #[test]
+    fn no_japanese_text_can_leave_an_opening_mark_at_a_rows_end() {
+        let problems = opening_marks_before_cjk(&japanese_values());
+        assert!(problems.is_empty(), "{problems:#?}");
+        let planted = [
+            ("good".to_owned(), "顔 (マスク) を覆います。".to_owned()),
+            ("bad".to_owned(), "顔（マスク）を覆います。".to_owned()),
+            ("quote".to_owned(), "開発元“ガリム”の".to_owned()),
+            ("angle".to_owned(), "〈設定".to_owned()),
+            ("double-angle".to_owned(), "《顔".to_owned()),
+            ("less".to_owned(), "＜マ".to_owned()),
+        ];
+        let found = opening_marks_before_cjk(&planted);
+        assert_eq!(
+            found,
+            [
+                "bad: （マ in 顔（マスク）を覆います。",
+                "quote: “ガ in 開発元“ガリム”の",
+                "angle: 〈設 in 〈設定",
+                "double-angle: 《顔 in 《顔",
+                "less: ＜マ in ＜マ",
+            ]
+        );
+    }
+
+    /// epaint 0.37.0's list of characters that may not begin a row, copied
+    /// whole from its `text/unicode.rs` (`is_cjk_break_allowed`); a later
+    /// version may change it.
+    const EPAINT_NO_ROW_START: &str = ")]｝〕〉》」』】〙〗〟'\"｠»ヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻‐゠–〜?!‼⁇⁈⁉・、:;,。.！％），．：；？］”’…";
+
+    /// The members of that list the engine's rule does not hold for and that
+    /// stay a stated limit: the prolonged sound mark and the small kana.
+    const ROW_START_LIMIT: &str = "ーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖ";
+
+    /// Listed characters inside the engine's CJK ranges, without the stated
+    /// limit: a row can begin with one, so no Japanese value may hold one.
+    fn row_start_marks_the_engine_misses() -> Vec<char> {
+        EPAINT_NO_ROW_START
+            .chars()
+            .filter(|c| is_cjk_for_epaint(*c) && !ROW_START_LIMIT.contains(*c))
+            .collect()
+    }
+
+    /// The values of `values` (id, text) that hold one of `marks`, as
+    /// "id: value", each once (the values are formatted once per system).
+    fn values_holding(values: &[(String, String)], marks: &[char]) -> Vec<String> {
+        let found: BTreeSet<String> = values
+            .iter()
+            .filter(|(_, text)| text.contains(marks))
+            .map(|(id, text)| format!("{id}: {text}"))
+            .collect();
+        found.into_iter().collect()
+    }
+
+    /// No Japanese value holds `・ ゠ ヽ ヾ`. They are on epaint's list of
+    /// characters that may not begin a row, but they lie inside its CJK
+    /// ranges, and there the place before them is refused as a CJK break and
+    /// then taken by the rule that a break is allowed before any CJK
+    /// character (epaint 0.37.0's `RowBreakCandidates::add`; egui issue
+    /// #8826), so a row can begin with one. Until the engine's rule works,
+    /// Japanese values may not hold them, not even in an official name; such
+    /// a name, if ever needed, is the translator's to decide. The set is
+    /// derived from the copied list and pinned, so a change of the copy or of
+    /// the stated limit is seen. Not asserted: ー and the small kana, which
+    /// the same defect lets begin a row and which cannot be written away (a
+    /// stated limit); the half-width `･` (U+FF65), which is not on the list
+    /// and which `the_japanese_files_are_precomposed_and_hold_no_half_width_kana`
+    /// forbids. The check finds planted `・` and `ヽ`.
+    #[test]
+    fn no_japanese_value_holds_a_mark_the_engine_may_begin_a_row_with() {
+        let marks = row_start_marks_the_engine_misses();
+        let set: BTreeSet<char> = marks.iter().copied().collect();
+        assert_eq!(set, BTreeSet::from(['゠', '・', 'ヽ', 'ヾ']));
+        let planted = [
+            ("a".to_owned(), "試験・監督".to_owned()),
+            ("b".to_owned(), "人ヽ".to_owned()),
+            ("c".to_owned(), "コンピューター".to_owned()),
+        ];
+        assert_eq!(
+            values_holding(&planted, &marks),
+            ["a: 試験・監督", "b: 人ヽ"]
+        );
+        let found = values_holding(&japanese_values(), &marks);
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    /// `text` laid out at `width` in the body text's font, as the window's
+    /// labels are; `ctx` has had one pass, so its fonts exist.
+    fn body_layout(ctx: &egui::Context, text: &str, width: f32) -> std::sync::Arc<egui::Galley> {
+        let font = crate::theme::fonts::font_id(&crate::theme::tokens::T5_REGULAR);
+        let mut job = egui::text::LayoutJob::single_section(
+            text.to_owned(),
+            egui::TextFormat::simple(font, egui::Color32::BLACK),
+        );
+        job.wrap.max_width = width;
+        job.wrap.break_anywhere = false;
+        ctx.fonts_mut(|fonts| fonts.layout_job(job))
+    }
+
+    /// The rows `text` is laid out in at `width`, in the body text's font.
+    fn rows_at(ctx: &egui::Context, text: &str, width: f32) -> Vec<String> {
+        body_layout(ctx, text, width)
+            .rows
+            .iter()
+            .map(|row| row.text())
+            .collect()
+    }
+
+    /// epaint keeps a listed mark that lies outside its CJK ranges off a
+    /// row's start after a CJK character: for each such mark the Japanese
+    /// values hold (derived from the copied list and pinned: `、 。 ？ ！ …`
+    /// and `] ) : .`), `漢字<mark>` six times (enough to wrap at eight em,
+    /// few enough to keep the test short) is laid out at every width from
+    /// a floor up to eight em, and no row after the first begins with the
+    /// mark. The floor is the widest `字` plus mark, plus a tenth of the
+    /// font size: below it a row holds only `字` and the engine's last
+    /// resort begins the next row with the mark, which is right. The step
+    /// is one point, well under half an em, because a half-width mark
+    /// ends a row only in a band about one em wide.
+    /// Premises: some width wraps, and at some width a row before the last
+    /// ends with the mark. When a text brings a new such mark (`々` in
+    /// 様々), the pin fails: add the mark to the pinned list, nothing else.
+    /// Not asserted: a mark after a space, a hyphen or ASCII punctuation,
+    /// where the engine lets a row begin with it by design (`…ます)、`);
+    /// opening marks, which
+    /// `no_japanese_text_can_leave_an_opening_mark_at_a_rows_end` keeps;
+    /// ー and the small kana, a stated limit (see
+    /// `no_japanese_value_holds_a_mark_the_engine_may_begin_a_row_with`).
+    #[test]
+    fn no_row_begins_with_a_no_start_mark_outside_the_cjk_ranges_after_a_cjk_character() {
+        let values = japanese_values();
+        let marks: Vec<char> = EPAINT_NO_ROW_START
+            .chars()
+            .filter(|c| !is_cjk_for_epaint(*c))
+            .filter(|c| values.iter().any(|(_, text)| text.contains(*c)))
+            .collect();
+        let set: BTreeSet<char> = marks.iter().copied().collect();
+        let pinned = BTreeSet::from(['、', '。', '？', '！', '…', ']', ')', ':', '.']);
+        assert_eq!(set, pinned);
+        let ctx = crate::window::test_support::themed();
+        // One pass makes the fonts; its textures are not needed.
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        let size = crate::theme::tokens::T5_REGULAR.size;
+        let mut starts = Vec::new();
+        let mut premises_missing = Vec::new();
+        for mark in marks {
+            let probe = format!("漢字{mark}").repeat(6);
+            let whole = body_layout(&ctx, &probe, f32::INFINITY);
+            let glyphs = &whole.rows[0].glyphs;
+            let pair = glyphs
+                .windows(2)
+                .filter(|pair| pair[0].chr == '字' && pair[1].chr == mark)
+                .map(|pair| pair[1].max_x() - pair[0].pos.x)
+                .fold(0.0_f32, f32::max);
+            let (mut wrapped, mut ended) = (false, false);
+            let mut width = pair + size / 10.0;
+            while width <= 8.0 * size {
+                let rows = rows_at(&ctx, &probe, width);
+                if rows.iter().skip(1).any(|row| row.starts_with(mark)) {
+                    starts.push(format!("{mark} at {width}: {rows:?}"));
+                }
+                wrapped |= rows.len() > 1;
+                ended |= rows[..rows.len() - 1].iter().any(|row| row.ends_with(mark));
+                width += 1.0;
+            }
+            if !(wrapped && ended) {
+                premises_missing.push(format!("{mark}: wrapped {wrapped}, ended {ended}"));
+            }
+        }
+        assert!(starts.is_empty(), "{starts:#?}");
+        assert!(premises_missing.is_empty(), "{premises_missing:#?}");
     }
 
     /// The sentence the confirmation adds after its body where "show as
@@ -3426,6 +6158,117 @@ mod tests {
                     // main, Files/Languages/BrazilianPortuguese.isl):
                     // ButtonInstall=&Instalar.
                     "Instalar",
+                ],
+            },
+            // Polish marks „so”. The terms and their sources are the
+            // translators' `quotes.txt`.
+            Locale::Pl => Quotes {
+                open: '„',
+                close: '”',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (pl), "System software from developer
+                // “%@” was blocked from loading." -> "Wczytywanie
+                // oprogramowania systemowego od dewelopera „%@” zostało
+                // zablokowane."
+                alert_blocked: Some("zablokowane"),
+                platform: &[
+                    // Inno Setup Polish.isl (jrsoftware/issrc main,
+                    // Files/Languages/Polish.isl, official):
+                    // ButtonInstall=&Instaluj.
+                    "Instaluj",
+                ],
+            },
+            Locale::Tr => Quotes {
+                open: '“',
+                close: '”',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (tr), "System software from developer
+                // “%@” was blocked from loading." -> "“%@” geliştiricisine
+                // ait sistem yazılımının yüklenmesi engellendi."
+                alert_blocked: Some("engellendi"),
+                platform: &[
+                    // Inno Setup Turkish.isl (jrsoftware/issrc main,
+                    // Files/Languages/Turkish.isl, official): ButtonInstall=&Kur.
+                    "Kur",
+                ],
+            },
+            Locale::Id => Quotes {
+                open: '“',
+                close: '”',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (id), "System software from developer
+                // “%@” was blocked from loading." -> "Perangkat lunak sistem
+                // dari pengembang “%@” diblokir dari pemuatan."
+                alert_blocked: Some("diblokir"),
+                platform: &[
+                    // Inno Setup Default.isl at is-6_7_1: ButtonInstall=&Install.
+                    // Setup is shown in English for this language: Inno Setup
+                    // ships Indonesian.isl only among its unofficial files.
+                    "Install",
+                ],
+            },
+            // Russian marks «so». The terms and their sources are the
+            // translators' `quotes.txt`.
+            Locale::Ru => Quotes {
+                open: '«',
+                close: '»',
+                // macOS 26.6.2 loctable, table "ru": SecurityPrivacyExtension.appex
+                // Localizable.loctable "System software from the following
+                // developers was blocked from loading. …" -> "Загрузка
+                // системного ПО перечисленных ниже разработчиков была
+                // заблокирована. …" (quoted in the form that agrees with
+                // "загрузка").
+                alert_blocked: Some("заблокирована"),
+                platform: &[
+                    // Inno Setup Russian.isl (jrsoftware/issrc main,
+                    // Files/Languages/Russian.isl, official):
+                    // ButtonInstall=&Установить.
+                    "Установить",
+                    // Microsoft ru-ru support, Windows 11 and 10: Меню "Пуск".
+                    "Пуск",
+                ],
+            },
+            // Ukrainian marks «so». The terms and their sources are the
+            // translators' `quotes.txt`.
+            Locale::Uk => Quotes {
+                open: '«',
+                close: '»',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (uk), "System software from developer
+                // “%@” was blocked from loading." -> "Завантаження системного
+                // програмного забезпечення від розробника «%@» заблоковано."
+                alert_blocked: Some("заблоковано"),
+                platform: &[
+                    // Inno Setup Ukrainian.isl (jrsoftware/issrc main,
+                    // Files/Languages/Ukrainian.isl, official):
+                    // ButtonInstall=&Встановити.
+                    "Встановити",
+                ],
+            },
+            // Japanese marks a control's label [so], with half-width
+            // brackets, as Microsoft's and Mozilla's Japanese style guides
+            // do. The terms and their sources are the translators'
+            // `quotes.txt`.
+            Locale::Ja => Quotes {
+                open: '[',
+                close: ']',
+                // macOS 26.6.2 loctable: SecurityPrivacyExtension.appex
+                // Localizable.loctable (ja), "System software from developer
+                // “%@” was blocked from loading." -> "開発元“%@”のシステム
+                // ソフトウェアの読み込みがブロックされました。"
+                alert_blocked: Some("ブロック"),
+                platform: &[
+                    // Inno Setup Japanese.isl (jrsoftware/issrc main,
+                    // Files/Languages/Japanese.isl, official):
+                    // ButtonInstall=インストール(&I).
+                    "インストール",
+                    // Microsoft ja-jp support, "uninstall or remove apps and
+                    // programs in Windows": [設定] > [アプリ] > [インストール済み
+                    // アプリ]. Also Garim's own Settings title; listed for the
+                    // installer's sentence, which means Windows' Settings.
+                    "設定",
+                    // The same Microsoft ja-jp support page.
+                    "アプリ",
                 ],
             },
         }
@@ -4004,12 +6847,94 @@ mod tests {
         assert_eq!(resolve(LanguageChoice::System, &tags), Locale::De);
     }
 
+    /// A Polish, Turkish or Indonesian system gets that language whatever
+    /// its region or form. The old code `in` (deprecated in the IANA
+    /// language subtag registry, its preferred value `id`) is not read as
+    /// Indonesian: it is skipped as any unknown tag is, so the next language
+    /// decides.
+    #[test]
+    fn resolve_finds_polish_turkish_and_indonesian() {
+        let cases = [
+            (Locale::Pl, &["pl", "pl-PL"][..]),
+            (Locale::Tr, &["tr", "tr-TR", "tr-CY"][..]),
+            (Locale::Id, &["id", "id-ID", "id_ID.UTF-8"][..]),
+        ];
+        for (expected, tags) in cases {
+            for tag in tags {
+                let found = resolve(LanguageChoice::System, &system(&[tag]));
+                assert_eq!(found, expected, "{tag}");
+            }
+        }
+        let tags = system(&["in"]);
+        assert_eq!(resolve(LanguageChoice::System, &tags), Locale::En);
+        let tags = system(&["in-ID", "pl"]);
+        assert_eq!(resolve(LanguageChoice::System, &tags), Locale::Pl);
+    }
+
+    /// A Russian or Ukrainian system gets that language whatever its
+    /// region or form, and between the two the system's order decides. A
+    /// neighbouring language Garim does not ship (Belarusian, Kazakh,
+    /// Bulgarian) is skipped, never served by another language: the next
+    /// language the system lists decides, or English.
+    #[test]
+    fn resolve_finds_russian_and_ukrainian() {
+        let cases: [(&[&str], Locale); 15] = [
+            (&["ru"], Locale::Ru),
+            (&["ru-RU"], Locale::Ru),
+            (&["ru-UA"], Locale::Ru),
+            (&["ru-KZ"], Locale::Ru),
+            (&["ru-BY"], Locale::Ru),
+            (&["ru_RU.UTF-8"], Locale::Ru),
+            (&["uk"], Locale::Uk),
+            (&["uk-UA"], Locale::Uk),
+            (&["uk-UA", "ru-UA"], Locale::Uk),
+            (&["ru-UA", "uk-UA"], Locale::Ru),
+            (&["be"], Locale::En),
+            (&["kk"], Locale::En),
+            (&["bg"], Locale::En),
+            (&["be", "uk"], Locale::Uk),
+            (&["be-BY", "ru-BY"], Locale::Ru),
+        ];
+        for (tags, expected) in cases {
+            let found = resolve(LanguageChoice::System, &system(tags));
+            assert_eq!(found, expected, "{tags:?}");
+        }
+    }
+
+    /// A Japanese system gets Japanese whether it names the language alone,
+    /// with its region, or as a POSIX locale; after a language Garim does
+    /// not ship, Japanese is the one served.
+    #[test]
+    fn resolve_finds_japanese() {
+        let cases: [(&[&str], Locale); 4] = [
+            (&["ja"], Locale::Ja),
+            (&["ja-JP"], Locale::Ja),
+            (&["ja_JP.UTF-8"], Locale::Ja),
+            (&["qaa", "ja-JP"], Locale::Ja),
+        ];
+        for (tags, expected) in cases {
+            let found = resolve(LanguageChoice::System, &system(tags));
+            assert_eq!(found, expected, "{tags:?}");
+        }
+    }
+
     /// Every language but the pseudo locale is shipped, once, and its tag
     /// and its choice lead back to it.
     #[test]
     fn shipped_holds_every_language_but_pseudo_once() {
         let must_ship = |locale: Locale| match locale {
-            Locale::En | Locale::Ko | Locale::De | Locale::Fr | Locale::Es | Locale::PtBr => true,
+            Locale::En
+            | Locale::Ko
+            | Locale::De
+            | Locale::Fr
+            | Locale::Es
+            | Locale::PtBr
+            | Locale::Pl
+            | Locale::Tr
+            | Locale::Id
+            | Locale::Ru
+            | Locale::Uk
+            | Locale::Ja => true,
             Locale::Pseudo => false,
         };
         // Every variant by hand: `must_ship` cannot be left incomplete, and
@@ -4022,6 +6947,12 @@ mod tests {
             Locale::Fr,
             Locale::PtBr,
             Locale::Ko,
+            Locale::Pl,
+            Locale::Tr,
+            Locale::Id,
+            Locale::Ru,
+            Locale::Uk,
+            Locale::Ja,
             Locale::Pseudo,
         ];
         for locale in every {
@@ -4095,13 +7026,19 @@ mod tests {
         assert_eq!(LanguageChoice::default(), LanguageChoice::System);
     }
 
-    const LANGUAGE_NAMES: [(&str, &str); 6] = [
+    const LANGUAGE_NAMES: [(&str, &str); 12] = [
         ("language-name-de", "Deutsch"),
         ("language-name-en", "English"),
         ("language-name-es", "Español"),
         ("language-name-fr", "Français"),
+        ("language-name-id", "Bahasa Indonesia"),
+        ("language-name-ja", "日本語"),
         ("language-name-ko", "한국어"),
+        ("language-name-pl", "Polski"),
         ("language-name-pt-br", "Português (Brasil)"),
+        ("language-name-ru", "Русский"),
+        ("language-name-tr", "Türkçe"),
+        ("language-name-uk", "Українська"),
     ];
 
     /// Each language is named in its own language whatever the window's

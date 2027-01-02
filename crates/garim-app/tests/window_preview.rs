@@ -28,7 +28,9 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::epaint::ImageData;
 use egui::epaint::textures::TexturesDelta;
 use egui::{Color32, TextureId};
-use garim_app::keeper::{Keeper, LoopSource, LoopView, PASS_LEASE, Phase, Started, TICK};
+use garim_app::keeper::{
+    CameraEnd, Keeper, LoopSource, LoopView, PASS_LEASE, Phase, Started, TICK,
+};
 use garim_app::pipeline::{Limits, Settings};
 use garim_app::view_model::{Picture, Row, Tone};
 use garim_app::window::pass::{PassOutput, Preview};
@@ -459,7 +461,10 @@ fn a_stopped_loop_clears_the_picture_and_stops_wanting() {
     window.feed().deliver(2, 100);
     window.feed().cover.wait_held(1);
     window.answers(Keeper::not_shown);
-    window.wait(|view| view.phase == Phase::Stopping);
+    // `Stopping` is first published with the camera's end awaited, when the
+    // row is "closing the camera"; the row asserted below needs the end
+    // returned. The held cover keeps the join, so this state stays.
+    window.wait(|view| view.phase == Phase::Stopping && view.camera_end == CameraEnd::NotAwaited);
     let shown = window.pass();
     assert_eq!(shown.texture, None);
     assert_eq!(shown.policy, None);

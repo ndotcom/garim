@@ -9,3 +9,18 @@ slow-timeout = { period = "120s", terminate-after = 2 }
 
 [profile.ci.junit]
 path = "junit.xml"
+
+# Tests that must not run at the same time as each other. nextest starts
+# every test as its own process; a group's `max-threads = 1` runs its tests
+# one at a time.
+[test-groups]
+# Processes that predict through CoreML share Metal's shader cache, one
+# directory per user for executables without a bundle. One of these tests
+# crashed in that cache's code during a whole run (SIGBUS in
+# MTLCompilerFSCache, 2026-12-29); the likely cause is two such processes
+# on the cache at once.
+coreml = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary_id(garim-vision::coreml_session)'
+test-group = 'coreml'

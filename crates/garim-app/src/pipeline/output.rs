@@ -615,6 +615,12 @@ struct Output<V, C, F> {
     /// `matte_clock` starts again (the effect off, a new generation), so
     /// frames without a matte before the first one are no gap. A bit.
     had_matte_last: bool,
+    /// The cover's panic has been logged since the last pair handled
+    /// without one (whatever it drew, or whether it was sent), so a cover
+    /// that panics on every frame logs once, as the detector's lasting
+    /// fault does. A cover that could not be built neither sets nor clears
+    /// it. A bit.
+    cover_panic_logged: bool,
 }
 
 /// `matte` is the output's matte copy, one of each size, made with the
@@ -726,6 +732,7 @@ where
             matte_generation: None,
             waiting: false,
             had_matte_last: false,
+            cover_panic_logged: false,
         }
     }
 
@@ -952,6 +959,7 @@ where
         };
         match self.compose_and_send(context, pair, render, now, limit, had) {
             Some(Ok((result, seen, skipped))) => {
+                self.cover_panic_logged = false;
                 // A capture error, a neutral plan (a new generation's first
                 // frames among them) and a frame `compose` refused all come
                 // out neutral here; with nothing published the cover's last
@@ -975,13 +983,20 @@ where
                 self.note_matte(effect_on, pair, false);
                 self.send_neutral(context, capture.unwrap_or(NeutralCause::CoverUnavailable));
             }
-            None => {
-                tracing::warn!("the cover panicked; it is built again for the next frame");
-                self.covers.cover = None;
-                self.mask_shown = false;
-                self.note_matte(effect_on, pair, false);
-            }
+            None => self.note_cover_panic(effect_on, pair),
         }
+    }
+
+    /// After the cover panicked: it is dropped, to be built again for the
+    /// next frame, and the panic is logged once per run of panics.
+    fn note_cover_panic(&mut self, effect_on: bool, pair: &Pair) {
+        if !self.cover_panic_logged {
+            tracing::warn!("the cover panicked; it is built again for the next frame");
+        }
+        self.cover_panic_logged = true;
+        self.covers.cover = None;
+        self.mask_shown = false;
+        self.note_matte(effect_on, pair, false);
     }
 
     /// Clears the matte copy when it holds one; an unstamped copy is all
@@ -1353,7 +1368,7 @@ where
 mod tests {
     use std::num::NonZeroU8;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
     use garim_capture::fake::open_fake;
@@ -2408,6 +2423,67 @@ mod tests {
             .map(|line| line.contains(" unmasked=true "))
             .collect();
         assert_eq!(changes, [true, false, true], "{text}");
+    }
+
+    /// Panics in `cover` while `panicking` is set; otherwise draws nothing.
+    struct PanicsWhenSet {
+        panicking: Arc<AtomicBool>,
+    }
+
+    impl Cover for PanicsWhenSet {
+        fn cover(&mut self, _: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            assert!(
+                !self.panicking.load(Ordering::SeqCst),
+                "the fake cover fails"
+            );
+            Ok(())
+        }
+    }
+
+    /// A cover that panics frame after frame logs once; a frame handled
+    /// without a panic re-arms the line.
+    #[test]
+    fn a_cover_that_panics_on_every_frame_is_logged_once() {
+        const MESSAGE: &str = "the cover panicked";
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let panicking = Arc::new(AtomicBool::new(true));
+        let builds = Arc::new(AtomicU64::new(0));
+        let cover = {
+            let (panicking, builds) = (Arc::clone(&panicking), Arc::clone(&builds));
+            move || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                PanicsWhenSet {
+                    panicking: Arc::clone(&panicking),
+                }
+            }
+        };
+        let mut output = started(&context, cover, None);
+        let mut frames = Frames::new(size);
+        let built = || builds.load(Ordering::SeqCst);
+        let text = crate::test_log::captured(|| {
+            for _ in 0..3 {
+                let before = built();
+                output.send_pair(&context, &ordinary(&mut frames));
+                assert!(built() > before, "the cover was not built for this pair");
+            }
+        });
+        assert_eq!(text.matches(MESSAGE).count(), 1, "{text}");
+        panicking.store(false, Ordering::SeqCst);
+        let observer = output.camera.observer();
+        let sent = observer.sent();
+        let text_clean = crate::test_log::captured(|| {
+            output.send_pair(&context, &ordinary(&mut frames));
+        });
+        assert_eq!(observer.sent(), sent + 1, "the clean pair was not sent");
+        let last = observer.record(sent).unwrap();
+        assert_eq!(last.policy, PolicyOutput::Covered, "the clean pair");
+        assert_eq!(text_clean.matches(MESSAGE).count(), 0, "{text_clean}");
+        panicking.store(true, Ordering::SeqCst);
+        let text_again = crate::test_log::captured(|| {
+            output.send_pair(&context, &ordinary(&mut frames));
+        });
+        assert_eq!(text_again.matches(MESSAGE).count(), 1, "{text_again}");
     }
 
     /// The twin of [`a_frame_sent_again_leaves_the_flag_as_it_was`].

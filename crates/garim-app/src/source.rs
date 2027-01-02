@@ -85,10 +85,10 @@ use std::cell::{Cell, OnceCell};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use garim_capture::{
-    Access, Capture, CaptureRequest, DeviceId, ReopenCause, SystemCapture, WhenGone,
+    Access, Capture, CaptureRequest, DeviceId, Ending, ReopenCause, SystemCapture, WhenGone,
 };
 use garim_core::{CaptureErrorKind, FrameSize, PolicyConfig, Recovery, Stage, StageError};
 use garim_vcam::{
@@ -156,6 +156,16 @@ const NO_RECEIVER: StageError = StageError {
     stage: Stage::Capture(CaptureErrorKind::Other),
     recovery: Recovery::Fatal,
 };
+
+/// The error of a start given up because its caller's question said no
+/// ([`LoopSource::start_while`]): an ordinary capture `Other`, since the
+/// caller that asked knows it said no.
+const GIVEN_UP: StageError = StageError::capture(CaptureErrorKind::Other);
+
+/// `Ok` while the start is still wanted; [`GIVEN_UP`] when `wanted` says no.
+fn still_wanted(wanted: &dyn Fn() -> bool) -> Result<(), StageError> {
+    if wanted() { Ok(()) } else { Err(GIVEN_UP) }
+}
 
 /// The error for a frame size the loop cannot use; [`WIDTH`] and
 /// [`HEIGHT`] are fixed, so this is never returned in practice.
@@ -633,7 +643,7 @@ impl<C: Capture, M> Source<C, M> {
     /// start then fails with stage `Output`, `Fatal`. Every wait the loop
     /// has scales with these limits: the pause after a capture error, the
     /// rebuild back-off of the detector and of the cover, and `stop`'s wait
-    /// for a hung detection (twice the capture timeout). An output limit
+    /// for a step that has not returned (twice the capture timeout). An output limit
     /// above the driver's freshness limit (333 ms, ADR-0011) lets a pair
     /// that old be sent as current, and the driver's own frame show before
     /// the host's neutral one: never for a source that feeds a real camera
@@ -864,20 +874,37 @@ impl<S: LoopSource> Gate<S> {
 }
 
 impl<S: LoopSource> LoopSource for Gate<S> {
+    /// [`LoopSource::start_while`] with a question that always says yes.
+    ///
+    /// # Errors
+    ///
+    /// As `start_while`, less the give-up.
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.start_while(settings, &|| true)
+    }
+
     /// Before the launch step has ended: waits for it, on the keeper's
     /// thread, up to the driver's bound, so a step that never ends delays
     /// the first start by the bound and never hangs it; there is no wait
     /// for the extension to come into place. Then, while the gate is held,
     /// fails [`HELD`] and makes nothing; the gate asks for a new start when
-    /// it opens. Otherwise makes the source and hands on its `start`. Once a
-    /// make has run, panicked or not, no start waits or is held again.
+    /// it opens. Otherwise makes the source and hands `wanted` on to its
+    /// `start_while`. Once a make has run, panicked or not, no start waits
+    /// or is held again. The gate asks `wanted` nothing itself: a no does
+    /// not cut the wait for the launch step, and a start not wanted is
+    /// given up only at the made source's own asks.
     ///
     /// # Errors
     ///
     /// [`HELD`] (`Output`, `WaitForDevice`) while the gate is held; the
-    /// made source's error; `Output`, `Fatal`, when no source can be made
-    /// because an earlier `make` panicked.
-    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+    /// made source's error, its give-up on a no included; `Output`,
+    /// `Fatal`, when no source can be made because an earlier `make`
+    /// panicked.
+    fn start_while(
+        &mut self,
+        settings: pipeline::Settings,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Started, StageError> {
         // The launch step's own wait comes before the gate's question: at an
         // ordinary launch `may_open` is false until that step ends, so
         // asking first would fail the first start `HELD` on every Mac whose
@@ -898,7 +925,16 @@ impl<S: LoopSource> LoopSource for Gate<S> {
         // This start goes on: no retry is owed for an earlier held one.
         self.held_start.set(false);
         self.made();
-        self.inner.get_mut().ok_or(NOT_MADE)?.start(settings)
+        self.inner
+            .get_mut()
+            .ok_or(NOT_MADE)?
+            .start_while(settings, wanted)
+    }
+
+    /// The made source's; `None` before. Never makes it: a gate that made
+    /// no source started nothing that could be left behind.
+    fn left_behind(&mut self, now: Instant) -> Option<Box<dyn Ending>> {
+        self.inner.get_mut()?.left_behind(now)
     }
 
     /// Kept for a source made later, and handed on to a made one. Makes
@@ -1074,6 +1110,15 @@ where
     V: VirtualCamera + 'static,
     M: Fn(FrameSize) -> Result<V, StageError> + Send + Clone + 'static,
 {
+    /// [`LoopSource::start_while`] with a question that always says yes.
+    ///
+    /// # Errors
+    ///
+    /// As `start_while`, less the give-up.
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.start_while(settings, &|| true)
+    }
+
     /// Checks the detector's files, runs the source's detector check, asks
     /// for camera access, opens the camera of the stored choice with one
     /// consumer at 1280x720 and 30 fps, and starts the loop with the
@@ -1085,27 +1130,43 @@ where
     /// camera (`Capture::reopener`), and its `reopening` the same
     /// handle's "a reopen is under way"; both `None` where it has none.
     ///
+    /// Asks `wanted` directly before it asks for camera access (a start
+    /// nobody wants raises no system prompt), before it lists, and before
+    /// the open, and hands it to `Capture::open_while`, which may ask while
+    /// the open waits. Nothing is asked after the open returned: from there
+    /// the start goes on to its end. A start that fails after its open
+    /// returned drops its camera; a capture process that camera leaves is
+    /// reported by [`LoopSource::left_behind`].
+    ///
     /// # Errors
     ///
-    /// Before any camera opens: the detector source's error, or stage
-    /// `Detect`, `Fatal`, when the runtime library or the model is not a
+    /// [`GIVEN_UP`] (capture `Other`) when `wanted` says no at one of the
+    /// source's own asks; the capture's error when it says no inside
+    /// `open_while`. Before any camera opens: the detector source's error, or
+    /// stage `Detect`, `Fatal`, when the runtime library or the model is not a
     /// file or the library's path is not absolute; the detector check's
     /// error; capture `Permission` (`WaitForUser`) when camera access is
     /// pending or refused, before any device is listed
     /// ([`Source::access_state`]); the device list's error; capture
     /// `NoCamera` when no camera is listed under `Automatic`; capture
     /// `NotFound` when a chosen camera's id and name are not both in the
-    /// listing, an empty listing included. After: the camera's `open`
+    /// listing, an empty listing included. After: the camera's `open_while`
     /// error, capture `NotFound` when the listed camera is gone at `open`;
     /// capture `Other`, `Fatal`, when the backend hands back no receiver;
     /// `Pipeline::start`'s error.
     /// The camera opened is closed before an error is returned.
-    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+    fn start_while(
+        &mut self,
+        settings: pipeline::Settings,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Started, StageError> {
         let detector = self.detector.clone()?;
         check_files(&detector)?;
         (self.check_detector)(&detector)?;
+        still_wanted(wanted)?;
         self.ask_access()?;
         let size = FrameSize::new(WIDTH, HEIGHT).map_err(|_| SIZE_REFUSED)?;
+        still_wanted(wanted)?;
         let (device, when_gone) = self.camera_to_open()?;
         let request = CaptureRequest {
             output_size: size,
@@ -1113,9 +1174,10 @@ where
             consumers: NonZeroU8::MIN,
             when_gone,
         };
+        still_wanted(wanted)?;
         // A local until it moves into `Started`: every return below drops,
         // and so closes, it.
-        let (camera, receivers) = self.capture.open(&device, request)?;
+        let (camera, receivers) = self.capture.open_while(&device, request, wanted)?;
         let (reopen, reopening) = self
             .capture
             .reopener(&camera)
@@ -1155,6 +1217,14 @@ where
             }),
             reopening,
         })
+    }
+
+    /// The camera system's `Capture::left_behind`: the end of every
+    /// capture process its opens and dropped cameras left that has not
+    /// exited; `None` for a system that opens in this process. Never
+    /// blocks.
+    fn left_behind(&mut self, now: Instant) -> Option<Box<dyn Ending>> {
+        self.capture.left_behind(now)
     }
 
     /// Raises two retries. `Permission`, once per answer to an access

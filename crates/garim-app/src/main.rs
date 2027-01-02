@@ -11,7 +11,6 @@
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
 use eframe as _;
 use fluent_bundle as _;
-use garim_capture as _;
 use garim_render as _;
 use garim_vision as _;
 use tracing as _;
@@ -39,6 +38,17 @@ fn main() -> ExitCode {
     }
     // Core dumps and error-report memory off (ADR-0018); never panics.
     let hardened = garim_app::harden::harden();
+    // A capture process (ADR-0032) is this executable started by a host
+    // with one argument: it becomes that here, before anything of the
+    // application exists, and never returns.
+    let mut arguments = std::env::args_os().skip(1);
+    let first = arguments.next();
+    if let Some(token) =
+        garim_capture::capture_process::requested(first.as_deref(), arguments.next().is_some())
+    {
+        let hardened = garim_app::harden::complete_for_capture(hardened);
+        garim_capture::capture_process::enter(token, hardened.for_capture());
+    }
     // A start from a terminal joins that terminal, so the log shows there
     // (Windows; nothing elsewhere). Not a start by the camera filter: its
     // parent is the application reading Garim Camera, and the filter
@@ -48,7 +58,20 @@ fn main() -> ExitCode {
     {
         garim_app::platform::attach_parent_console();
     }
-    garim_app::start::logging();
+    // On Windows Garim's own records also go to a file under the
+    // configuration directory while the one-instance lock is held: a start
+    // from Explorer has no standard error. Making the slot opens nothing.
+    let failed_steps = hardened
+        .steps()
+        .filter(|(_, outcome)| matches!(outcome, garim_app::harden::Outcome::Failed(_)))
+        .count();
+    let log = match garim_app::platform::SYSTEM {
+        garim_app::platform::System::Windows => {
+            garim_app::log_file::LogSlot::new(garim_app::log_file::directory(), failed_steps)
+        }
+        _ => garim_app::log_file::LogSlot::off(),
+    };
+    garim_app::start::logging(log.clone());
     garim_app::start::report(&hardened);
     // ADR-0010: on Linux the first process image ends inside this call and
     // the program starts again from the top with a corrected environment,
@@ -63,8 +86,9 @@ fn main() -> ExitCode {
         cfg!(debug_assertions),
         &hardened,
         &environment,
-        |s, p, l, o| open_window(s, p, l, o, Kind::Window),
-        |s, l| open_window(s, None, l, None, Kind::Camera),
+        &log,
+        |s, p, l, o| open_window(s, p, l, o, Kind::Window, &log),
+        |s, l| open_window(s, None, l, None, Kind::Camera, &log),
         garim_app::start::CameraReads {
             event: || garim_vcam::take_launch_event(LAUNCH_EVENT_BOUND),
             console: garim_vcam::console_session,
@@ -131,13 +155,15 @@ fn take_instance_lock(
 /// can. With the Windows installer's `outcome` it opens on 버전, which says
 /// it once. With [`Kind::Camera`] the window opens hidden, its source asks
 /// nothing at a loop start, and it sweeps nothing until the user first
-/// opens it.
+/// opens it. The window's restart empties `log` before it lets the lock go
+/// and fills it again after it took it back.
 fn open_window(
     settled: &garim_app::platform::Settled,
     paths: Option<garim_app::install::Paths>,
     lock: garim_app::instance::SharedLock,
     outcome: Option<garim_app::start::Token>,
     kind: Kind,
+    log: &garim_app::log_file::LogSlot,
 ) -> ExitCode {
     use garim_app::i18n;
     use garim_app::keeper::CameraChoice;
@@ -251,7 +277,7 @@ fn open_window(
         in_place,
         // The window releases and retakes the lock through it when Garim
         // restarts itself.
-        restart: garim_app::window::RestartSeam::of(lock, marker),
+        restart: garim_app::window::RestartSeam::of(lock, marker, log.clone()),
         event_loop_hook: garim_app::platform::event_loop_hook(marker),
         source: Box::new(source),
         user,
@@ -384,7 +410,7 @@ mod tests {
         let positions: Vec<Option<usize>> = [
             "harden::harden()",
             "platform::attach_parent_console()",
-            "start::logging()",
+            "start::logging(",
             "start::report(",
             "platform::settle_start_environment()",
             "start::run(",
@@ -432,13 +458,85 @@ mod tests {
             assert!(file.find(root) < first_item, "{ending:?}: {file:.600}");
             assert!(file.contains(root), "{ending:?}: {file:.600}");
         }
-        // Right after the start-up protection and right before logging,
-        // with nothing in between: an attribute or a closure around the
-        // gate would break this sequence.
+        // After the start-up protection and the look for a capture start,
+        // and right before logging, with nothing in between: an attribute
+        // or a closure around the gate would break this sequence.
+        let look = concat!(
+            "letmutarguments=std::env::args_os().skip(1);",
+            "letfirst=arguments.next();",
+            "ifletSome(token)=garim_capture::capture_process::requested(",
+            "first.as_deref(),arguments.next().is_some()){",
+            "lethardened=garim_app::harden::complete_for_capture(hardened);",
+            "garim_capture::capture_process::enter(token,hardened.for_capture());}"
+        );
         let body = mains_body();
         let sequence =
-            format!("lethardened=garim_app::harden::harden();{gate}garim_app::start::logging();");
+            format!("lethardened=garim_app::harden::harden();{look}{gate}letfailed_steps=");
         assert!(body.contains(&sequence), "main is: {body:.1000}");
+    }
+
+    /// A capture start (ADR-0032) becomes the capture process before
+    /// anything of the application exists: in `main`, read by lines, the
+    /// look stands after the start-up protection and before the console,
+    /// the log, the report, the settled environment and the start's own
+    /// parse and run, and nothing of `garim_app` is called between the
+    /// protection and the look.
+    #[test]
+    fn a_capture_process_is_entered_before_anything_of_the_application() {
+        for ending in ["\n", "\r\n"] {
+            let text = with_ending(include_str!("main.rs"), ending);
+            let lines: Vec<&str> = text.lines().collect();
+            // Exactly one `main` outside the tests module: a decoy placed
+            // first would otherwise be the one every pin of `main` reads.
+            let mains = lines
+                .iter()
+                .take_while(|line| line.trim() != "#[cfg(test)]")
+                .filter(|line| line.starts_with("fn main("))
+                .count();
+            assert_eq!(mains, 1, "{ending:?}: lines beginning `fn main(`");
+            let start = lines
+                .iter()
+                .position(|l| l.starts_with("fn main()"))
+                .unwrap();
+            // `main`'s closing brace is the first line that is exactly `}`.
+            let length = lines[start..].iter().position(|l| *l == "}").unwrap();
+            let body: Vec<&str> = lines[start..start + length]
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.starts_with("//"))
+                .collect();
+            let first = |needle: &str| body.iter().position(|line| line.contains(needle));
+            let harden = first("garim_app::harden::harden()");
+            let look = first("garim_capture::capture_process::requested(");
+            assert!(harden.is_some() && harden < look, "{ending:?}: {body:#?}");
+            let completed =
+                first("let hardened = garim_app::harden::complete_for_capture(hardened);");
+            let entered =
+                first("garim_capture::capture_process::enter(token, hardened.for_capture());");
+            assert!(look < completed, "{ending:?}: {body:#?}");
+            assert!(completed < entered, "{ending:?}: {body:#?}");
+            for later in [
+                "attach_parent_console",
+                "LogSlot",
+                "start::logging",
+                "start::report",
+                "settle_start_environment",
+                "start::parse",
+                "start::run",
+            ] {
+                let at = first(later);
+                assert!(
+                    at.is_some() && entered < at,
+                    "{ending:?}: {later}: {body:#?}"
+                );
+            }
+            for line in &body[harden.unwrap() + 1..look.unwrap()] {
+                assert!(
+                    !line.contains("garim_app::"),
+                    "{ending:?}: `{line}` before the look"
+                );
+            }
+        }
     }
 
     /// The window's locale comes from the stored 언어, with the system's
@@ -521,7 +619,7 @@ mod tests {
             for expected in [
                 "lock:garim_app::instance::SharedLock,",
                 "letmarker=garim_app::platform::restart_marker();",
-                "restart:garim_app::window::RestartSeam::of(lock,marker),",
+                "restart:garim_app::window::RestartSeam::of(lock,marker,log.clone()),",
                 "event_loop_hook:garim_app::platform::event_loop_hook(marker),",
             ] {
                 assert_eq!(body.matches(expected).count(), 1, "{ending:?}: {body}");
@@ -713,7 +811,7 @@ mod tests {
             for after in [
                 "letsource=",
                 "letsweep=",
-                "restart:garim_app::window::RestartSeam::of(lock,marker),",
+                "restart:garim_app::window::RestartSeam::of(lock,marker,log.clone()),",
                 "event_loop_hook:garim_app::platform::event_loop_hook(marker),",
             ] {
                 assert!(shadowed < at(after), "{ending:?}: {after}");
@@ -722,8 +820,8 @@ mod tests {
             assert_eq!(file.matches("letcamera=").count(), 1, "{ending:?}");
             let main = mains_body();
             for opener in [
-                "|s,p,l,o|open_window(s,p,l,o,Kind::Window)",
-                "|s,l|open_window(s,None,l,None,Kind::Camera)",
+                "|s,p,l,o|open_window(s,p,l,o,Kind::Window,&log)",
+                "|s,l|open_window(s,None,l,None,Kind::Camera,&log)",
             ] {
                 assert_eq!(main.matches(opener).count(), 1, "{opener}: {main}");
             }
@@ -882,7 +980,10 @@ mod tests {
     }
 
     /// `main` up to its call of `start::run` (inside which the lock step
-    /// is taken) holds only the statements it holds today.
+    /// is taken) holds only the statements it holds today. The look for a
+    /// capture start stands before the lock step because a process started
+    /// as the capture process must never take the instance lock, open a
+    /// window or read settings.
     #[test]
     fn main_does_only_its_known_steps_before_the_lock_step() {
         let lines = lines_before("fn main()", "garim_app::start::run(");
@@ -893,15 +994,55 @@ mod tests {
             "std::env::set_var(\"ORT_RUNNING_UNIT_TESTS\", \"1\");",
             "}",
             "let hardened = garim_app::harden::harden();",
+            "let mut arguments = std::env::args_os().skip(1);",
+            "let first = arguments.next();",
+            "if let Some(token) =",
+            "garim_capture::capture_process::requested(first.as_deref(), arguments.next().is_some())",
+            "let hardened = garim_app::harden::complete_for_capture(hardened);",
+            "garim_capture::capture_process::enter(token, hardened.for_capture());",
             "if garim_app::start::parse(std::env::args_os().skip(1), false)",
             "!= Ok(garim_app::start::Mode::ByCamera)",
             "{",
             "garim_app::platform::attach_parent_console();",
-            "garim_app::start::logging();",
+            "let failed_steps = hardened",
+            ".steps()",
+            ".filter(|(_, outcome)| matches!(outcome, garim_app::harden::Outcome::Failed(_)))",
+            ".count();",
+            "let log = match garim_app::platform::SYSTEM {",
+            "garim_app::platform::System::Windows => {",
+            "garim_app::log_file::LogSlot::new(garim_app::log_file::directory(), failed_steps)",
+            "_ => garim_app::log_file::LogSlot::off(),",
+            "};",
+            "garim_app::start::logging(log.clone());",
             "garim_app::start::report(&hardened);",
             "let environment = garim_app::platform::settle_start_environment();",
         ];
         assert_only(&lines, &allowed, "`main` before the lock step");
+    }
+
+    /// The log slot and the Version screen's folder row take the folder
+    /// from one function, and the opener asks the shell only through the
+    /// directory check, so the folder opened is the folder written.
+    #[test]
+    fn the_log_folder_written_and_opened_comes_from_one_function() {
+        for ending in ["\n", "\r\n"] {
+            let main = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            assert_eq!(
+                main.matches("LogSlot::new(garim_app::log_file::directory(),")
+                    .count(),
+                1,
+                "main.rs"
+            );
+            let opener =
+                compact_outside_tests(&with_ending(include_str!("platform/windows.rs"), ending));
+            assert_eq!(
+                opener
+                    .matches("super::folder_to_open(crate::log_file::directory())")
+                    .count(),
+                1,
+                "platform/windows.rs"
+            );
+        }
     }
 
     /// `take_instance_lock` up to `instance::acquire(` holds only the
@@ -1185,7 +1326,8 @@ mod tests {
     }
 
     /// Every `.rs` file under the app's `src` and then under
-    /// `garim-vision`'s, `garim-capture`'s and `garim-vcam`'s, that is not a
+    /// `garim-vision`'s, `garim-capture`'s, `garim-vcam`'s, `garim-core`'s
+    /// and `garim-render`'s, that is not a
     /// whole test file (`tests.rs`, anything under a `tests` directory,
     /// `test_log.rs`) nor one of the Linux lane's ([`linux_lane`]), as its
     /// path from its `src` with `/` separators (the crate's name and `/`
@@ -1194,7 +1336,13 @@ mod tests {
     fn product_sources() -> Vec<(String, String)> {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = sources_under(&manifest.join("src"), "");
-        for name in ["garim-vision", "garim-capture", "garim-vcam"] {
+        for name in [
+            "garim-vision",
+            "garim-capture",
+            "garim-vcam",
+            "garim-core",
+            "garim-render",
+        ] {
             let src = manifest.join(format!("../{name}/src"));
             // A missing crate would make the scan pass on nothing.
             assert!(src.is_dir(), "{name}'s sources are not at {src:?}");
@@ -1228,6 +1376,31 @@ mod tests {
         ] {
             assert!(!linux_lane(shown), "{shown}");
         }
+    }
+
+    /// Every workspace crate named `garim-…` with a `src` directory is linked
+    /// into the app, so its records reach the log file (`start::own`); the
+    /// scan must read each one, and the app's own sources, or a crate added
+    /// later would log unread.
+    #[test]
+    fn the_scan_reads_every_crate_whose_records_reach_the_log_file() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = product_sources();
+        let mut missing = Vec::new();
+        for entry in std::fs::read_dir(&crates).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.starts_with("garim-") || name == "garim-app" || !path.join("src").is_dir() {
+                continue;
+            }
+            let prefix = format!("{name}/");
+            if !files.iter().any(|(shown, _)| shown.starts_with(&prefix)) {
+                missing.push(name);
+            }
+        }
+        missing.sort();
+        assert!(missing.is_empty(), "not scanned: {missing:?}");
+        assert!(files.iter().any(|(shown, _)| shown == "main.rs"));
     }
 
     /// `product_sources` for one `src` directory, each name after `prefix`.
@@ -1410,9 +1583,11 @@ mod tests {
         // `own_cover::Refused`: fieldless, in `read`'s and `load`'s
         // refusals; never the file's path, name or size.
         ("own_cover.rs", "?kind", 2),
-        // Three calls: `platform::Failure` (fieldless) once, and
-        // `Refusal::Unavailable`'s `io::ErrorKind` (fieldless) twice.
-        ("start.rs", "?kind", 3),
+        // Four calls: `platform::Failure` (fieldless) once,
+        // `Refusal::Unavailable`'s `io::ErrorKind` (fieldless) twice, and
+        // the log file's `io::ErrorKind` (fieldless, no text and no path)
+        // once, in `note_fill`.
+        ("start.rs", "?kind", 4),
         // `harden::Step` (fieldless) in both calls.
         ("start.rs", "?step", 2),
         // `harden::Outcome`: `Done`, `Skipped` or `Failed(i32)`.
@@ -1437,6 +1612,9 @@ mod tests {
         // `Option<bool>` twice.
         ("platform/windows.rs", "took=?next.took", 1),
         ("platform/windows.rs", "held=?next.held", 1),
+        // `Address` (fieldless) on the line for a log folder that is not
+        // there; never the folder's path.
+        ("platform/windows.rs", "kind=?address", 1),
         // `Raised` in both calls (output and inference threads): two
         // `RaiseStep`s (fieldless, or an `i32` code).
         ("pipeline/mod.rs", "?raised", 2),
@@ -1774,7 +1952,8 @@ mod tests {
     /// source wraps a value in tracing's `display`/`debug` helpers outside a
     /// call ([`wrapped_value_uses`]).
     ///
-    /// It reads the app's sources, `garim-vision`'s, and `garim-capture`'s
+    /// It reads the app's sources, `garim-vision`'s, `garim-core`'s,
+    /// `garim-render`'s, and `garim-capture`'s
     /// and `garim-vcam`'s without the Linux lane's paths (both `linux/`
     /// directories and `garim-vcam/src/helper.rs`): their lines are shown in
     /// the app's log as its own are. The Linux lane's are left out for who
@@ -1830,9 +2009,10 @@ mod tests {
         }
         // These files mark a `#[cfg(test)]` item before real log calls, or
         // are the vision crate's files that log; the first three of the
-        // other crates' hold calls after a marked statement, and the last
-        // holds listed fixed-text calls: a walk that missed them
-        // would pass on nothing.
+        // other crates' hold calls after a marked statement, the fourth
+        // holds listed fixed-text calls, and the last is the render
+        // crate's file that logs: a walk that missed them would pass on
+        // nothing.
         for file in [
             "window/controls.rs",
             "platform/mod.rs",
@@ -1843,6 +2023,7 @@ mod tests {
             "garim-capture/windows/owner.rs",
             "garim-vcam/windows/watch.rs",
             "garim-vcam/macos/setup.rs",
+            "garim-render/frame_cover.rs",
         ] {
             assert!(seen.get(file).is_some_and(|&n| n >= 1), "{file}: {seen:?}");
         }
@@ -2847,7 +3028,9 @@ mod tests {
     /// Language select's entry, labelled through `Locale::endonym_id`);
     /// `LanguageChoice::Ko` stands twice in `i18n.rs`
     /// (`LanguageChoice::locale` and `fixed`), once in `settings.rs`
-    /// (`ALL_LANGUAGES`) and once in `settings_view.rs` (`LANGUAGES`). Those
+    /// (`ALL_LANGUAGES`) and once in `settings_view.rs` (`LANGUAGES`). A tag
+    /// literal that product code also uses for something else is counted
+    /// with those uses ([`other_uses`]). Those
     /// two hand lists are held to `Locale::SHIPPED` by their own tests
     /// (`the_languages_are_system_then_the_shipped_ones` and
     /// `language_row_lists_no_pseudo_locale`). English is left out: its tag
@@ -2859,7 +3042,19 @@ mod tests {
         let at = |file: &str, count: usize| (format!("src/{file}"), count);
         for locale in Locale::SHIPPED.into_iter().filter(|l| *l != Locale::En) {
             let tag = format!("\"{}\"", locale.tag());
-            assert_eq!(occurrences(&files, &tag), [at("i18n.rs", 2)], "{tag}");
+            let mut expected_tag: Vec<(String, usize)> = other_uses(locale)
+                .iter()
+                .map(|(file, count)| at(file, *count))
+                .chain([at("i18n.rs", 2)])
+                .collect();
+            expected_tag.sort();
+            assert_eq!(
+                occurrences(&files, &tag),
+                expected_tag,
+                "{tag}: besides i18n.rs, only the uses `other_uses` names \
+                 (the stored camera's key and a debug field); update \
+                 `other_uses` if a legitimate use was added"
+            );
             let named = format!("Locale::{locale:?}");
             let outside: Vec<(String, usize)> = occurrences(&files, &named)
                 .into_iter()
@@ -2873,6 +3068,31 @@ mod tests {
                 at("window/settings_view.rs", 1),
             ];
             assert_eq!(occurrences(&files, &chosen), expected, "{chosen}");
+        }
+    }
+
+    /// The product files (under `src/`) that use `locale`'s tag literal for
+    /// something other than the language, with how often; checked by
+    /// `no_second_list_of_languages_stands_in_product_code`.
+    fn other_uses(locale: garim_app::i18n::Locale) -> &'static [(&'static str, usize)] {
+        use garim_app::i18n::Locale;
+        match locale {
+            Locale::En
+            | Locale::Ko
+            | Locale::De
+            | Locale::Fr
+            | Locale::Es
+            | Locale::PtBr
+            | Locale::Pl
+            | Locale::Tr
+            | Locale::Ru
+            | Locale::Uk
+            | Locale::Ja
+            | Locale::Pseudo => &[],
+            // `"id"` is also the key of the stored camera's identifier in
+            // the settings file's `[camera]` table (read and written) and a
+            // field name in `artwork.rs`'s `Debug` output.
+            Locale::Id => &[("artwork.rs", 1), ("settings.rs", 2)],
         }
     }
 

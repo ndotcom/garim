@@ -10,6 +10,7 @@
 
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use garim_core::{FrameSize, StageError};
 
@@ -27,8 +28,13 @@ use crate::handoff::FrameReceiver;
 /// without a backend returns `Fatal` (`NoBackend`). No backend returns
 /// `NoCamera`: the caller decides it from the device list.
 ///
-/// Every method runs on the host's control thread; for `default_device`
-/// and `open` that thread is the host's keeper thread. The handle
+/// The host calls every method from its control thread; for
+/// `default_device` and `open` that thread is the host's keeper thread.
+/// A system used as a capture process's listing is also called by that
+/// camera's reader thread (`garim-capture-ring`): `devices` and
+/// `default_device`, with no lock of Garim's held, while the keeper may
+/// call any method at the same time; such a system must be `Send + Sync`.
+/// The handle
 /// [`Capture::reopener`] returns may be called from any thread, and the
 /// callback given to [`Capture::on_arrival`] is called from any thread.
 pub trait Capture {
@@ -39,8 +45,9 @@ pub trait Capture {
     /// that while a reopen's call is in flight or its thread cannot finish
     /// (ADR-0016), released when its thread finishes. Handles still held
     /// stay valid; their memory is freed when the last one drops. A drop
-    /// never panics.
-    type Camera: Send;
+    /// never panics. [`Ends::end`] closes it without waiting and says
+    /// whether the close has returned (ADR-0032).
+    type Camera: Ends;
 
     /// The cameras present now. Allocates; not for the frame path.
     fn devices(&self) -> Result<Vec<Device>, StageError>;
@@ -82,6 +89,35 @@ pub trait Capture {
         device: &DeviceId,
         request: CaptureRequest,
     ) -> Result<(Self::Camera, Vec<FrameReceiver>), StageError>;
+
+    /// As [`Capture::open`]; while the open waits for something it can
+    /// leave, it asks `wanted` and gives the open up when the answer is no:
+    /// an error then, of no particular kind (the caller that made `wanted`
+    /// knows it said no). `wanted` is asked on the calling thread only.
+    /// Default: asks nothing; an open that runs in this process cannot be
+    /// left once begun (ADR-0032).
+    fn open_while(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<(Self::Camera, Vec<FrameReceiver>), StageError> {
+        let _ = wanted;
+        self.open(device, request)
+    }
+
+    /// The end of every capture process this capture started that has not
+    /// exited. To be asked only when no camera of this capture is alive:
+    /// after an open, or a start around it, that did not give the caller a
+    /// camera (the answer covers every capture process, so a live camera's
+    /// child would be in it too). `None` when there is none (always, for a
+    /// capture that opens in this process). The caller watches it as it
+    /// watches a camera's ending, so that it says nothing is held only when
+    /// no capture process it started is alive (ADR-0032, decision 2).
+    fn left_behind(&self, now: Instant) -> Option<Box<dyn Ending>> {
+        let _ = now;
+        None
+    }
 
     /// Whether this process may use cameras, as the system says now. Never
     /// asks the user and never raises a prompt; opens and lists nothing;
@@ -140,6 +176,106 @@ pub trait Capture {
     /// `notify` is dropped and nothing is ever reported.
     fn on_arrival(&self, notify: OnArrival) {
         drop(notify);
+    }
+}
+
+/// What is known of an ending ([`Ending::state`]) at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndState {
+    /// The close is under way and [`END_FINAL_BOUND`] has not passed.
+    Ending,
+    /// The close has returned on the system that owns the device: the
+    /// camera's hold on it is gone, in the way [`How`] says.
+    Ended(How),
+    /// The close has not returned within [`END_FINAL_BOUND`], or the
+    /// backend knows it never will (a panic, a leak). It can still become
+    /// `Ended` unless the backend knows it never will.
+    NotEnded,
+}
+
+/// How an ended camera let go of its device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// Its close returned by itself: the in-process cameras, and a
+    /// process camera whose child exited when asked.
+    ByItself,
+    /// A child process had to be terminated (ADR-0032).
+    Terminated,
+}
+
+/// How hard an end may push ([`Ends::end`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Haste {
+    /// The camera is asked to close and given [`END_ASK_BOUND`] before
+    /// anything is terminated; [`END_FINAL_BOUND`] counts as usual.
+    Ordinary,
+    /// Garim is leaving: what can be terminated is terminated at the first
+    /// look. The in-process cameras ignore the difference.
+    Leaving,
+}
+
+/// A camera that can be ended with an outcome (ADR-0032). Dropping it
+/// instead is still safe, and is never evidence that the device was
+/// released.
+///
+/// On Windows an `open` that timed out returns an error and no camera,
+/// while its owner thread goes on and may still open the device, then
+/// close it, leak it or hang: nothing holds an [`Ending`] for it, so no
+/// outcome is reported for that device. An [`Ending`] also comes from
+/// [`Capture::left_behind`], for the capture processes an open or a
+/// camera's drop left behind.
+pub trait Ends: Send + 'static {
+    /// Starts ending the camera and returns at once, without waiting for
+    /// the close. When publishing stops depends on the system: the
+    /// Windows camera and the fake stop at the call; the macOS camera
+    /// publishes until its close runs on the thread that drops it; the
+    /// Linux camera can still publish a frame it dequeued before its wake.
+    /// `now` is the moment [`END_FINAL_BOUND`] (and [`END_ASK_BOUND`]) is
+    /// counted from; `haste` matters only where something can be
+    /// terminated (a capture process).
+    fn end(self: Box<Self>, haste: Haste, now: Instant) -> Box<dyn Ending>;
+}
+
+/// An ending under way. `state` never blocks and may be asked for as long
+/// as the caller likes: `NotEnded` can later become `Ended`, unless the
+/// backend knows it never will. Dropping it stops the watching and
+/// nothing else.
+pub trait Ending: Send {
+    /// What is known at `now`: `Ending` before [`END_FINAL_BOUND`] has
+    /// passed since the `now` given to [`Ends::end`], `NotEnded` from then
+    /// on, `Ended` as soon as the close is known to have returned.
+    fn state(&mut self, now: Instant) -> EndState;
+}
+
+/// ADR-0032: after this long from the `now` given to [`Ends::end`], an
+/// ending that has not ended is said to be [`EndState::NotEnded`].
+pub const END_FINAL_BOUND: Duration = Duration::from_secs(5);
+
+/// ADR-0032: how long an [`Haste::Ordinary`] end of a capture process
+/// waits for the child to exit when asked, before it terminates it.
+pub const END_ASK_BOUND: Duration = Duration::from_secs(2);
+
+/// The camera of a system that opens nothing real (a test's listing): it
+/// holds no device, so it is ended at once.
+impl Ends for () {
+    fn end(self: Box<Self>, _haste: Haste, _now: Instant) -> Box<dyn Ending> {
+        Box::new(AlreadyEnded)
+    }
+}
+
+/// Never made, so never ended.
+impl Ends for std::convert::Infallible {
+    fn end(self: Box<Self>, _haste: Haste, _now: Instant) -> Box<dyn Ending> {
+        match *self {}
+    }
+}
+
+/// An ending that is over before it is watched.
+struct AlreadyEnded;
+
+impl Ending for AlreadyEnded {
+    fn state(&mut self, _now: Instant) -> EndState {
+        EndState::Ended(How::ByItself)
     }
 }
 
@@ -390,6 +526,49 @@ pub(crate) mod tests {
         Listing(Ok(Vec::new())).on_arrival(Box::new(move || drop(Arc::clone(&held))));
         // The callback was dropped, not kept: only the test holds `kept`.
         assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
+    #[test]
+    fn the_unit_camera_is_ended_at_once() {
+        // An arbitrary origin; no assertion rests on the clock.
+        let now = Instant::now();
+        let mut ending = Box::new(()).end(Haste::Ordinary, now);
+        assert_eq!(ending.state(now), EndState::Ended(How::ByItself));
+        assert_eq!(
+            ending.state(now + END_FINAL_BOUND),
+            EndState::Ended(How::ByItself)
+        );
+    }
+
+    #[test]
+    fn the_default_open_while_calls_open() {
+        use std::cell::Cell;
+
+        let asks = Cell::new(0_u32);
+        let no = || {
+            asks.set(asks.get() + 1);
+            false
+        };
+        let request = CaptureRequest {
+            output_size: FrameSize::new(4, 2).unwrap(),
+            fps: NonZeroU32::MIN,
+            consumers: NonZeroU8::MIN,
+            when_gone: WhenGone::NotFound,
+        };
+        let opened = Listing(Ok(Vec::new())).open_while(&DeviceId(String::new()), request, &no);
+        // `Listing::open`'s own error, not a give-up: the default asks nothing.
+        assert_eq!(opened.map(|_| ()), Err(LISTING_FAILED));
+        assert_eq!(asks.get(), 0);
+    }
+
+    #[test]
+    fn the_default_capture_leaves_nothing_behind() {
+        // An arbitrary origin; no assertion rests on the clock.
+        assert!(
+            Listing(Ok(Vec::new()))
+                .left_behind(Instant::now())
+                .is_none()
+        );
     }
 
     #[test]

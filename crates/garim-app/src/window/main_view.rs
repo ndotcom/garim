@@ -813,6 +813,7 @@ mod tests {
             update_notice: None,
             replaced: crate::keeper::Replaced::default(),
             tray_unconfirmed: false,
+            camera_end: crate::keeper::CameraEnd::NotAwaited,
         }
     }
 
@@ -1809,8 +1810,9 @@ mod tests {
 
     // 다시 시도.
 
-    /// No loop after a start that failed as `failure` says; `None` for a
-    /// start that failed without a row of its own, which reads stopped.
+    /// No loop after a start that failed as `failure` says; `None` (and the
+    /// capture process's failure) for a start that failed without a row of
+    /// its own, which reads stopped.
     fn failed(failure: Option<StartFailure>) -> Facts {
         Facts {
             liveness: Liveness::NotStarted,
@@ -1821,17 +1823,19 @@ mod tests {
         }
     }
 
-    /// The six views that offer 다시 시도: the camera that could not be
-    /// opened, no camera listed, the cover that did not start, stopped, the
-    /// last bare frame sent, and the last frame sent with covering off, each
-    /// after a failed start.
-    fn try_again_views() -> [StateView; 6] {
+    /// The seven views that offer 다시 시도: the camera that could not be
+    /// opened, no camera listed, the cover that did not start, stopped,
+    /// stopped because the capture process could not start, the last bare
+    /// frame sent, and the last frame sent with covering off, each after a
+    /// failed start.
+    fn try_again_views() -> [StateView; 7] {
         let as_is = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
         let views = [
             window_view(&failed(Some(StartFailure::CameraUnavailable))),
             window_view(&failed(Some(StartFailure::NoCamera))),
             window_view(&failed(Some(StartFailure::Detector))),
             window_view(&failed(None)),
+            window_view(&failed(Some(StartFailure::CaptureProcess))),
             window_view(&Facts {
                 published: Some(as_is),
                 ..failed(None)
@@ -1847,6 +1851,7 @@ mod tests {
             Row::NoCamera,
             Row::CoverNotStarted,
             Row::Stopped,
+            Row::Stopped,
             Row::BareFaceLastSent,
             Row::NotCoveringLastSent,
         ];
@@ -1855,6 +1860,12 @@ mod tests {
             assert_eq!(view.action, Some(Action::TryAgain), "{:?}", view.row);
         }
         views
+    }
+
+    /// A failure label for one of [`try_again_views`]: its row and its
+    /// strip's id, since two of them share the stopped row.
+    fn case_of(view: &StateView) -> String {
+        format!("{:?} {:?}", view.row, view.strip().map(|strip| strip.id()))
     }
 
     fn try_again_label(strings: &Strings) -> String {
@@ -1903,7 +1914,7 @@ mod tests {
     fn the_try_again_button_is_drawn_in_the_strip_with_its_name() {
         let strings = english();
         for view in try_again_views() {
-            let case = format!("{:?}", view.row);
+            let case = case_of(&view);
             let (tree, _) = draw(&themed(), Vec::new(), &pass(&view, None, true), &strings);
             let (_, node) = try_again_node(&tree, &strings).expect("no button");
             assert_eq!(node.role(), Role::Button, "{case}");
@@ -1927,8 +1938,9 @@ mod tests {
             let (tree, _) = draw(&themed(), Vec::new(), &pass(&view, None, true), &strings);
             let (id, _) = try_again_node(&tree, &strings).expect("no button");
             let image = image(&tree);
-            assert!(!image.labelled_by().contains(&id), "{:?}", view.row);
-            assert_eq!(image.labelled_by().len(), 2, "{:?}", view.row);
+            let case = case_of(&view);
+            assert!(!image.labelled_by().contains(&id), "{case}");
+            assert_eq!(image.labelled_by().len(), 2, "{case}");
         }
     }
 
@@ -1965,7 +1977,7 @@ mod tests {
         }
     }
 
-    /// The six strips with the button, in the pseudo-locale (the longest
+    /// The seven strips with the button, in the pseudo-locale (the longest
     /// label) worded for each system: the sentence and the label are whole,
     /// the label on one row, both inside the strip, apart by `space::X2`.
     #[test]
@@ -1975,7 +1987,7 @@ mod tests {
             let strings = Strings::for_system(Locale::Pseudo, system);
             let label = try_again_label(&strings);
             for view in try_again_views() {
-                let case = format!("{system:?} {:?}", view.row);
+                let case = format!("{system:?} {}", case_of(&view));
                 let (tree, _) = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings);
                 strip_fits(&tree, &view, &strings, &case);
                 let galley = one_galley(&tree, &label, &case);
@@ -1998,7 +2010,7 @@ mod tests {
             let strings = Strings::for_system(Locale::Pseudo, system);
             let mut tallest: Option<(Rect, Rect, String)> = None;
             for view in try_again_views() {
-                let case = format!("{system:?} {:?}", view.row);
+                let case = format!("{system:?} {}", case_of(&view));
                 let (tree, _) = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings);
                 let fill = strip_fill(&tree).expect("no strip");
                 let badge = bounds(tree.of_role(Role::Status).expect("no badge node"));
@@ -2009,7 +2021,7 @@ mod tests {
                     tallest = Some((fill, badge, case));
                 }
             }
-            let (fill, badge, case) = tallest.expect("six strips");
+            let (fill, badge, case) = tallest.expect("seven strips");
             // More than one row, so the button made the text wrap here.
             assert!(
                 fill.height() > size::BUTTON_SMALL + 2.0 * space::X3,
@@ -2457,7 +2469,7 @@ mod tests {
         for locale in Locale::SHIPPED {
             let strings = Strings::for_system(locale, System::Windows);
             for view in one_view_per_row() {
-                let case = format!("{locale:?} {:?}", view.row);
+                let case = format!("{locale:?} {}", case_of(&view));
                 let (tree, output) = draw(&ctx, Vec::new(), &noticed(&view, LONGEST), &strings);
                 let panel = matches!(view.picture, Picture::Panel { .. });
                 assert_eq!(output.picture_place_free, !panel, "{case}");
@@ -2636,22 +2648,27 @@ mod tests {
     #[test]
     fn the_notice_row_fits_one_row_in_every_language_with_the_longest_version() {
         let ctx = themed();
+        let mut problems = Vec::new();
         for locale in Locale::SHIPPED {
             let strings = Strings::for_system(locale, System::Windows);
             let sentence = notice_sentence(&strings, LONGEST);
             let (tree, _) = draw(&ctx, Vec::new(), &noticed(&blurred(), LONGEST), &strings);
             let galley = one_galley(&tree, &sentence, &format!("{locale:?}"));
-            assert!(
-                !galley.elided,
-                "{locale:?}: cut: {}",
-                notice_measures(&tree, &galley, &strings, ctx.theme())
-            );
-            assert_eq!(galley.rows.len(), 1, "{locale:?}");
+            if galley.elided {
+                let measures = notice_measures(&tree, &galley, &strings, ctx.theme());
+                problems.push(format!("{locale:?}: cut: {measures}"));
+            }
+            if galley.rows.len() != 1 {
+                problems.push(format!("{locale:?}: {} rows", galley.rows.len()));
+            }
             let text = label_bounds(&tree, &sentence, "row");
             let button = bounds(tree.named(&strings.label(NOTICE_SKIP_ID)).expect("button"));
             let gap = button.left() - text.right();
-            assert!(gap >= space::X2 - 0.5, "{locale:?}: {text:?} {button:?}");
+            if gap.is_nan() || gap < space::X2 - 0.5 {
+                problems.push(format!("{locale:?}: {text:?} {button:?}"));
+            }
         }
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 
     /// A press of the row's button is reported.

@@ -24,7 +24,7 @@ build for macOS 12.3 and have not been run below 14.
 | `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle; `Feeder.swift` holds the measurement modes |
 | `Tests/` | XCTest for the `TestPicture` library |
 | `HostApp/` | `Info.plist.in`, the host bundle's plist (see "The host bundle"), and `HostApp.entitlements`, the template of its app's entitlements (see "Sign and notarise") |
-| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh`; `release.sh`, `make-dmg.sh`, `fetch-licence-page.sh` (each tested by `tests/<name>-test.sh`) and `lib-identity.sh` (the signing identity, shared with `sign.sh`) and `lib-update-entry.sh` (the developer team entry and the update requirement, tested by `tests/lib-update-entry-test.sh`) for a release, see "Release"; `tests/notarize-test.sh` for `notarize.sh`; `tests/extension-sources-test.sh` and `tests/extension-symbols-test.sh` prove what the extension no longer holds |
+| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-layout-test.sh`, `tests/check-bundle-identity-test.sh` and `tests/check-bundle-contents-test.sh` (their fixture: `tests/check-bundle-fixture.sh`); `release.sh`, `make-dmg.sh`, `fetch-licence-page.sh` (each tested by `tests/<name>-test.sh`) and `lib-identity.sh` (the signing identity, shared with `sign.sh`) and `lib-update-entry.sh` (the developer team entry and the update requirement, tested by `tests/lib-update-entry-test.sh`) for a release, see "Release"; `tests/notarize-test.sh` for `notarize.sh`; `tests/extension-sources-test.sh` and `tests/extension-symbols-test.sh` prove what the extension no longer holds |
 
 The usage description macOS shows for the extension comes from
 `i18n/en/macos-extension.ftl` in the host bundle (`bundle-host.sh` sets
@@ -166,7 +166,9 @@ xcodebuild -project build/GarimCamera.xcodeproj -target GarimHostBundle -configu
 scripts/check-bundle.sh build/HostBundle/Garim.app --manifest ../../models/MANIFEST.toml \
     --workspace-manifest ../../Cargo.toml --extension-version CameraExtension/VERSION --i18n ../../i18n \
     --not-running ../../assets/not-running/not-running.png
-scripts/tests/check-bundle-test.sh       # the check's own tests, on synthetic bundles
+scripts/tests/check-bundle-layout-test.sh     # the check's own tests, on synthetic bundles,
+scripts/tests/check-bundle-identity-test.sh   # in three parts (their fixture:
+scripts/tests/check-bundle-contents-test.sh   # check-bundle-fixture.sh)
 ```
 
 The bundle lands in `build/HostBundle/Garim.app`. `bundle-host.sh` copies,

@@ -66,7 +66,7 @@ printf '<html><body><p>%s</p></body></html>\n' "$page_mark" >"$page"
 cp "$page" "$tmp/repo2/THIRD_PARTY_LICENSES.html"
 
 # ---- a Garim.app the real check-bundle.sh accepts at version 0.1.0 ---------
-# (the smallest of check-bundle-test.sh's good bundle: no page and no
+# (the smallest of check-bundle-fixture.sh's good bundle: no page and no
 # SOURCE.txt, which the xcodebuild stand-in adds)
 
 bin=$tmp/bin
@@ -370,7 +370,7 @@ echo \"page: \$(grep -o 'the tag run page' \"\$1/Contents/Resources/licenses/THI
     extension_tree "$repo"
     # The recorded date lies far beyond the fixtures' profiles (which end
     # 2099-01-01) and never meets them: sign.sh is a stand-in here, and
-    # check-bundle-test.sh passes sign.sh its own date.
+    # check-bundle-contents-test.sh passes sign.sh its own date.
     printf 'version = 1.0.0\ninputs = %s\nprofile-expires = %s\n' "$("$macos/extension-inputs.sh" "$repo")" \
         "${6:-2099-12-31}" >"$repo/platform/macos/CameraExtension/VERSION"
     [[ ${5:-} != stale ]] || echo 'let more = 2' >>"$repo/platform/macos/CameraExtension/main.swift"

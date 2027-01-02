@@ -7,6 +7,12 @@
 state-badge-face-covered = 얼굴 가리는 중
 state-badge-face-covered-with-app = 얼굴 가리는 중 · { $app }
 state-badge-resting = 쉬는 중
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-previewing = 미리보기 중
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-closing-camera = 카메라를 닫는 중
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-camera-not-released = 카메라를 놓지 못함
 state-badge-setup-needed = 설정 필요
 state-badge-normal-camera = 일반 카메라 사용 중
 state-badge-normal-camera-with-app = 일반 카메라 사용 중 · { $app }
@@ -84,6 +90,8 @@ state-strip-not-covering-not-sent = 가리는 방식이 비활성이에요. 얼�
 state-strip-stopped = 영상을 보내지 못하고 있어요
 # draft (detector given up): not yet confirmed by the maintainer
 state-strip-stopped-cannot-cover = 얼굴을 가릴 수 없어서 카메라를 껐어요
+# draft (capture process): not yet confirmed by the maintainer
+state-strip-stopped-not-started = 가림이 카메라를 열 준비를 하지 못했어요. 다시 시도하거나, 가림을 종료한 뒤 다시 열어 주세요
 state-strip-cannot-cover = 얼굴 가리기를 시작하지 못해서 빈 영상을 보내고 있어요
 state-strip-other-feeder = 다른 프로그램이 Garim Camera에 영상을 보내고 있어요. 가림의 영상이 아니에요
 state-strip-not-feeding = Garim Camera에 영상을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요
@@ -98,6 +106,8 @@ state-strip-cover-not-started = 얼굴 가리기를 시작하지 못했어요. �
 state-strip-camera-access-asking = 카메라 사용을 허용하면 바로 시작해요
 # draft (camera picker): not yet confirmed by the maintainer
 state-strip-chosen-camera-absent = 고른 카메라를 찾을 수 없어요. 연결하거나 다른 카메라를 골라 주세요
+# draft (camera's end): not yet confirmed by the maintainer
+state-strip-camera-not-released = 가림이 카메라를 놓지 못했어요. 가림을 종료하면 풀려요
 # draft (FR-1): not yet confirmed by the maintainer
 state-strip-guide = 회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요
 # draft (not in Applications): not yet confirmed by the maintainer

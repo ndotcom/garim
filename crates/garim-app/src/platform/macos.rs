@@ -205,7 +205,13 @@ impl TrayHandle for MacTray {
 /// (`xpcom/io/CocoaFileUtils.mm`); its answer is read only for the
 /// warning.
 pub(super) fn open(address: Address) {
-    let url = NSURL::URLWithString(&NSString::from_str(address.text()));
+    // The window never offers the log folder here; a mistake shows in the
+    // log, not as an empty address handed to the system.
+    let Some(text) = address.text() else {
+        log_failure(address, None);
+        return;
+    };
+    let url = NSURL::URLWithString(&NSString::from_str(text));
     let opened = url.is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url));
     if !opened {
         log_failure(address, None);
@@ -960,11 +966,21 @@ mod tests {
             Address::CameraExtensionSettings,
         ];
         for address in addresses {
-            let parsed = NSURL::URLWithString(&NSString::from_str(address.text()));
+            let own = address.text().unwrap();
+            let parsed = NSURL::URLWithString(&NSString::from_str(own));
             let parsed = parsed.unwrap_or_else(|| panic!("{address:?}"));
             let text = parsed.absoluteString().map(|text| text.to_string());
-            assert_eq!(text.as_deref(), Some(address.text()), "{address:?}");
+            assert_eq!(text.as_deref(), Some(own), "{address:?}");
         }
+    }
+
+    /// The window never offers the log folder on macOS; if it were asked,
+    /// nothing is handed to the system and the failure line names the kind.
+    #[test]
+    fn the_log_folder_is_not_opened_on_macos() {
+        let line = crate::test_log::captured(|| open(Address::LogFolder));
+        assert!(line.contains("could not open an address"), "{line}");
+        assert!(line.contains("kind=LogFolder"), "{line}");
     }
 
     const GLYPHS: [Glyph; 4] = [

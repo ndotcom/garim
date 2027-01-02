@@ -342,6 +342,24 @@ fn handles_survive_the_camera_closing() {
     );
 }
 
+/// A mailbox closed while its publisher lives (the process camera's end
+/// closes them on the caller's thread): a later frame is not handed out
+/// and its slot goes back to the pool.
+#[test]
+fn a_put_into_a_closed_mailbox_is_dropped_and_frees_its_slot() {
+    let (mut publisher, mut receivers) = open(NonZeroU8::MIN);
+    for mailbox in &publisher.mailboxes {
+        mailbox.close();
+    }
+    publish_fill(&mut publisher, 1);
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).unwrap_err(),
+        other()
+    );
+    let free = publisher.slots.iter_mut().filter_map(Arc::get_mut).count();
+    assert_eq!(free, publisher.slots.len());
+}
+
 #[test]
 fn a_timeout_asks_the_backend_and_returns_its_error() {
     let unplugged = StageError::capture(CaptureErrorKind::NotFound);
@@ -455,4 +473,100 @@ fn trait_types_are_send_and_sync() {
     send::<Publisher>();
     #[cfg(feature = "fake")]
     send::<crate::fake::FakeCamera>();
+}
+
+/// Fills a slot handed to `publish_with` with `fill` in every byte.
+fn fill_with(fill: u8, keep: Fill) -> impl FnOnce(FrameMut<'_>) -> Fill {
+    move |mut out| {
+        let (bytes, _) = out.plane_mut();
+        bytes.fill(fill);
+        keep
+    }
+}
+
+#[test]
+fn publish_with_keeps_a_filled_slot() {
+    let (mut publisher, mut receivers) = open(TWO);
+    let published = publisher.published();
+    let outcome = publisher.publish_with(at(7), fill_with(9, Fill::Keep));
+    assert_eq!(outcome, Published::Handed);
+    assert_eq!(published.load(Ordering::Relaxed), 1);
+    for receiver in &mut receivers {
+        let frame = receiver.next_frame(Duration::ZERO).unwrap();
+        assert!(frame.frame().plane().0.iter().all(|byte| *byte == 9));
+        assert_eq!((frame.stamp().sequence(), frame.frame().time()), (0, at(7)));
+    }
+    // The next filled slot is the next frame of the same generation.
+    publisher.publish_with(at(8), fill_with(10, Fill::Keep));
+    let third = publisher.publish_with(at(9), fill_with(11, Fill::Keep));
+    assert_eq!(third, Published::Handed);
+    let frame = receivers[0].next_frame(Duration::ZERO).unwrap();
+    assert_eq!(frame.stamp().sequence(), 2);
+}
+
+#[test]
+fn publish_with_abandon_leaves_the_slot_free_and_the_sequence_unmoved() {
+    let (mut publisher, mut receivers) = open(NonZeroU8::MIN);
+    let published = publisher.published();
+    publisher.publish_with(at(1), fill_with(1, Fill::Keep));
+    let first = receivers[0].next_frame(Duration::ZERO).unwrap().stamp();
+    let outcome = publisher.publish_with(at(2), fill_with(2, Fill::Abandon));
+    assert_eq!(outcome, Published::Abandoned);
+    assert_eq!(published.load(Ordering::Relaxed), 1);
+    assert_eq!(publisher.dropped_frames(), 0);
+    // Nothing was handed on, and every slot is free again.
+    assert!(receivers[0].next_frame(Duration::ZERO).is_err());
+    assert!(
+        publisher
+            .slots
+            .iter()
+            .all(|slot| Arc::strong_count(slot) == 1)
+    );
+    publisher.publish_with(at(3), fill_with(3, Fill::Keep));
+    let next = receivers[0].next_frame(Duration::ZERO).unwrap();
+    assert_eq!(next.stamp().generation(), first.generation());
+    assert_eq!(next.stamp().sequence(), first.sequence() + 1);
+    assert!(next.frame().plane().0.iter().all(|byte| *byte == 3));
+}
+
+#[test]
+fn publish_with_and_no_free_slot_reports_a_drop() {
+    let (mut publisher, mut receivers) = open(NonZeroU8::MIN);
+    // One consumer: three slots. Holding all three leaves none to fill.
+    let mut held = Vec::new();
+    for fill in 1..=3 {
+        publisher.publish_with(at(u64::from(fill)), fill_with(fill, Fill::Keep));
+        held.push(receivers[0].next_frame(Duration::ZERO).unwrap());
+    }
+    let mut called = false;
+    let outcome = publisher.publish_with(at(4), |_| {
+        called = true;
+        Fill::Keep
+    });
+    assert_eq!(outcome, Published::Dropped);
+    assert!(!called, "no slot was free to fill");
+    assert_eq!(publisher.dropped_frames(), 1);
+    drop(held);
+}
+
+#[test]
+fn new_generation_changes_the_generation_without_an_error() {
+    let (mut publisher, mut receivers) = open(NonZeroU8::MIN);
+    let (mark, failed) = (publisher.mark(), publisher.failed());
+    publisher.publish_with(at(1), fill_with(1, Fill::Keep));
+    let before = receivers[0].next_frame(Duration::ZERO).unwrap().stamp();
+    publisher.new_generation();
+    // No error reaches the receiver, and the counts of errors stand.
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).err(),
+        Some(StageError::capture(CaptureErrorKind::Timeout))
+    );
+    assert_eq!(
+        (mark.load(Ordering::SeqCst), failed.load(Ordering::SeqCst)),
+        (0, 0)
+    );
+    publisher.publish_with(at(2), fill_with(2, Fill::Keep));
+    let after = receivers[0].next_frame(Duration::ZERO).unwrap().stamp();
+    assert_ne!(after.generation(), before.generation());
+    assert_eq!(after.sequence(), 0);
 }

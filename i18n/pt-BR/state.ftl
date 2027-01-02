@@ -12,6 +12,12 @@ state-badge-face-covered = Rosto coberto
 # draft (M6): not yet confirmed by the maintainer
 state-badge-face-covered-with-app = Rosto coberto · { $app }
 state-badge-resting = Em repouso
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-previewing = Pré-visualizando
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-closing-camera = Fechando a câmera
+# draft (camera's end): not yet confirmed by the maintainer
+state-badge-camera-not-released = Câmera não liberada
 state-badge-setup-needed = Requer configuração
 state-badge-normal-camera = Câmera comum em uso
 # draft (M6): not yet confirmed by the maintainer
@@ -111,6 +117,8 @@ state-strip-not-covering-not-sent = A cobertura está em “Nenhuma”. Os rosto
 state-strip-stopped = O Garim não está enviando vídeo
 # draft (detector given up): not yet confirmed by the maintainer
 state-strip-stopped-cannot-cover = Não foi possível cobrir os rostos, então a câmera foi desligada
+# draft (capture process): not yet confirmed by the maintainer
+state-strip-stopped-not-started = O Garim não conseguiu se preparar para abrir a câmera. Tente de novo ou encerre o Garim e abra-o de novo
 # draft (M6): not yet confirmed by the maintainer
 state-strip-cannot-cover = Não foi possível iniciar a cobertura dos rostos, então uma imagem vazia está sendo enviada
 # draft (M6): not yet confirmed by the maintainer
@@ -131,6 +139,8 @@ state-strip-cover-not-started = Não foi possível iniciar a cobertura dos rosto
 state-strip-camera-access-asking = O Garim começa assim que você permitir o acesso à câmera
 # draft (camera picker): not yet confirmed by the maintainer
 state-strip-chosen-camera-absent = A câmera escolhida não foi encontrada. Conecte-a ou escolha outra
+# draft (camera's end): not yet confirmed by the maintainer
+state-strip-camera-not-released = O Garim não conseguiu liberar a câmera. Se você encerrar o Garim, a câmera será liberada
 # draft (FR-1): not yet confirmed by the maintainer
 state-strip-guide = Escolha a Garim Camera nas configurações de câmera do seu app de reunião
 # draft (not in Applications): not yet confirmed by the maintainer

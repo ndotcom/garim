@@ -90,6 +90,26 @@ is confirmed:
 
 - Windows: Rust's `abort` uses `__fastfail`; whether the two calls keep
   a `LocalDumps` dump or a WER report of a fast-fail from holding heap.
+  [Measured on 2026-12-29 in the Windows 11 guest (26300, ARM64; x64
+  helpers under emulation; 24 runs): with the two settings in force
+  (`GetErrorMode` 3, `WerGetFlags` 1) an access violation, a fail-fast
+  and an unhandled exception left NO report and NO dump, also with a
+  machine-wide `LocalDumps` set to full dumps; without them a report
+  and a mini dump held neither a marked mapped view nor a marked
+  private buffer, and a FULL dump held both. A process that ends
+  itself with `TerminateProcess` left nothing in any configuration.
+  What was measured: a bare process; the machine-wide key; a crash, a
+  fail-fast and an unhandled exception. NOT measured and not claimed: a
+  report for a hung application; a crash handler inside the process (a
+  camera vendor's Media Foundation component loaded into a capture
+  process could write a dump of its own before Windows' reporting
+  acts); a per-application `LocalDumps` key or a custom dump type; a
+  dump a user or an administrator asks for; the pagefile and the
+  hibernation file; the copies Windows' own camera service holds.
+  Not split: which of the two settings does it. One guest; a kernel
+  dump holds all memory whatever a process sets. So "not covered"
+  above is too weak for `LocalDumps` on this build: recorded as
+  measured, not as a guarantee.]
 - macOS: a crash report (`.ips`) holds thread backtraces and registers
   and lists no heap contents (Apple, "Examining the fields in a crash
   report"); whether stack memory with pixel bytes can appear in one, and
@@ -181,3 +201,24 @@ copy of Garim run from a folder that others can write is as trustworthy
 as that folder. The delay-load route, if wanted, is its own amendment
 after 0.1.0. Entered by the coordinator; wording to be reviewed by the
 maintainer.]
+
+## Amendment, 2026-12-29: crash reports on macOS; what was never built
+
+Entered by the coordinator; the maintainer approved the clause of `rust.md` it needs and its visible consequence that day ("셋다 권장으로"); wording to be reviewed by them.
+
+1. **The Confirmation's CI job was never built.** "A CI job on each system aborts a child process that holds a marker pattern … and asserts that no file on the machine holds the marker afterwards" (above) does not exist in `.github/workflows/ci.yml`. The claims of this record have rested on its unit tests and on reading. For macOS that is now replaced by a measurement and a step (below), and a macOS CI step is added after the step merges: the child case with the step on (exit status 70), a control without it (a death by signal), then the user's and the system-wide `DiagnosticReports` waited for as kitty's CI waits for a killed process (2 seconds, then each second up to 90): the control's report and none of the hardened copy. The two runs are two copies of the test binary under two names, because a report is named by its executable's file name (measured 2026-12-29). For Windows the question is measured in the guest with the capture process's design (ADR-0032's amendment, point 5); nothing is claimed here until then.
+2. **What a macOS crash report holds, measured on macOS 26 with core dumps off:** no heap byte and no stack byte, but the crashed thread's general registers, the faulting address and a few bytes of code: tens of bytes that inside a pixel loop can be pixel bytes; never a picture. The host has been in that position since its first release.
+3. **The step.** `harden` installs, in release builds on macOS, a handler for the nine signals that make a core-dumping death (the seven of a fault, an abort and a trap, with SIGQUIT and SIGEMT), with an alternate stack; its whole body writes one fixed line to standard error and calls `_exit`. Measured: with it no report is written for a bad write, an abort, a trap, a fault on a second thread and a signal sent from outside, with and without the hardened runtime; XNU makes a report only for a death by a core-dumping signal, a code-signing kill or an exit reason that asks for one. Precedent: LLVM installs `_exit` handlers for its crash signals to disable crash reporting. The route this record listed as unverified (removing the task's exception ports) was measured NOT to suppress the report: it moves to the system-wide folder.
+4. **Debug builds skip the step** (a capture start does not: the amendment of 2026-12-30 below), as Linux's not-dumpable step is skipped: a development crash keeps its report (this record's own driver: developers must still be able to debug a build).
+5. **What the user sees:** a release Garim that faults on macOS ends silently: no "quit unexpectedly" dialog; the tray icon goes, and applications get the extension's "Garim is not running" frame. The log file of ADR-0032 is what a report of a fault then has.
+6. **Limits; no handler stops these reports:** SIGKILL; code-signing kills; guard exceptions and the path of `abort_with_payload`; resource diagnostics (the system writes one for any process over its processor limit: they hold stack samples and machine facts, no register state and no memory: read on 2026-12-29); a stack overflow on a thread with no alternate stack (that is ANY thread the Rust runtime did not start: the AVFoundation capture queue, where pixels are converted, and ONNX Runtime's threads among them, not only a system library's); a fault before the step; reports made without a crash (a hang or a spin report) are not measured. Handlers do not survive `exec`: a capture process calls `harden` itself.
+7. **The camera extension is outside the step.** It forwards the fed frame by reference and never reads its pixels (`SinkStreamSource.swift`, `FramePolicy.swift`, `StreamSource.swift`), which a source test holds; its own per-pixel loops run only over its grey and its not-running pictures. A handler there would cost the one trace a user's "the camera stopped" leaves, and buy nothing. Not read: what Apple's frameworks do inside `stream.send`.
+
+## Amendment, 2026-12-30: a capture start performs every step, whatever the build
+
+Entered by the coordinator; wording to be reviewed by the maintainer. It narrows item 4 of the amendment above ("Debug builds skip the step"); it weakens nothing.
+
+1. **A process started as a capture process performs the fatal-signal step also in a debug build.** ADR-0032's amendment (point 5) says the child opens no camera unless that step succeeded, and has no clause for a debug build; item 4 above would have let a debug child open a camera with the step skipped, which `Report::all_done()` counts as done. A capture start is the one start whose whole job is to hold camera pixels, so item 4's driver (a developer must be able to debug a build) is kept for the host and given up for the child.
+2. **The child reads its own state back before it touches anything else** and refuses with 2 when the step is not in place: on macOS the core limit is zero and each of the nine signals has the step's handler (not the default action, not ignored, not another handler); on Windows the child already re-reads its two values.
+3. **Cost, stated:** a debug capture child that crashes leaves no crash report, and its stack overflow prints the handler's fixed line, not Rust's message. The host of a debug build keeps its report as before. On Windows and Linux nothing changes: no step is skipped there by the build (Linux's not-dumpable step stays skipped in debug builds; no capture process exists on Linux).
+4. **Where:** the call that completes the step for a capture start is made by `main` after it has seen the capture argument and before the entry; `harden`'s documentation says so with the change that makes it (the macOS lane's slice 3a).

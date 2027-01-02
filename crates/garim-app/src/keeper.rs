@@ -58,6 +58,17 @@
 //! reader is left open by ADR-0012's amendment on a reader's demand;
 //! removing this guard needs that decision.
 //!
+//! Only a START for a reader needs reader starts to be allowed. A loop that
+//! runs is kept for a counted reader after the window is hidden, with or
+//! without a tray (`kept_by_a_reader`, `reader_keeps`), while it feeds or
+//! is within its start allowance, because taking it away at the hide would
+//! cut an application's video in a call (ADR-0012's amendment of
+//! 2026-12-31); one that has fed nothing for longer than the allowance
+//! while the window is not shown is released (`release`). A start under way
+//! follows the same rule (`give_up_rule`): it is not given up while a
+//! reader was counted at its turn. What is sent meanwhile is bounded by the
+//! rules for a window that is not shown.
+//!
 //! The lock: when the screen locks ([`Keeper::set_locked`], the word of
 //! the app's platform watcher; a watcher that cannot tell for three looks
 //! in a row reports "not locked", and fewer keep what was last reported),
@@ -140,18 +151,73 @@
 //! a release by the stall rule is the lease's lapse: the same end of the
 //! window's demand and the same stop.
 //!
-//! Who closes the camera: the loop's owner holds the camera handle by value
-//! ([`Started::camera`]) and closing it is its drop. That is
-//! `garim-capture`'s contract for `Capture::Camera` (`Send`; "when the drop
-//! returns, capture has stopped", ADR-0008). LinuxBroadcast
+//! Who ends the camera: the loop's owner holds the camera handle by value
+//! ([`Started::camera`]) and ENDS it through the capture trait
+//! ([`garim_capture::Ends::end`], ADR-0032), which returns at once with an
+//! ending the keeper polls ([`garim_capture::Ending::state`]): `Ending`
+//! while the close is under way, `NotEnded` once the backend's own bound
+//! ([`garim_capture::END_FINAL_BOUND`]) has passed or it knows the end will
+//! not come, `Ended` once the close has returned on the system that owns
+//! the device. The keeper has no bound of its own: [`CameraEnd`] is what
+//! the ending last said. LinuxBroadcast
 //! (<https://github.com/Pedrojok01/linux-broadcast>,
 //! `crates/pipeline/src/lazy.rs`) does the same: its feeder thread owns its
 //! source, starts it itself when it engages (`start_source`) and takes it
 //! down itself (`stop_source`, `self.source.take()`). The keeper first asks
-//! the loop to stop ([`Pipeline::request_stop`]), then drops the camera,
-//! and joins the loop ([`Pipeline::stop`]) only after that, so the camera
-//! goes off at once (ADR-0012 rule 3) while the loop's threads may take
-//! longer. The flag comes before the close so that what the loop reads
+//! the loop to stop ([`Pipeline::request_stop`]), then asks the camera to
+//! end and polls the ending once, and joins the loop ([`Pipeline::stop`])
+//! only after that, so the camera goes off at once (ADR-0012 rule 3) while
+//! the loop's threads may take longer; after the join it polls once more.
+//! An ending that has said `Ended` by then finishes the stop (`Idle`). One
+//! that has not becomes a pending end that the keeper's thread keeps: the
+//! phase stays [`Phase::Stopping`], every turn polls it (the reader count,
+//! the settings and the listing go on), and NO LOOP STARTS while it lasts,
+//! whatever asks for one, also on another camera; when it says `Ended` the
+//! stop is finished and what was to follow happens (a loop that died by
+//! itself is recorded only then, with the counts of the turn it died in).
+//! The same pending end follows a start that gave no loop (it failed, it
+//! panicked, or it was given up, below) and left a capture process behind
+//! that had not exited ([`LoopSource::left_behind`], polled once when the
+//! start returned): the phase is `Stopping` from the start's own
+//! announcement, so no announcement says `Idle` while that process may
+//! still hold the camera, and an end is pending exactly while the phase is
+//! `Stopping` after a start as after a stop. A failed start's record is
+//! written in that same announcement and stands through the end; nothing
+//! more is recorded when it ends. With nothing left behind, or a leftover
+//! already ended at that poll, the phase is `Idle` at once.
+//!
+//! A start that is no longer wanted is given up: the keeper hands the
+//! source a question ([`LoopSource::start_while`]) that the source asks at
+//! each step it can leave the start at (on Windows also while the first
+//! open waits for its child's answer). The answer is no once Garim is
+//! quitting, or when no reader was counted at the start's turn (a known
+//! count that asks for a loop, whatever the reader-starts switch says) and
+//! the window does not count as shown (hidden, minimised, locked, or the
+//! lease or the stall bound lapsed without a drawn pass); once no, no for
+//! the rest of that start. A start the source then gives up records no
+//! failure and no retry: its phase is `Idle` (or `Stopping` while what it
+//! left behind lives, above), with the access it read and an earlier
+//! failure's record left as they were, and one line in the log. A start
+//! that returns a loop is kept whatever the question said, and one that
+//! panics is a failure whatever it said. What is not cut: an open that
+//! runs in this process once begun, a device listing, a permission
+//! question once asked, and the capture's own wait for an earlier capture
+//! process to exit (a start that reaches it is not left there). Stated
+//! limits: a reader that arrives after the
+//! start's count does not protect it (the next turn starts again); a
+//! source that answers no count (`LoopSource::readers` is `None`) counts
+//! no reader, so a hide gives up a start whose loop, once running, its
+//! signals would have kept; a window whose interface thread runs no drawn
+//! pass for a lease during a start (one second on macOS and Linux; on
+//! Windows passes with none drawn for a lease, or none drawn for the stall
+//! bound) gives that start up, as the same lapse stops a running loop.
+//!
+//! A quit waits for a pending end with no bound of its own; the interface
+//! thread's wait ([`Keeper::quit_and_wait`]) has one. So it reads as
+//! Microsoft's service states ("Service State Transitions": a service that
+//! reports `STOP_PENDING` is sent no further control request, and its next
+//! state is `STOPPED`). The flag
+//! comes before the close so that what the loop reads
 //! from the closed feed is taken for the stop, not for a fault: it is
 //! dropped at the loop's check before the hand-over and reaches neither
 //! the output, the status nor the log. Between the flag and the join at
@@ -176,6 +242,38 @@
 //! to the next loop; the frames still inside the stopping loop (at most the
 //! one in inference and the one in the mailbox) are composed under the
 //! settings they were planned with.
+//!
+//! Stated limits of the camera's end (ADR-0032):
+//! - while an end is pending every start is refused, also of another
+//!   device, and for good where the end never comes (a panic in `end` is
+//!   such an end); the cure is quitting Garim. An open that failed with a
+//!   timeout is not retried by itself;
+//! - closes the keeper does not see: a source's own drops on an open's
+//!   error paths that close in this process (a capture process a start
+//!   left behind is awaited, above, through `left_behind`), and on Windows
+//!   an `open` that timed out whose owner thread still holds the device (a
+//!   later `Busy` is then still worded as another application's);
+//! - a leftover that never exits refuses every start until Garim is quit,
+//!   and the window says "not released";
+//! - `Overdue` is published at a turn's poll: within one [`TICK`] of the
+//!   backend's bound, later behind a listing under way (on Windows a
+//!   listing can take about 20 seconds); on Windows the clock counts
+//!   sleep, so an end pending across a sleep can read overdue at the first
+//!   poll after the wake;
+//! - a loop that died by itself and whose camera then does not end shows
+//!   the camera closing, then not released; its own failure is named only
+//!   when the end comes, and never if it never comes (a failed start's is
+//!   named at once, above);
+//! - after an end that never comes the update install stays blocked by the
+//!   loop, the camera extension's restart holds and then gives up (its
+//!   screen says the loop did not stop in time; nothing is launched), and a
+//!   quit takes the interface thread's bound and reports
+//!   [`QuitOutcome::StillStopping`];
+//! - during a pending end the view keeps what it keeps between a join and
+//!   `Idle`: the last published policy, so a bare-face warning can stand
+//!   above "not released" until a quit (a reader may still hold that
+//!   frame); if the keeper's thread is dead, the published end is stale,
+//!   as everything it publishes is.
 //!
 //! Retries: [`Keeper::retry`] and the source's [`RetryHandle`] count a
 //! [`RetryCause`] and wake the keeper; they open nothing and make no
@@ -209,7 +307,7 @@
 //! critical section, so a failed start is re-armed as by the user's press.
 //! Each start copies the choice in the critical section that copies the
 //! settings and the retry counts, hands it to [`LoopSource::set_camera`],
-//! then calls [`LoopSource::start`]; the loop, or the failed start's record,
+//! then calls [`LoopSource::start_while`]; the loop, or the failed start's record,
 //! remembers that copy. A running loop whose copy differs from the stored
 //! choice and that stands on a capture error gets no reopen at all: while
 //! the window is not shown nothing reaches it, and the counts it saw stay;
@@ -242,9 +340,11 @@
 //!   [`Keeper::list_cameras`], [`Keeper::cameras`], [`Keeper::view`],
 //!   [`Keeper::take_preview`] and dropping the keeper) never wait behind a
 //!   start, a stop or a join: the state's one lock is held only to copy or
-//!   move small values, never across [`LoopSource::start`],
-//!   [`LoopSource::set_camera`], [`LoopSource::cameras`],
+//!   move small values, never across [`LoopSource::start_while`] (whose
+//!   question takes it for one read per ask, from inside the start),
+//!   [`LoopSource::left_behind`], [`LoopSource::set_camera`], [`LoopSource::cameras`],
 //!   [`LoopSource::attach`], [`LoopSource::access`], [`Pipeline::stop`],
+//!   the camera's `end` and its ending's `state`,
 //!   a status read, a [`LoopSignals`] call, the call of [`Started::reopen`],
 //!   the call of [`Started::reopening`], [`PreviewStop::stop`], or the drop
 //!   of a reader or of the signals; a store into the running loop's
@@ -268,13 +368,14 @@
 //! - nothing here logs a pixel, a rect, a device id, a camera's name, a
 //!   choice, a listing or a path.
 
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use garim_capture::{Access, Device, DeviceId};
+use garim_capture::{Access, Device, DeviceId, EndState, Ending, Ends, Haste, How};
 use garim_core::{CaptureErrorKind, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::{ReaderCount, SessionState};
 
@@ -554,6 +655,36 @@ pub trait LoopSource: Send {
     /// newer settings reach it only when `start` returns.
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError>;
 
+    /// As [`LoopSource::start`], for a start the caller may stop wanting.
+    /// A source that can leave a start asks `wanted` at its steps and gives
+    /// the start up when the answer is no: an `Err` then, of no particular
+    /// kind (the caller that made `wanted` knows it said no), with whatever
+    /// it opened closed as `start`'s contract says. `wanted` is asked on the
+    /// calling thread only. A source
+    /// that wraps another hands `wanted` on to the inner source's
+    /// `start_while`, or the question is lost. The default asks nothing and
+    /// runs `start`: a start that cannot be left once begun.
+    fn start_while(
+        &mut self,
+        settings: pipeline::Settings,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Started, StageError> {
+        let _ = wanted;
+        self.start(settings)
+    }
+
+    /// The end of every capture process this source's starts left behind
+    /// that has not exited, watched as a stopped camera's [`Ending`] is.
+    /// To be asked only after a start that did not give the caller a loop
+    /// (an `Err` or a panic), when no camera of this source is alive.
+    /// `None` when there is none; always, by default (a source whose
+    /// cameras open in this process). It must not block. A source that
+    /// wraps another hands this on, or a leftover is not awaited.
+    fn left_behind(&mut self, now: Instant) -> Option<Box<dyn Ending>> {
+        let _ = now;
+        None
+    }
+
     /// Hands the source the handle its callbacks (the system's answer to a
     /// camera-access question, a camera that arrived) wake the keeper with.
     /// Called once, on the keeper's thread, before the first start; a panic
@@ -704,17 +835,19 @@ impl std::fmt::Debug for LockHandle {
 
 /// A loop a [`LoopSource`] started.
 pub struct Started {
-    /// Whatever keeps the physical camera open; dropping it closes the
-    /// camera (the capture trait's contract for `Capture::Camera`). The
-    /// source moves its `Capture::Camera` here and keeps no other handle on
-    /// it; the keeper cannot check that, so a source's own tests assert the
-    /// close. Declared first because fields drop in declaration order and
+    /// Whatever keeps the physical camera open. The keeper's stop ENDS it
+    /// ([`Ends::end`], ADR-0032) and watches the ending until it says the
+    /// close has returned; it does not drop it. The source moves its
+    /// `Capture::Camera` here and keeps no other handle on it; the keeper
+    /// cannot check that, so a source's own tests assert the close.
+    /// Declared first because fields drop in declaration order and
     /// `Pipeline`'s drop joins its threads: a plain drop of a `Started`
-    /// closes the camera at once. Such a drop has no stop flag before the
-    /// close, so the loop may read the closed feed as a capture error; the
-    /// keeper's own stop asks the loop to stop first, and the keeper drops
-    /// a loop plainly only on an unwind.
-    pub camera: Box<dyn Send>,
+    /// (still safe, the capture trait's contract) closes the camera at once.
+    /// Such a drop has no stop flag before the close, so the loop may read
+    /// the closed feed as a capture error; the keeper's own stop asks the
+    /// loop to stop first, and the keeper drops a loop plainly only on an
+    /// unwind.
+    pub camera: Box<dyn Ends>,
     /// The running loop, started with the preview on.
     pub pipeline: Pipeline,
     /// What the loop's transport reports.
@@ -775,12 +908,36 @@ pub trait LoopSignals: Send + Sync {
 pub enum Phase {
     /// No loop.
     Idle,
-    /// [`LoopSource::start`] is running.
+    /// A start is running ([`LoopSource::start_while`]).
     Starting,
     /// A loop runs.
     Running,
-    /// A loop is being stopped and joined.
+    /// A loop is being stopped and joined, or a stop's camera, or a capture
+    /// process a start that gave no loop left behind, has not ended: an end
+    /// is pending exactly while the phase is this, and no loop starts.
     Stopping,
+}
+
+/// Whether a stop still waits for its camera to be ended, or a start that
+/// gave no loop for the capture process it left behind
+/// ([`LoopSource::left_behind`]), as the keeper's thread last read that
+/// ending ([`garim_capture::Ending::state`]): published at the stop, in
+/// the announcement of such a start's outcome, and at each poll of the
+/// ending, never computed from a clock by the keeper itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CameraEnd {
+    /// No end is awaited: no loop, a loop that runs or starts, a stop
+    /// whose camera has ended (it may still be joining its threads), or a
+    /// start that left nothing behind that had not exited.
+    NotAwaited,
+    /// A stop, or what a start left behind, is under way and the backend
+    /// says the close is still going on (`EndState::Ending`).
+    Awaited,
+    /// A stop, or what a start left behind, is under way and the backend
+    /// says the close has not returned ([`garim_capture::END_FINAL_BOUND`]
+    /// has passed, or it knows the end will not come: `EndState::NotEnded`).
+    /// It can still become `NotAwaited` when the close returns after all.
+    Overdue,
 }
 
 /// What the window needs for one pass, read by [`Keeper::view`].
@@ -872,6 +1029,11 @@ pub struct LoopView {
     pub reader_lately: bool,
     /// Which of the user's settings the loop holds in replaced form.
     pub replaced: Replaced,
+    /// Whether the stop under way still waits for its camera to be ended,
+    /// or a start that gave no loop for what it left behind, as the
+    /// keeper's thread last published it; while an end is pending the
+    /// phase is [`Phase::Stopping`].
+    pub camera_end: CameraEnd,
 }
 
 /// Which of the user's settings the loop holds in replaced form
@@ -917,12 +1079,14 @@ pub struct Keeper {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QuitOutcome {
     /// The keeper thread ended: a running loop was stopped (its camera
-    /// closed, its pipeline joined or left after its own bound) and the
-    /// source was dropped.
+    /// ENDED, as its backend's ending said, and its pipeline joined or left
+    /// after its own bound), an end still pending from an earlier stop
+    /// ended too, and the source was dropped.
     Stopped,
-    /// The bound ran out with the thread still inside a start or a stop;
-    /// it goes on alone, and the process may end with it (the driver's
-    /// "not running" picture covers that, ADR-0012 rule 1).
+    /// The bound ran out with the thread still inside a start or a stop, or
+    /// waiting for a camera's end that has not come; it goes on alone, and
+    /// the process may end with it (the driver's "not running" picture
+    /// covers that, ADR-0012 rule 1).
     StillStopping,
 }
 
@@ -1043,7 +1207,8 @@ struct State {
     /// its loop. The turn and [`Keeper::view`] read the reader's wait from
     /// it (`waits_for_a_reader`).
     reader_last_known: Option<Instant>,
-    /// Written only inside `failed` and `publish`, in the critical section
+    /// Written only inside `write_failure` (from `failed` and
+    /// `not_started`), `not_started` and `publish`, in the critical section
     /// that publishes a start's outcome, so a view never pairs one start's
     /// outcome with another's access. Kept that way by this rule rather than
     /// by a test: no test can observe a split between two adjacent critical
@@ -1066,6 +1231,15 @@ struct State {
     cameras: Option<Arc<CameraList>>,
     /// Lists made.
     cameras_listed: u64,
+    /// What the keeper's thread last published of the pending end: a stop's
+    /// camera (`Awaited` in `stop`'s first critical section with
+    /// `Phase::Stopping`), or what a start that gave no loop left behind
+    /// (its first poll, in the start's last critical section with the
+    /// phase, `not_started`); then what each poll of the ending says
+    /// (`camera_end_of`), written only when it differs (`publish_end`),
+    /// except where the stop, the start or the settle writes it with the
+    /// phase. [`Keeper::view`] copies it.
+    camera_end: CameraEnd,
     quit: bool,
     /// The keeper thread has returned from `run` and dropped its source
     /// ([`ThreadEnd`]).
@@ -1543,7 +1717,8 @@ pub(crate) fn rearms(error: &StageError, cause: RetryCause) -> bool {
             CaptureErrorKind::Busy
             | CaptureErrorKind::FormatNotOffered
             | CaptureErrorKind::Timeout
-            | CaptureErrorKind::Other => false,
+            | CaptureErrorKind::Other
+            | CaptureErrorKind::ProcessNotStarted => false,
         },
         Stage::Detect
         | Stage::Track
@@ -1669,8 +1844,15 @@ impl Keeper {
 
     /// Asks the keeper thread to stop the loop and end: sets the quit flag
     /// and wakes it, and returns at once. Idempotent; nothing undoes it, so
-    /// no loop starts afterwards. A quit is seen between turns: a start or
-    /// a stop under way finishes first, and a loop it started is stopped.
+    /// no loop starts afterwards. A start under way is told at its next
+    /// step that it is no longer wanted ([`LoopSource::start_while`]): a
+    /// source that can leave it gives it up there, one that cannot finishes
+    /// it; a stop under way finishes first, and a loop a start returned is
+    /// stopped. The thread then waits, with no bound of its own, until the
+    /// camera of the last stop, or what the last start left behind, has
+    /// ended (its ending says so): after a failed or given-up start whose
+    /// capture process never exits, a quit takes [`Keeper::quit_and_wait`]'s
+    /// whole bound.
     pub fn begin_quit(&self) {
         let mut state = self.shared.lock();
         state.quit = true;
@@ -1729,8 +1911,10 @@ impl Keeper {
     /// Replaces the hook called after every write of the loop's phase
     /// (a start begins, runs or fails; a stop begins or ends), from the
     /// keeper's thread, with no lock of the keeper held, whether or not the
-    /// phase differs from the one before: a failed start's Idle carries the
-    /// error the window shows. It must only ask for a repaint, so that a
+    /// phase differs from the one before: the announcement after a failed
+    /// start carries the error the window shows, with `Idle`, or with
+    /// `Stopping` while a capture process that start left behind has not
+    /// exited. It must only ask for a repaint, so that a
     /// window drawn at the tray's poll shows the new phase at once. Until
     /// set, a phase change wakes nobody.
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -1779,7 +1963,10 @@ impl Keeper {
     /// loop that died there. Once this returns, a start the keeper decided
     /// but has not begun does not begin on the window's demand: the start
     /// asks again, under the lock this call takes, whether the window is
-    /// shown (a reader the turn counted may still carry it). A running
+    /// shown (a reader the turn counted may still carry it); and a start
+    /// under way that no reader was counted for is told at its next step
+    /// that it is no longer wanted, and given up where the source can leave
+    /// it (the module doc). A running
     /// loop is handed its settings for a window not shown in this call
     /// ([`Timing::needs_shown`]), whatever the keeper's thread is doing.
     pub fn not_shown(&self) {
@@ -1801,8 +1988,10 @@ impl Keeper {
     /// keeps runs on, and one the reader's wait keeps runs on for the rest
     /// of its bound (the module doc); no loop is started, for the window or
     /// for a reader (a
-    /// start already running finishes, and its loop is kept only if a
-    /// reader keeps it). An unlock after a lock forgets the window's passes:
+    /// start already running that no reader was counted for is told at its
+    /// next step that it is no longer wanted and given up where the source
+    /// can leave it; one that finishes keeps its loop only if a reader
+    /// keeps it). An unlock after a lock forgets the window's passes:
     /// it counts as shown again from the next drawn pass the window reports
     /// after the unlock ([`Keeper::shown`]), never from one it reported
     /// before or during the lock; a reader's count that stands at the unlock starts a loop by
@@ -2003,6 +2192,7 @@ impl Keeper {
             .is_some_and(|started_on| *started_on != state.camera);
         let cameras_listed = state.cameras_listed;
         let replaced = replaced_in(&state, &self.shared, now);
+        let camera_end = state.camera_end;
         drop(state);
         let reopening = reopening.is_some_and(|reopening| self.shared.ask_reopening(&reopening));
         let status = handle.as_ref().map(StatusHandle::status);
@@ -2044,6 +2234,7 @@ impl Keeper {
                 )
             }),
             replaced,
+            camera_end,
         }
     }
 
@@ -2153,6 +2344,7 @@ impl State {
             listed_at_device: 0,
             cameras: None,
             cameras_listed: 0,
+            camera_end: CameraEnd::NotAwaited,
             quit: false,
             thread_ended: false,
             poked: false,
@@ -2276,7 +2468,7 @@ impl Shared {
 struct Current {
     // Fields drop in declaration order and `Pipeline`'s drop joins: if this
     // thread ever unwinds, the camera must close before the join.
-    camera: Box<dyn Send>,
+    camera: Box<dyn Ends>,
     reopen: Option<Box<dyn FnMut(RetryCause) + Send>>,
     pipeline: Pipeline,
     handle: StatusHandle,
@@ -2348,19 +2540,25 @@ fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>, timing: &Timing) {
         tracing::error!("attaching the loop's source panicked");
     }
     let mut current: Option<Current> = None;
+    let mut pending: Option<Pending> = None;
     let mut was_shown = false;
     let mut readers = ReaderState::default();
     loop {
         let running_on = current.as_ref().map(|running| &running.started_on);
         let mut look = look(shared, &mut was_shown, (timing.now)(), running_on);
         if look.quit {
-            if let Some(running) = current.take() {
-                stop(shared, running);
-            }
+            // A pending end from an earlier turn, or this stop's.
+            let pending = pending.take().or_else(|| {
+                current
+                    .take()
+                    .and_then(|running| stop(shared, running, After::Idle, Haste::Leaving))
+            });
+            end_at_quit(shared, pending, timing.now.as_ref());
             return;
         }
         let mut turn_state = Turn {
             current: &mut current,
+            pending: &mut pending,
             readers: &mut readers,
             timing,
         };
@@ -2413,11 +2611,19 @@ fn look(
 /// What the keeper's thread owns across turns.
 struct Turn<'a> {
     current: &'a mut Option<Current>,
+    /// A stop whose camera, or a start's leftover, has not ended; never
+    /// beside a `current` loop.
+    pending: &'a mut Option<Pending>,
     readers: &'a mut ReaderState,
     timing: &'a Timing,
 }
 
 fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look: &mut Look) {
+    debug_assert!(turn.current.is_none() || turn.pending.is_none());
+    // First, so that a died loop's record settled here is this turn's.
+    let settled = poll_pending(shared, turn.pending, (turn.timing.now)());
+    look.failed = settled.or(look.failed);
+    let died_pending = turn.pending.as_ref().is_some_and(Pending::died);
     let count = shared.ask_readers(source, turn.readers.answered);
     if let Some(count) = count {
         if !turn.readers.answered {
@@ -2425,23 +2631,11 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
             // A `not_shown` landing before this write counts as before the first answer.
             shared.lock().source_answers = true;
         }
-        reader_demand(shared, turn.readers, count, look);
+        reader_demand(shared, turn.readers, count, look, died_pending);
     }
     let (kept, failed) = look_at_running(shared, turn, look, count);
-    let leave = may_start(failed.as_ref(), look.demand_epoch, look.retries);
-    let spacing = turn.timing.reader_start_spacing;
-    let allowed = match leave {
-        StartLeave::No => false,
-        // An event re-armed it: never held by the spacing.
-        StartLeave::Retry(_) => true,
-        // A loop that died by itself is re-armed by the user only: a demand
-        // the window's hiding re-armed starts nothing for a reader.
-        StartLeave::Demand if !look.shown => {
-            let died = failed.is_some_and(|failed| failed.ended == Ended::ByItself);
-            !died && reader_start_due(turn.readers.last_reader_start, look.now, spacing)
-        }
-        StartLeave::Demand => true,
-    };
+    let pending = turn.pending.is_some();
+    let allowed = start_allowed(look, failed.as_ref(), turn.readers, turn.timing, pending);
     // With no loop a reader keeps nothing: a known count asks for one, if
     // the app allows reader starts (`Keeper::allow_reader_starts`) and the
     // screen is not locked.
@@ -2456,11 +2650,30 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
         Step::Start => {
             let now = turn.timing.now.as_ref();
             let last_reader_start = &mut turn.readers.last_reader_start;
-            *turn.current = start(shared, source, look, by_a_reader, now, last_reader_start);
+            // Not `by_a_reader`: a reader counted keeps the start whatever
+            // the reader-starts switch says, as it keeps a running loop.
+            let reader_counted = count.is_some_and(reader_wants);
+            let outcome = start(
+                shared,
+                source,
+                look,
+                by_a_reader,
+                reader_counted,
+                now,
+                last_reader_start,
+            );
+            *turn.current = match outcome {
+                StartOutcome::Running(running) => Some(running),
+                StartOutcome::Left(left) => {
+                    *turn.pending = Some(left);
+                    None
+                }
+                StartOutcome::Nothing => None,
+            };
         }
         Step::Stop => {
             if let Some(running) = turn.current.take() {
-                stop(shared, running);
+                *turn.pending = stop(shared, running, After::Idle, Haste::Ordinary);
             }
         }
         Step::EndPreviewDemand => {
@@ -2474,7 +2687,38 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
     // A turn that started a loop already took as long as a start may.
     if next != Step::Start {
         list_if_due(shared, source, look.retries.device);
+        // So that a slow listing does not hide an end for its whole length;
+        // a record settled here stands for the next turn's look.
+        let _ = poll_pending(shared, turn.pending, (turn.timing.now)());
     }
+}
+
+/// Whether this turn may start a loop: the start's leave (`may_start`),
+/// held for a reader by the spacing and by the rule that a loop that died
+/// by itself is re-armed by the user only; and never while a stop's camera,
+/// or a capture process a start left behind, has not ended (`pending`,
+/// ADR-0032), whatever asks for the loop.
+fn start_allowed(
+    look: &Look,
+    failed: Option<&Failed>,
+    readers: &ReaderState,
+    timing: &Timing,
+    pending: bool,
+) -> bool {
+    let allowed = match may_start(failed, look.demand_epoch, look.retries) {
+        StartLeave::No => false,
+        // An event re-armed it: never held by the spacing.
+        StartLeave::Retry(_) => true,
+        // A loop that died by itself is re-armed by the user only: a demand
+        // the window's hiding re-armed starts nothing for a reader.
+        StartLeave::Demand if !look.shown => {
+            let died = failed.is_some_and(|failed| failed.ended == Ended::ByItself);
+            let spacing = timing.reader_start_spacing;
+            !died && reader_start_due(readers.last_reader_start, look.now, spacing)
+        }
+        StartLeave::Demand => true,
+    };
+    allowed && !pending
 }
 
 /// Makes a list of the cameras when one was asked for, or, once one ever
@@ -2519,11 +2763,23 @@ fn list_if_due(shared: &Shared, source: &dyn LoopSource, device: u64) {
 /// (`look` grows the epoch when the window stops counting as shown, for
 /// every failure). This turn uses the grown epoch. Then the last known
 /// count follows `count`. On a source that answers `None` neither grows
-/// it, as before reader demand existed.
-fn reader_demand(shared: &Shared, readers: &mut ReaderState, count: ReaderCount, look: &mut Look) {
-    let died = look
-        .failed
-        .is_some_and(|failed| failed.ended == Ended::ByItself);
+/// it, as before reader demand existed. `died_pending`: a loop that ended
+/// by itself is stopped and its camera's end is pending, so its record is
+/// not written yet (`settle` writes it); it counts as died all the same,
+/// or the edge would re-arm it at the end. A pending end of a released
+/// loop, or of a stop made on purpose, does not count, as their records
+/// do not.
+fn reader_demand(
+    shared: &Shared,
+    readers: &mut ReaderState,
+    count: ReaderCount,
+    look: &mut Look,
+    died_pending: bool,
+) {
+    let died = died_pending
+        || look
+            .failed
+            .is_some_and(|failed| failed.ended == Ended::ByItself);
     if (look.appeared || new_reader_demand(readers.last_known, count)) && !died {
         let mut state = shared.lock();
         state.demand_epoch = state.demand_epoch.wrapping_add(1);
@@ -2556,15 +2812,17 @@ fn look_at_running(
     };
     let status = running.handle.status();
     remember_published(shared, &status);
-    let running = match end_if_over(shared, running, &status, look, count) {
+    let running = match end_if_over(shared, running, &status, look, count, turn.pending) {
         Ok(running) => running,
-        Err(ended) => return (false, Some(ended)),
+        Err(ended) => return (false, ended.or(look.failed)),
     };
-    let (mut running, kept) = match kept_by_a_reader(shared, running, look, count, turn.timing) {
+    let kept = kept_by_a_reader(shared, running, look, count, turn.timing, turn.pending);
+    let (mut running, kept) = match kept {
         Ok(kept) => kept,
         Err(released) => {
-            let ended = released_or_gone(shared, released, status.detector_gone, look);
-            return (false, Some(ended));
+            let gone = status.detector_gone;
+            let ended = released_or_gone(shared, released, gone, look, turn.pending);
+            return (false, ended.or(look.failed));
         }
     };
     let waits = !kept && waits_now(shared, running.signals.as_ref(), look, count);
@@ -2581,8 +2839,9 @@ fn look_at_running(
     if waited
         || (loop_wanted(look.shown, kept) && !meet_retries(shared, &mut running, &status, look))
     {
-        // Not a failure: this turn's step starts the stored choice.
-        stop(shared, running);
+        // Not a failure: this turn's step starts the stored choice, unless
+        // the camera's end is pending (`start_allowed`).
+        *turn.pending = stop(shared, running, After::Idle, Haste::Ordinary);
         copy_readers(shared, count, None, None, look.now);
         return (false, look.failed);
     }
@@ -2592,20 +2851,22 @@ fn look_at_running(
 
 /// Whether a reader keeps the running loop on this turn: on a source that
 /// answers `count`, by `reader_keeps`; else by the loop's signals. `Err`
-/// with the record when `reader_keeps` has it released (stopped and
-/// recorded as fed nothing).
+/// when `reader_keeps` has it released (stopped and recorded as fed
+/// nothing), with the record, or `None` while its camera's end is pending
+/// in `pending` (`release`).
 fn kept_by_a_reader(
     shared: &Shared,
     mut running: Current,
     look: &Look,
     count: Option<ReaderCount>,
     timing: &Timing,
-) -> Result<(Current, bool), Failed> {
+    pending: &mut Option<Pending>,
+) -> Result<(Current, bool), Option<Failed>> {
     let kept = match count {
         None => signals_keep(shared, running.signals.as_ref(), look.now),
         Some(count) => match reader_keeps(shared, &mut running, count, look, timing) {
             Some(kept) => kept,
-            None => return Err(release(shared, running, look, count)),
+            None => return Err(release(shared, running, look, count, pending)),
         },
     };
     Ok((running, kept))
@@ -2654,15 +2915,17 @@ fn waits_now(
 /// recorded as ended by itself: its output thread ended (why: the
 /// detector's error when the detector was given up, else
 /// [`died_because`]), or its detector was given up and the stop is due
-/// ([`gone_stop_due`], timed from the first turn that saw it). Else the
-/// loop, which runs on.
+/// ([`gone_stop_due`], timed from the first turn that saw it); the record
+/// is `None` while its camera's end is pending in `pending`
+/// (`ended_by_itself`). Else the loop, which runs on.
 fn end_if_over(
     shared: &Shared,
     mut running: Current,
     status: &Status,
     look: &Look,
     count: Option<ReaderCount>,
-) -> Result<Current, Failed> {
+    pending: &mut Option<Pending>,
+) -> Result<Current, Option<Failed>> {
     let error = if !status.running {
         tracing::warn!("the frame loop ended by itself");
         match status.detector_gone {
@@ -2679,7 +2942,9 @@ fn end_if_over(
     } else {
         return Ok(running);
     };
-    Err(ended_by_itself(shared, running, error, look, count))
+    Err(ended_by_itself(
+        shared, running, error, look, count, pending,
+    ))
 }
 
 /// Whether a loop whose detector was given up, first seen so at `since`,
@@ -2696,51 +2961,80 @@ pub(crate) fn gone_stop_due(published: Option<PolicyOutput>, since: Instant, now
 /// is, unless its detector was given up, which is then recorded in its
 /// place as a loop that ended by itself with the detector's error, so no
 /// reader re-arms a loop whose detector is dead and the window names it.
+/// `released` is `None` when the release left its camera's end pending in
+/// `pending`: the detector's record then replaces what that end will
+/// record, so one record is kept, as one is when the end came at once.
 fn released_or_gone(
     shared: &Shared,
-    released: Failed,
+    released: Option<Failed>,
     gone: Option<StageError>,
     look: &Look,
-) -> Failed {
+    pending: &mut Option<Pending>,
+) -> Option<Failed> {
     let Some(error) = gone else {
         return released;
     };
     tracing::warn!("the detector failed for good; the frame loop is stopped");
-    failed(
-        shared,
-        error,
-        look.demand_epoch,
-        Ended::ByItself,
-        look.retries,
-        None,
-        None,
-    )
+    let after = After::failed(error, look, Ended::ByItself);
+    match (released, pending.as_mut()) {
+        (None, Some(stopped)) => {
+            stopped.after = after;
+            None
+        }
+        _ => record(shared, after),
+    }
 }
 
 /// Stops a loop that ended by itself (or whose detector was given up) and
-/// records it as failed with `error` and the counts of this turn's look;
-/// writes the view's copy of a count the source answered. Returns the
-/// failure.
+/// records it as failed with `error` and the counts of this turn's look
+/// (`stop_and_record`); writes the view's copy of a count the source
+/// answered. Returns the failure, or `None` while its camera's end is
+/// pending.
 fn ended_by_itself(
     shared: &Shared,
     running: Current,
     error: StageError,
     look: &Look,
     count: Option<ReaderCount>,
-) -> Failed {
-    stop(shared, running);
-    // No start returned, so the access the last one read stands.
-    let failed = failed(
-        shared,
-        error,
-        look.demand_epoch,
-        Ended::ByItself,
-        look.retries,
-        None,
-        None,
-    );
+    pending: &mut Option<Pending>,
+) -> Option<Failed> {
+    let after = After::failed(error, look, Ended::ByItself);
+    let failed = stop_and_record(shared, running, after, pending);
     copy_readers(shared, count, None, None, look.now);
     failed
+}
+
+/// Stops `running` for a failure `after` names: recorded at once when its
+/// camera ended within the stop; else the end is kept in `pending` with
+/// the record, which `settle` writes when it has ended. No start returned,
+/// so the access the last one read stands.
+fn stop_and_record(
+    shared: &Shared,
+    running: Current,
+    after: After,
+    pending: &mut Option<Pending>,
+) -> Option<Failed> {
+    match stop(shared, running, after, Haste::Ordinary) {
+        Some(stopped) => {
+            *pending = Some(stopped);
+            None
+        }
+        None => record(shared, after),
+    }
+}
+
+/// Writes the failure `after` names (`failed`), and returns it; nothing for
+/// a stop made on purpose.
+fn record(shared: &Shared, after: After) -> Option<Failed> {
+    match after {
+        After::Idle => None,
+        After::Failed {
+            error,
+            epoch,
+            ended,
+            retries,
+        } => Some(failed(shared, error, epoch, ended, retries, None, None)),
+    }
 }
 
 /// Moves the wait of a healthy loop on an outdated choice that only the
@@ -2878,19 +3172,18 @@ fn reader_keeps(
 /// Stops a loop a reader kept that fed nothing, and records it as a failed
 /// start of this turn's epoch, so the standing count does not open the
 /// camera again; it is re-armed as a failed start is. No access is read: a
-/// release passes none, and the stored one stands.
-fn release(shared: &Shared, running: Current, look: &Look, count: ReaderCount) -> Failed {
+/// release passes none, and the stored one stands. `None` while its
+/// camera's end is pending (`stop_and_record`).
+fn release(
+    shared: &Shared,
+    running: Current,
+    look: &Look,
+    count: ReaderCount,
+    pending: &mut Option<Pending>,
+) -> Option<Failed> {
     tracing::warn!("the frame loop fed Garim Camera nothing and was released");
-    stop(shared, running);
-    let failed = failed(
-        shared,
-        NOT_FED,
-        look.demand_epoch,
-        Ended::Released,
-        look.retries,
-        None,
-        None,
-    );
+    let after = After::failed(NOT_FED, look, Ended::Released);
+    let failed = stop_and_record(shared, running, after, pending);
     copy_readers(shared, Some(count), None, None, look.now);
     failed
 }
@@ -2989,38 +3282,68 @@ fn still_wanted(
     }
 }
 
+/// Whether a start under way is to be given up, asked under the lock at
+/// `now` at each step the source can leave it at (`LoopSource::start_while`):
+/// always once Garim is quitting; never otherwise when the start's turn
+/// counted a reader (`reader_counted`), also with reader starts not allowed,
+/// since a running loop is kept for a counted reader whatever that switch
+/// says, and a start is not taken from a reader that a loop would not be;
+/// else when the window does not count as shown (`shown_now`: also while
+/// locked). True means give up.
+fn give_up_rule(state: &State, shared: &Shared, now: Instant, reader_counted: bool) -> bool {
+    if state.quit {
+        return true;
+    }
+    if reader_counted {
+        return false;
+    }
+    !shown_now(state, shared, now)
+}
+
 /// Starts a loop with the current settings and publishes it to the window
-/// in one critical section; `None` after recording why it failed. The
-/// retry counts and the camera choice are copied in the same critical
-/// section as the settings, before the source is called, so a retry or a
-/// choice made during the start re-arms it once it failed. The source is
-/// told the choice (`LoopSource::set_camera`) right before `start`; a panic
-/// of either is the start panicking. A start a reader carries is stamped
-/// in `last_reader_start` (the clock read before the source is called, for
-/// the spacing) and by `publish`.
+/// in one critical section (`Running`); after a start that gave no loop,
+/// records why it failed, or that it was given up, with what it left
+/// behind (`not_started`: `Left` while that has not ended, else
+/// `Nothing`). The retry counts and the camera choice are copied in the
+/// same critical section as the settings, before the source is called, so
+/// a retry or a choice made during the start re-arms it once it failed.
+/// The source is told the choice (`LoopSource::set_camera`) right before
+/// `start_while`; a panic of either is the start panicking. A start a
+/// reader carries is stamped in `last_reader_start` (the clock read before
+/// the source is called, for the spacing) and by `publish`.
 ///
 /// The turn decided the start on `look`, a copy taken earlier, and
 /// `by_a_reader`, so the same critical section that sets `Phase::Starting`
 /// first asks again whether the start is still wanted (`still_wanted`).
-/// If not, it returns `None` and changes nothing: no failure, no spacing,
-/// no phase. Since `Keeper::not_shown`, `Keeper::allow_reader_starts` and
-/// `Keeper::set_locked` take the same lock, a caller that ended the demand
-/// and then reads `Idle` knows that no start follows on that demand.
+/// If not, it returns `Nothing` and changes nothing: no failure, no
+/// spacing, no phase. Since `Keeper::not_shown`, `Keeper::allow_reader_starts`
+/// and `Keeper::set_locked` take the same lock, a caller that ended the
+/// demand and then reads `Idle` knows that no start follows on that demand.
+/// While the source runs, it may ask whether the start is still wanted:
+/// each ask takes the lock for one read (`give_up_rule`, with
+/// `reader_counted`, the turn's count, at the keeper's clock), and once
+/// the answer was no it stays no. An `Err` returned after a no is the
+/// give-up, not a failure; an `Err` before any no, and a panic, are. The
+/// keeper decides by its own latch alone, never by the error's kind or by
+/// what is shown when the start returns, so a real failure that the source
+/// returns after it was answered no is taken as the give-up (the keeper
+/// cannot tell the two apart), and the next start meets that failure again.
 fn start(
     shared: &Shared,
     source: &mut dyn LoopSource,
     look: &Look,
     by_a_reader: bool,
+    reader_counted: bool,
     now: &dyn Fn() -> Instant,
     last_reader_start: &mut Option<Instant>,
-) -> Option<Current> {
+) -> StartOutcome {
     let epoch = look.demand_epoch;
     let (settings, retries, camera, carrier) = {
         let mut state = shared.lock();
         let at = now();
         let Some(carrier) = still_wanted(&state, shared, at, look.shown, by_a_reader) else {
             tracing::debug!("a start whose demand ended before it began was dropped");
-            return None;
+            return StartOutcome::Nothing;
         };
         state.phase = Phase::Starting;
         state.start_error = None;
@@ -3048,9 +3371,25 @@ fn start(
     if for_a_reader {
         *last_reader_start = Some(now());
     }
+    // Once no, no for the rest of the start: a source may ask again after
+    // its answer, and a start given up halfway must not be taken up again.
+    let said_no = Cell::new(false);
+    let wanted = || {
+        if said_no.get() {
+            return false;
+        }
+        let give_up = {
+            let state = shared.lock();
+            give_up_rule(&state, shared, now(), reader_counted)
+        };
+        if give_up {
+            said_no.set(true);
+        }
+        !give_up
+    };
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         source.set_camera(&camera);
-        source.start(settings)
+        source.start_while(settings, &wanted)
     }));
     // After the start: a start that waited on a prompt does not spend the
     // loop's allowance.
@@ -3071,35 +3410,35 @@ fn start(
     let access = read_access(source);
     let started = match outcome {
         Ok(Ok(started)) => started,
+        // A panic is a failure whatever the question said: it was not the
+        // source's answer to a no.
+        Ok(Err(_)) if said_no.get() => {
+            tracing::info!("a start was given up: no longer wanted");
+            return not_started(shared, source, None, access, now);
+        }
         Ok(Err(error)) => {
             tracing::warn!(?error, "the frame loop could not be started");
-            failed(
-                shared,
+            let failure = StartFailure {
                 error,
                 epoch,
-                Ended::Start,
                 retries,
-                Some(access),
-                Some(camera),
-            );
-            return None;
+                camera,
+            };
+            return not_started(shared, source, Some(failure), access, now);
         }
         Err(_) => {
             tracing::error!("starting the frame loop panicked");
-            failed(
-                shared,
-                KEEPER_FATAL,
+            let failure = StartFailure {
+                error: KEEPER_FATAL,
                 epoch,
-                Ended::Start,
                 retries,
-                Some(access),
-                Some(camera),
-            );
-            return None;
+                camera,
+            };
+            return not_started(shared, source, Some(failure), access, now);
         }
     };
     let reader_known_at = for_a_reader.then_some(returned);
-    Some(publish(
+    StartOutcome::Running(publish(
         shared,
         started,
         retries,
@@ -3108,6 +3447,104 @@ fn start(
         camera,
         reader_known_at,
     ))
+}
+
+/// What a start leaves the keeper's thread: a loop, or the end of a
+/// capture process it left behind that had not exited (never both), or
+/// nothing.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "made once per start and moved at once into the keeper's own slot; \
+              a box would add an allocation per start for nothing"
+)]
+enum StartOutcome {
+    Running(Current),
+    Left(Pending),
+    Nothing,
+}
+
+/// What a failed start records ([`write_failure`]).
+struct StartFailure {
+    error: StageError,
+    epoch: u64,
+    retries: Retries,
+    /// The choice the start copied.
+    camera: CameraChoice,
+}
+
+/// After a start that gave no loop, failed (`failure`) or given up
+/// (`None`): asks the source what it left behind and polls that once
+/// (`left_behind_by`), then in ONE critical section writes the failure,
+/// the leftover's end, the phase and `access`, announced once, so that no
+/// announcement says `Idle` while a capture process may still hold the
+/// camera. The phase is `Stopping` while a leftover lives (an end is
+/// pending; `settle` brings it to `Idle` and leaves the failure's record
+/// as written), else `Idle`. Neither `begin_stopping` (it would clear the
+/// failure's `started_on`) nor `finish_stop` (no loop's status exists):
+/// a given-up start's `start_error` and `started_on` were cleared when it
+/// began, `handed` stays as after a stop, and an earlier failure's record
+/// (`State::failed`) stays across a give-up.
+fn not_started(
+    shared: &Shared,
+    source: &mut dyn LoopSource,
+    failure: Option<StartFailure>,
+    access: Option<Access>,
+    now: &dyn Fn() -> Instant,
+) -> StartOutcome {
+    let left = left_behind_by(source, now());
+    let mut state = shared.lock();
+    match failure {
+        Some(failure) => {
+            write_failure(
+                &mut state,
+                failure.error,
+                failure.epoch,
+                Ended::Start,
+                failure.retries,
+                Some(access),
+                Some(failure.camera),
+            );
+        }
+        None => state.access = access,
+    }
+    state.camera_end = left.as_ref().map_or(CameraEnd::NotAwaited, |(_, end)| *end);
+    state.phase = if left.is_some() {
+        Phase::Stopping
+    } else {
+        Phase::Idle
+    };
+    shared.announce_phase(state);
+    match left {
+        Some((pending, _)) => StartOutcome::Left(pending),
+        None => StartOutcome::Nothing,
+    }
+}
+
+/// What the source's start left behind ([`LoopSource::left_behind`],
+/// asked at `asked_at`, with no lock held), polled once at the same
+/// reading: `None` when nothing was left or it has already ended; else
+/// the pending end, to be settled as a stop made on purpose (the
+/// failure, if any, is already recorded), with what its poll says. A
+/// panic inside `left_behind` is taken as `end_of` takes one inside
+/// `end`: an ending of which nothing is known, never released.
+fn left_behind_by(source: &mut dyn LoopSource, asked_at: Instant) -> Option<(Pending, CameraEnd)> {
+    let left =
+        catch_unwind(AssertUnwindSafe(|| source.left_behind(asked_at))).unwrap_or_else(|_| {
+            tracing::error!("asking what a start left behind panicked");
+            let unknown: Box<dyn Ending> = Box::new(Unknown);
+            Some(unknown)
+        });
+    let mut ending = left?;
+    let first = state_of(&mut ending, asked_at);
+    if matches!(first, EndState::Ended(_)) {
+        return None;
+    }
+    let pending = Pending {
+        ending,
+        after: After::Idle,
+        asked_at,
+    };
+    Some((pending, camera_end_of(first)))
 }
 
 /// What the source says of camera access, with no lock held. A read that
@@ -3186,13 +3623,21 @@ fn publish(
     }
 }
 
-/// Stops `running` on this thread. The window sees `Stopping` first; then
-/// the preview's copies end, the loop is asked to stop, the camera is
-/// closed, and only then is the loop joined, so the camera goes off without
-/// waiting for the loop's threads, and the loop takes the closed feed for
-/// the stop rather than a capture error. The status stays readable while
-/// the join runs; then `Idle`.
-fn stop(shared: &Shared, running: Current) {
+/// Stops `running` on this thread. The window sees `Stopping` with the
+/// camera's end awaited first; then the preview's copies end, the loop is
+/// asked to stop, the camera is asked to END ([`Ends::end`], which returns
+/// at once) and its ending is polled once, and only then is the loop
+/// joined, so the camera goes off without waiting for the loop's threads,
+/// and the loop takes the closed feed for the stop rather than a capture
+/// error. The status stays readable while the join runs. After the join
+/// the ending is polled once more (a close handed to another thread, as on
+/// macOS, has often returned by then): ended at either poll, the stop ends
+/// `Idle` and returns `None`; not ended, the phase stays `Stopping` and the
+/// ending is returned as a [`Pending`] end with `after`, which the keeper's
+/// thread polls on every turn and which refuses every start while it lasts.
+#[must_use]
+fn stop(shared: &Shared, running: Current, after: After, haste: Haste) -> Option<Pending> {
+    let asked_at = (shared.now)();
     let Current {
         camera,
         reopen,
@@ -3211,27 +3656,72 @@ fn stop(shared: &Shared, running: Current) {
         stopper.stop();
     }
     pipeline.request_stop();
-    // The two durations of a stop, so a slow quit names its cause.
-    let close_ms = timed_ms(shared, || close_camera(camera));
-    tracing::info!(close_ms, "loop stop: camera closed");
+    let mut ending = end_of(camera, haste, asked_at);
+    tracing::info!("loop stop: the camera's end was asked");
+    let first = state_of(&mut ending, (shared.now)());
+    if matches!(first, EndState::Ended(_)) {
+        ended_now(shared, asked_at);
+    } else {
+        publish_end(shared, camera_end_of(first));
+    }
     drop((reader, kept_stopper, kept_signals, stopper, signals));
     drop((reopening, reopen));
     let join_ms = timed_ms(shared, || pipeline.stop());
     tracing::info!(join_ms, "loop stop: pipeline joined");
-    let last = handle.status();
-    // The settings' handle too, and only here, after the join: a window
-    // that goes during a slow stop still reaches the loop's last pairs.
-    let (kept_handle, kept_settings) = {
-        let mut state = shared.lock();
-        if last.published.is_some() {
-            state.last_published = last.published;
-        }
-        state.phase = Phase::Idle;
-        let taken = (state.status.take(), state.loop_settings.take());
-        shared.announce_phase(state);
-        taken
-    };
+    let second = poll_after_join(shared, &mut ending, first, asked_at);
+    let (kept_handle, kept_settings) = finish_stop(shared, &handle.status(), second);
     drop((kept_handle, kept_settings, handle));
+    (!matches!(second, EndState::Ended(_))).then_some(Pending {
+        ending,
+        after,
+        asked_at,
+    })
+}
+
+/// `stop`'s second poll, after the join, with a fresh reading of the clock;
+/// none when the first already said `Ended`.
+fn poll_after_join(
+    shared: &Shared,
+    ending: &mut Box<dyn Ending>,
+    first: EndState,
+    asked_at: Instant,
+) -> EndState {
+    match first {
+        EndState::Ended(how @ (How::ByItself | How::Terminated)) => EndState::Ended(how),
+        EndState::Ending | EndState::NotEnded => {
+            let now = (shared.now)();
+            let second = state_of(ending, now);
+            if matches!(second, EndState::Ended(_)) {
+                tracing::info!(end_ms = since_ms(asked_at, now), "the camera ended");
+            }
+            second
+        }
+    }
+}
+
+/// `stop`'s last critical section, after the join, whatever the ending
+/// says: keeps what a reader last took, and takes the status and the
+/// settings' handle (only here, after the join: a window that goes during
+/// a slow stop still reaches the loop's last pairs). With the camera ended
+/// (`second`) the phase goes `Idle`, its end published with it; else the
+/// phase stays `Stopping` with the ending's word, announced all the same so
+/// that the window re-reads a status that is gone.
+fn finish_stop(
+    shared: &Shared,
+    last: &Status,
+    second: EndState,
+) -> (Option<StatusHandle>, Option<pipeline::SettingsHandle>) {
+    let mut state = shared.lock();
+    if last.published.is_some() {
+        state.last_published = last.published;
+    }
+    let taken = (state.status.take(), state.loop_settings.take());
+    state.camera_end = camera_end_of(second);
+    if matches!(second, EndState::Ended(_)) {
+        state.phase = Phase::Idle;
+    }
+    shared.announce_phase(state);
+    taken
 }
 
 /// What a stop takes out of the state for the window's side: the preview's
@@ -3243,11 +3733,13 @@ type TakenAtStop = (
     Option<Reopening>,
 );
 
-/// `stop`'s first critical section: the window sees `Stopping`, can no
-/// longer reopen, and the state's copies of the loop's handles are taken.
+/// `stop`'s first critical section: the window sees `Stopping` with the
+/// camera's end awaited from now, can no longer reopen, and the state's
+/// copies of the loop's handles are taken.
 fn begin_stopping(shared: &Shared) -> TakenAtStop {
     let mut state = shared.lock();
     state.phase = Phase::Stopping;
+    state.camera_end = CameraEnd::Awaited;
     state.can_reopen = false;
     state.started_on = None;
     state.reader_last_known = None;
@@ -3261,20 +3753,200 @@ fn begin_stopping(shared: &Shared) -> TakenAtStop {
     taken
 }
 
+/// The camera ended at `stop`'s first poll: the window stops seeing its end
+/// awaited, with the phase still `Stopping` while the loop is joined.
+fn ended_now(shared: &Shared, asked_at: Instant) {
+    let mut state = shared.lock();
+    state.camera_end = CameraEnd::NotAwaited;
+    shared.announce_phase(state);
+    tracing::info!(
+        end_ms = since_ms(asked_at, (shared.now)()),
+        "the camera ended"
+    );
+}
+
+/// What the surfaces say of an ending's state. Exhaustive, with no
+/// wildcard arm: a state added to the capture trait must be placed here.
+fn camera_end_of(state: EndState) -> CameraEnd {
+    match state {
+        EndState::Ending => CameraEnd::Awaited,
+        EndState::NotEnded => CameraEnd::Overdue,
+        EndState::Ended(How::ByItself | How::Terminated) => CameraEnd::NotAwaited,
+    }
+}
+
+/// Publishes `value` as the pending end (a stop's camera, or what a start
+/// left behind) when it differs from the one
+/// stored: written and announced as a write of the phase (the window
+/// re-reads its facts and the tray is told); otherwise nothing.
+fn publish_end(shared: &Shared, value: CameraEnd) {
+    let mut state = shared.lock();
+    if state.camera_end != value {
+        state.camera_end = value;
+        shared.announce_phase(state);
+    }
+}
+
+/// A stop whose camera has not ended, or a capture process a start that
+/// gave no loop left behind that has not exited (with `After::Idle`: the
+/// failure, if any, was recorded when the start returned): kept by the
+/// keeper's thread across turns, polled on each, and no loop starts while
+/// it lasts (ADR-0032).
+struct Pending {
+    ending: Box<dyn Ending>,
+    /// What is recorded when it has ended.
+    after: After,
+    /// The keeper's clock at the call of `end`, for the log's `end_ms`.
+    asked_at: Instant,
+}
+
+impl Pending {
+    /// The stopped loop ended by itself: its record waits for the end.
+    fn died(&self) -> bool {
+        matches!(
+            self.after,
+            After::Failed {
+                ended: Ended::ByItself,
+                ..
+            }
+        )
+    }
+}
+
+/// What follows a camera's end.
+#[derive(Clone, Copy)]
+enum After {
+    /// Nothing: the loop was stopped on purpose (a stop, a replaced loop, a
+    /// quit).
+    Idle,
+    /// The loop's failure, recorded with the counts of the turn it ended
+    /// in.
+    Failed {
+        error: StageError,
+        epoch: u64,
+        ended: Ended,
+        retries: Retries,
+    },
+}
+
+impl After {
+    /// A failure with `error` and the counts of this turn's `look`.
+    fn failed(error: StageError, look: &Look, ended: Ended) -> After {
+        After::Failed {
+            error,
+            epoch: look.demand_epoch,
+            ended,
+            retries: look.retries,
+        }
+    }
+}
+
+/// Polls the pending end at `now`, if any: not ended, its word is published
+/// (`publish_end`) and it stays; ended, it is taken and settled (`settle`),
+/// and the record it wrote, if any, is returned.
+fn poll_pending(shared: &Shared, pending: &mut Option<Pending>, now: Instant) -> Option<Failed> {
+    let mut stopped = pending.take()?;
+    let state = state_of(&mut stopped.ending, now);
+    if !matches!(state, EndState::Ended(_)) {
+        publish_end(shared, camera_end_of(state));
+        *pending = Some(stopped);
+        return None;
+    }
+    settle(shared, stopped, now)
+}
+
+/// Finishes a stop whose camera has ended at `now`. A stop made on purpose,
+/// and what a start left behind: `Idle` with the end published, in one
+/// critical section, touching no record (a failed start's stands as it was
+/// written). A loop's
+/// failure: the end is written with no announcement of its own, and the
+/// record's (`failed`) announces both, so it is one publication.
+fn settle(shared: &Shared, stopped: Pending, now: Instant) -> Option<Failed> {
+    tracing::info!(end_ms = since_ms(stopped.asked_at, now), "the camera ended");
+    let mut state = shared.lock();
+    state.camera_end = CameraEnd::NotAwaited;
+    if let After::Idle = stopped.after {
+        state.phase = Phase::Idle;
+        shared.announce_phase(state);
+        return None;
+    }
+    drop(state);
+    record(shared, stopped.after)
+}
+
+/// The quit's end of a pending stop: polls it until the ending says
+/// `Ended`, then settles it as a stop made on purpose (a failure record
+/// still pending at a quit is dropped), waiting [`TICK`] between polls. No
+/// bound of its own: the interface thread's [`Keeper::quit_and_wait`]
+/// gives up at its own and the process may exit.
+fn end_at_quit(shared: &Shared, mut pending: Option<Pending>, now: &dyn Fn() -> Instant) {
+    if let Some(stopped) = pending.as_mut() {
+        stopped.after = After::Idle;
+    }
+    while pending.is_some() {
+        let _ = poll_pending(shared, &mut pending, now());
+        if pending.is_some() {
+            quit_wait(shared);
+        }
+    }
+}
+
+/// A plain timed wait, with no predicate: the main loop's wait returns at
+/// once while the quit flag is set, and would spin here. A wake only
+/// shortens it.
+fn quit_wait(shared: &Shared) {
+    let waited = shared.changed.wait_timeout(shared.lock(), TICK);
+    drop(waited.unwrap_or_else(PoisonError::into_inner));
+}
+
 /// Runs `step` and returns how long it took, in whole milliseconds on the
 /// keeper's clock.
 fn timed_ms(shared: &Shared, step: impl FnOnce()) -> u64 {
     let began = (shared.now)();
     step();
-    let elapsed = (shared.now)().saturating_duration_since(began);
-    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+    since_ms(began, (shared.now)())
 }
 
-/// Drops the camera, which closes it; a panic in that drop is logged (no
-/// payload) and the stop goes on.
-fn close_camera(camera: Box<dyn Send>) {
-    if catch_unwind(AssertUnwindSafe(move || drop(camera))).is_err() {
-        tracing::error!("closing the camera panicked");
+/// Whole milliseconds from `began` to `now`.
+fn since_ms(began: Instant, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(began).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Asks `camera` to end at `now` with `haste` ([`Ends::end`], which
+/// returns at once). A
+/// panic in that call is logged (no payload) and gives an ending of which
+/// nothing is known ([`Unknown`]): the stop goes on, and the device is
+/// taken as not released.
+fn end_of(camera: Box<dyn Ends>, haste: Haste, now: Instant) -> Box<dyn Ending> {
+    catch_unwind(AssertUnwindSafe(move || camera.end(haste, now))).unwrap_or_else(|_| {
+        tracing::error!("ending the camera panicked");
+        Box::new(Unknown)
+    })
+}
+
+/// Asks `ending` for its state at `now`. The capture trait promises only
+/// that `state` never blocks, not that it never panics, and the keeper's
+/// thread must outlive a backend's fault: a panic is logged (no payload),
+/// the ending is replaced by [`Unknown`] so that it is not asked again, and
+/// the answer is `NotEnded`, now and for good, since a device whose close
+/// is unknown is never taken as released and nothing may be opened on it.
+fn state_of(ending: &mut Box<dyn Ending>, now: Instant) -> EndState {
+    catch_unwind(AssertUnwindSafe(|| ending.state(now))).unwrap_or_else(|_| {
+        tracing::error!("asking the camera's ending for its state panicked");
+        *ending = Box::new(Unknown);
+        EndState::NotEnded
+    })
+}
+
+/// An ending of which nothing is known: `end` itself, or an earlier
+/// `state`, panicked, so the backend's word on its close is lost. It says
+/// `NotEnded` from its first poll and for good, as the capture trait says
+/// of a close that panicked: the device is never taken as released.
+struct Unknown;
+
+impl Ending for Unknown {
+    fn state(&mut self, _now: Instant) -> EndState {
+        EndState::NotEnded
     }
 }
 
@@ -3292,14 +3964,31 @@ fn failed(
     access: Option<Option<Access>>,
     started_on: Option<CameraChoice>,
 ) -> Failed {
+    let mut state = shared.lock();
+    state.phase = Phase::Idle;
+    let failed = write_failure(&mut state, error, epoch, ended, retries, access, started_on);
+    shared.announce_phase(state);
+    failed
+}
+
+/// `failed`'s writes, with no phase and no announcement, for the caller's
+/// own critical section: the record, the view's error, `started_on`, and
+/// `access` as `failed` says.
+fn write_failure(
+    state: &mut State,
+    error: StageError,
+    epoch: u64,
+    ended: Ended,
+    retries: Retries,
+    access: Option<Option<Access>>,
+    started_on: Option<CameraChoice>,
+) -> Failed {
     let failed = Failed {
         epoch,
         retries,
         error,
         ended,
     };
-    let mut state = shared.lock();
-    state.phase = Phase::Idle;
     state.start_error = Some(StartError {
         error,
         ended_by_itself: ended != Ended::Start,
@@ -3309,7 +3998,6 @@ fn failed(
     if let Some(access) = access {
         state.access = access;
     }
-    shared.announce_phase(state);
     failed
 }
 
@@ -3892,7 +4580,7 @@ mod tests {
 
     const CAUSES: [RetryCause; 3] = [RetryCause::Permission, RetryCause::Device, RetryCause::User];
 
-    const KINDS: [CaptureErrorKind; 7] = [
+    const KINDS: [CaptureErrorKind; 8] = [
         CaptureErrorKind::Permission,
         CaptureErrorKind::NoCamera,
         CaptureErrorKind::NotFound,
@@ -3900,6 +4588,7 @@ mod tests {
         CaptureErrorKind::FormatNotOffered,
         CaptureErrorKind::Timeout,
         CaptureErrorKind::Other,
+        CaptureErrorKind::ProcessNotStarted,
     ];
 
     const OTHER_STAGES: [Stage; 6] = [
@@ -3930,7 +4619,8 @@ mod tests {
                 CaptureErrorKind::Busy
                 | CaptureErrorKind::FormatNotOffered
                 | CaptureErrorKind::Timeout
-                | CaptureErrorKind::Other,
+                | CaptureErrorKind::Other
+                | CaptureErrorKind::ProcessNotStarted,
             ) => (false, false, true),
             Stage::Detect
             | Stage::Track
@@ -4261,6 +4951,40 @@ mod tests {
         fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
             Err(KEEPER_FATAL)
         }
+    }
+
+    /// Implements only `start`, so every other method is the trait's
+    /// default; it counts its starts.
+    struct OnlyStart {
+        starts: usize,
+    }
+
+    impl LoopSource for OnlyStart {
+        fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+            self.starts += 1;
+            Err(KEEPER_FATAL)
+        }
+    }
+
+    #[test]
+    fn the_default_start_while_calls_start() {
+        let mut source = OnlyStart { starts: 0 };
+        let asked = std::cell::Cell::new(0_usize);
+        let no = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        assert!(source.start_while(settings, &no).is_err());
+        assert_eq!(source.starts, 1, "the start ran once");
+        assert_eq!(asked.get(), 0, "the default asks nothing");
+    }
+
+    #[test]
+    fn the_default_source_leaves_nothing_behind() {
+        let mut source = OnlyStart { starts: 0 };
+        assert!(source.left_behind(base()).is_none());
+        assert_eq!(source.starts, 0);
     }
 
     #[test]
@@ -4888,12 +5612,27 @@ mod tests {
         }
     }
 
+    /// An idle loop's camera and its [`GatedClose`]. Its `end` holds the
+    /// keeper's thread inside the call until the test lets it go, which no
+    /// backend does (`end` returns at once): these tests read what a loop
+    /// holds before it is joined, and the keeper joins only after `end`.
+    struct GatedCamera(garim_capture::fake::FakeCamera, GatedClose);
+
+    impl Ends for GatedCamera {
+        fn end(self: Box<Self>, haste: Haste, now: Instant) -> Box<dyn Ending> {
+            let GatedCamera(camera, gate) = *self;
+            let ending = Box::new(camera).end(haste, now);
+            drop(gate);
+            ending
+        }
+    }
+
     impl LoopSource for GatedLoops {
         fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
             let _ = self.starts.recv();
             let (pipeline, camera) = crate::pipeline::tests::idle_loop(settings);
             Ok(Started {
-                camera: Box::new((camera, GatedClose(Arc::clone(&self.closes)))),
+                camera: Box::new(GatedCamera(camera, GatedClose(Arc::clone(&self.closes)))),
                 pipeline,
                 signals: Arc::new(Keeps(false)),
                 reopen: None,
@@ -5059,6 +5798,701 @@ mod tests {
         assert_eq!(changed_during_a_start(NONE, false), NOTHING, "no switch");
         assert_eq!(changed_during_a_start(BOTH, true), NOTHING, "tray there");
         assert_eq!(changed_during_a_start(BOTH, false), ALL, "tray not there");
+    }
+
+    /// Whether a start is given up: a quit always; a reader counted at the
+    /// start's turn never otherwise, also with reader starts not allowed
+    /// (a running loop is kept for a reader whatever that switch says);
+    /// else exactly when the window does not count as shown, a lock
+    /// included.
+    #[test]
+    fn give_up_rule_table() {
+        let shared = Shared::new(crate::settings::UserSettings::default().pipeline(false));
+        let now = base();
+        // (quit, drawn, locked, reader starts allowed, reader counted, given up)
+        let rows = [
+            ("quit while shown", true, true, false, true, false, true),
+            ("quit with a reader", true, false, false, true, true, true),
+            (
+                "reader counted, hidden",
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+            ),
+            ("not shown", false, false, false, true, false, true),
+            ("shown", false, true, false, true, false, false),
+            ("locked", false, true, true, true, false, true),
+            (
+                "reader, starts off, hidden",
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+            ),
+        ];
+        for (name, quit, drawn, locked, allowed, reader_counted, given_up) in rows {
+            let mut state = shared.lock();
+            state.quit = quit;
+            state.passes = if drawn {
+                Passes::default().drawn(now)
+            } else {
+                Passes::default()
+            };
+            state.locked = locked;
+            state.reader_starts_allowed = allowed;
+            let answer = give_up_rule(&state, &shared, now, reader_counted);
+            drop(state);
+            assert_eq!(answer, given_up, "{name}");
+        }
+    }
+
+    // A start that is no longer wanted, and what a start left behind.
+
+    /// What a stepped start returns once its asks are done, whatever its
+    /// question said.
+    #[derive(Clone, Copy)]
+    enum SteppedEnd {
+        /// An idle loop (`pipeline::tests::idle_loop`).
+        Loop,
+        Fail(StageError),
+        Panic,
+    }
+
+    /// What a stepped source's `left_behind` answers.
+    #[derive(Clone)]
+    enum Leftover {
+        Nothing,
+        /// An ending whose state the test sets.
+        Driven(Arc<Mutex<EndState>>),
+        Panics,
+    }
+
+    /// An ending that says what its cell says.
+    struct Told(Arc<Mutex<EndState>>);
+
+    impl Ending for Told {
+        fn state(&mut self, _now: Instant) -> EndState {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    /// A source whose every start asks its question `asks` times, each
+    /// when the test says "ask now" on one channel, and sends each answer
+    /// back on another; then, with `hold`, it waits for one more "ask now"
+    /// without asking; then it returns what `end` scripts, whatever the
+    /// answers were. A sender that is dropped lets every wait through.
+    struct SteppedStart {
+        asks: usize,
+        hold: bool,
+        end: SteppedEnd,
+        leftover: Leftover,
+        ask_now: std::sync::mpsc::Receiver<()>,
+        answers: std::sync::mpsc::Sender<bool>,
+        starts: Arc<std::sync::atomic::AtomicU64>,
+        left_asked: Arc<std::sync::atomic::AtomicU64>,
+        readers: Option<ReaderCount>,
+        access: Option<Access>,
+    }
+
+    impl LoopSource for SteppedStart {
+        fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+            self.start_while(settings, &|| true)
+        }
+
+        fn start_while(
+            &mut self,
+            settings: pipeline::Settings,
+            wanted: &dyn Fn() -> bool,
+        ) -> Result<Started, StageError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..self.asks {
+                if self.ask_now.recv().is_err() {
+                    break;
+                }
+                let _ = self.answers.send(wanted());
+            }
+            if self.hold {
+                let _ = self.ask_now.recv();
+            }
+            match self.end {
+                SteppedEnd::Loop => {
+                    let (pipeline, camera) = crate::pipeline::tests::idle_loop(settings);
+                    Ok(Started {
+                        camera: Box::new(camera),
+                        pipeline,
+                        signals: Arc::new(Keeps(false)),
+                        reopen: None,
+                        reopening: None,
+                    })
+                }
+                SteppedEnd::Fail(error) => Err(error),
+                SteppedEnd::Panic => panic!("scripted start panic"),
+            }
+        }
+
+        fn left_behind(&mut self, _now: Instant) -> Option<Box<dyn Ending>> {
+            self.left_asked.fetch_add(1, Ordering::SeqCst);
+            match &self.leftover {
+                Leftover::Nothing => None,
+                Leftover::Driven(cell) => Some(Box::new(Told(Arc::clone(cell)))),
+                Leftover::Panics => panic!("scripted left_behind panic"),
+            }
+        }
+
+        fn readers(&self) -> Option<ReaderCount> {
+            self.readers
+        }
+
+        fn access(&self) -> Option<Access> {
+            self.access
+        }
+    }
+
+    /// How a [`Stepped`] keeper is built.
+    #[derive(Clone)]
+    struct Script {
+        asks: usize,
+        /// The start waits for the test once more after its asks
+        /// ([`Stepped::release`]) before it returns.
+        hold: bool,
+        end: SteppedEnd,
+        leftover: Leftover,
+        readers: Option<ReaderCount>,
+        reader_starts: bool,
+        access: Option<Access>,
+        camera: CameraChoice,
+    }
+
+    fn script(asks: usize, end: SteppedEnd) -> Script {
+        Script {
+            asks,
+            hold: false,
+            end,
+            leftover: Leftover::Nothing,
+            readers: None,
+            reader_starts: false,
+            access: None,
+            camera: CameraChoice::Automatic,
+        }
+    }
+
+    /// What the keeper's state said at one announcement of its phase, and
+    /// what the leftover's cell said then.
+    #[derive(Clone, Copy, Debug)]
+    struct Seen {
+        phase: Phase,
+        camera_end: CameraEnd,
+        start_error: Option<StartError>,
+        leftover: Option<EndState>,
+    }
+
+    /// A keeper on a [`SteppedStart`] whose clock stands still at `origin`,
+    /// its tray there and its window shown by a pass at `origin` (shown
+    /// until it says otherwise); every announcement of the phase recorded.
+    struct Stepped {
+        keeper: Keeper,
+        ask_now: std::sync::mpsc::Sender<()>,
+        answers: std::sync::mpsc::Receiver<bool>,
+        starts: Arc<std::sync::atomic::AtomicU64>,
+        left_asked: Arc<std::sync::atomic::AtomicU64>,
+        origin: Instant,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        /// The leftover's cell, ended when the rig drops.
+        cell: Option<Arc<Mutex<EndState>>>,
+    }
+
+    /// A leftover still ending would keep the dropped keeper's thread
+    /// polling until the test process exits.
+    impl Drop for Stepped {
+        fn drop(&mut self) {
+            if let Some(cell) = &self.cell {
+                tell(cell, EndState::Ended(How::Terminated));
+            }
+        }
+    }
+
+    /// How long a test waits for one answer of a stepped start.
+    const STEP: Duration = Duration::from_secs(10);
+
+    /// The error a scripted failed start returns.
+    const REFUSED: StageError = StageError {
+        stage: Stage::Output,
+        recovery: Recovery::WaitForDevice,
+    };
+
+    impl Stepped {
+        fn new(script: Script) -> Stepped {
+            let (ask, ask_now) = std::sync::mpsc::channel();
+            let (answer, answers) = std::sync::mpsc::channel();
+            let starts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let left_asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let cell = match &script.leftover {
+                Leftover::Driven(cell) => Some(Arc::clone(cell)),
+                Leftover::Nothing | Leftover::Panics => None,
+            };
+            let source = Box::new(SteppedStart {
+                asks: script.asks,
+                hold: script.hold,
+                end: script.end,
+                leftover: script.leftover,
+                ask_now,
+                answers: answer,
+                starts: Arc::clone(&starts),
+                left_asked: Arc::clone(&left_asked),
+                readers: script.readers,
+                access: script.access,
+            });
+            let origin = base();
+            let timing = Timing {
+                now: Arc::new(move || origin),
+                ..Timing::default()
+            };
+            let settings = crate::settings::UserSettings::default().pipeline(false);
+            let keeper = Keeper::spawn_with(source, settings, script.camera, timing)
+                .expect("the keeper starts");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            keeper.set_wake(record_into(&keeper, &seen, cell.clone()));
+            keeper.set_tray_present(true);
+            keeper.allow_reader_starts(script.reader_starts);
+            keeper.shown(origin);
+            Stepped {
+                keeper,
+                ask_now: ask,
+                answers,
+                starts,
+                left_asked,
+                origin,
+                seen,
+                cell,
+            }
+        }
+
+        /// Lets the start ask once and returns its answer.
+        fn ask(&self) -> bool {
+            self.ask_now.send(()).expect("the source waits");
+            self.answers.recv_timeout(STEP).expect("the start answered")
+        }
+
+        /// Lets a held start ([`Script::hold`]) return.
+        fn release(&self) {
+            self.ask_now.send(()).expect("the source waits");
+        }
+
+        fn wait(&self, until: impl FnMut(&LoopView) -> bool) -> LoopView {
+            self.keeper
+                .wait_for_view(until, VIEWS)
+                .unwrap_or_else(|| panic!("never got there: {:?}", self.keeper.view()))
+        }
+
+        fn starting(&self) {
+            self.wait(|view| view.phase == Phase::Starting);
+        }
+
+        fn show(&self) {
+            self.keeper.shown(self.origin);
+        }
+
+        fn starts(&self) -> u64 {
+            self.starts.load(Ordering::SeqCst)
+        }
+
+        fn left_asked(&self) -> u64 {
+            self.left_asked.load(Ordering::SeqCst)
+        }
+
+        /// The answers given and not yet taken: none is expected.
+        fn no_more_answers(&self) {
+            assert!(self.answers.try_recv().is_err(), "an answer too many");
+        }
+
+        /// Waits until an announcement of `phase` was recorded: the wake
+        /// runs after the announcement's notify, so a view can come first.
+        fn wait_seen(&self, phase: Phase) -> Vec<Seen> {
+            self.wait(|_| self.seen().iter().any(|seen| seen.phase == phase));
+            self.seen()
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn turns(&self, count: usize) {
+            for _ in 0..count {
+                assert!(self.keeper.wait_for_turn(STEP), "the keeper did not turn");
+            }
+        }
+    }
+
+    /// A wake that records the state at each announcement of the phase,
+    /// read on the announcing thread (the keeper's, the only writer of the
+    /// phase), with the leftover cell's word. Holds the state weakly, so
+    /// the keeper's state is not kept alive by its own wake.
+    fn record_into(
+        keeper: &Keeper,
+        seen: &Arc<Mutex<Vec<Seen>>>,
+        cell: Option<Arc<Mutex<EndState>>>,
+    ) -> Arc<dyn Fn() + Send + Sync> {
+        let shared = Arc::downgrade(&keeper.shared);
+        let seen = Arc::clone(seen);
+        Arc::new(move || {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let (phase, camera_end, start_error) = {
+                let state = shared.lock();
+                (state.phase, state.camera_end, state.start_error)
+            };
+            let leftover = cell
+                .as_ref()
+                .map(|cell| *cell.lock().unwrap_or_else(PoisonError::into_inner));
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Seen {
+                    phase,
+                    camera_end,
+                    start_error,
+                    leftover,
+                });
+        })
+    }
+
+    #[test]
+    fn a_hide_during_a_window_start_gives_it_up_and_the_keeper_is_idle() {
+        let stepped = Stepped::new(script(1, SteppedEnd::Fail(REFUSED)));
+        stepped.starting();
+        stepped.keeper.not_shown();
+        assert!(!stepped.ask(), "the hide gives the start up");
+        let idle = stepped.wait(|view| view.phase == Phase::Idle);
+        assert_eq!(idle.start_error, None, "a given-up start is no failure");
+        assert_eq!(idle.generation, 0);
+        assert_eq!(idle.camera_end, CameraEnd::NotAwaited);
+        stepped.turns(2);
+        assert_eq!(stepped.starts(), 1, "no start for a hidden window");
+        stepped.no_more_answers();
+        assert!(stepped.keeper.shared.lock().failed.is_none());
+    }
+
+    #[test]
+    fn a_hide_during_a_start_with_a_reader_counted_does_not_give_it_up() {
+        let mut with_reader = script(1, SteppedEnd::Loop);
+        with_reader.readers = Some(ReaderCount::Known(1));
+        with_reader.reader_starts = true;
+        let stepped = Stepped::new(with_reader);
+        stepped.starting();
+        stepped.keeper.not_shown();
+        assert!(stepped.ask(), "a counted reader keeps the start");
+        let running = stepped.wait(|view| view.phase == Phase::Running);
+        assert_eq!(running.generation, 1);
+        stepped.no_more_answers();
+    }
+
+    #[test]
+    fn a_lock_during_a_window_start_gives_it_up() {
+        let stepped = Stepped::new(script(1, SteppedEnd::Fail(REFUSED)));
+        stepped.starting();
+        stepped.keeper.set_locked(true);
+        assert!(!stepped.ask(), "the lock gives the start up");
+        let idle = stepped.wait(|view| view.phase == Phase::Idle);
+        assert_eq!(idle.start_error, None);
+        assert_eq!(idle.generation, 0);
+        stepped.no_more_answers();
+    }
+
+    /// With a reader counted, which nothing else gives up.
+    #[test]
+    fn a_quit_during_any_start_gives_it_up() {
+        let mut with_reader = script(1, SteppedEnd::Fail(REFUSED));
+        with_reader.readers = Some(ReaderCount::Known(1));
+        with_reader.reader_starts = true;
+        let stepped = Stepped::new(with_reader);
+        stepped.starting();
+        stepped.keeper.begin_quit();
+        assert!(!stepped.ask(), "the quit gives the start up");
+        let ended = stepped.wait(|_| stepped.keeper.thread_ended());
+        assert_eq!(ended.phase, Phase::Idle);
+        assert_eq!(ended.start_error, None);
+        assert_eq!(ended.generation, 0);
+    }
+
+    #[test]
+    fn a_hide_and_show_between_two_asks_gives_nothing_up() {
+        let stepped = Stepped::new(script(2, SteppedEnd::Loop));
+        stepped.starting();
+        assert!(stepped.ask(), "shown");
+        stepped.keeper.not_shown();
+        stepped.show();
+        assert!(stepped.ask(), "shown again before the ask");
+        let running = stepped.wait(|view| view.phase == Phase::Running);
+        assert_eq!(running.generation, 1);
+        stepped.no_more_answers();
+    }
+
+    #[test]
+    fn once_not_shown_every_later_ask_of_a_window_start_says_no() {
+        let stepped = Stepped::new(script(3, SteppedEnd::Fail(REFUSED)));
+        stepped.starting();
+        assert!(stepped.ask(), "shown");
+        stepped.keeper.not_shown();
+        assert!(!stepped.ask(), "hidden");
+        assert!(!stepped.ask(), "still hidden");
+        let idle = stepped.wait(|view| view.phase == Phase::Idle);
+        assert_eq!(idle.start_error, None);
+        assert_eq!(idle.generation, 0);
+        stepped.no_more_answers();
+    }
+
+    #[test]
+    fn a_no_is_latched_for_the_rest_of_the_start() {
+        let stepped = Stepped::new(script(2, SteppedEnd::Fail(REFUSED)));
+        stepped.starting();
+        stepped.keeper.not_shown();
+        assert!(!stepped.ask(), "hidden");
+        stepped.show();
+        assert!(!stepped.ask(), "shown again, still no");
+        // The shown window starts again at once: its `Idle` can be over
+        // before a view, so the recorded announcement is read.
+        let seen = stepped.wait_seen(Phase::Idle);
+        let idle = seen
+            .iter()
+            .find(|seen| seen.phase == Phase::Idle)
+            .expect("premise: waited for");
+        assert_eq!(idle.start_error, None, "{seen:?}");
+        assert_eq!(stepped.keeper.view().generation, 0);
+        stepped.no_more_answers();
+    }
+
+    #[test]
+    fn a_start_that_returns_ok_is_kept_whatever_the_question_said() {
+        let stepped = Stepped::new(script(1, SteppedEnd::Loop));
+        stepped.starting();
+        stepped.keeper.not_shown();
+        assert!(!stepped.ask(), "premise: hidden");
+        let kept = stepped.wait(|view| view.generation == 1);
+        assert_eq!(kept.start_error, None);
+        assert_ne!(kept.phase, Phase::Starting);
+        stepped.no_more_answers();
+        // Hidden, no reader counted, signals that keep nothing: the next
+        // turn stops it, which bounds how long the camera stays open.
+        let stopped = stepped.wait(|view| {
+            view.generation == 1 && matches!(view.phase, Phase::Idle | Phase::Stopping)
+        });
+        assert_eq!(stopped.start_error, None);
+    }
+
+    #[test]
+    fn an_error_after_only_yes_answers_is_a_failure_though_the_window_is_hidden_at_return() {
+        let mut held = script(1, SteppedEnd::Fail(REFUSED));
+        held.hold = true;
+        let stepped = Stepped::new(held);
+        stepped.starting();
+        assert!(stepped.ask(), "shown at the ask");
+        stepped.keeper.not_shown();
+        stepped.release();
+        let idle = stepped.wait(|view| view.phase == Phase::Idle);
+        assert_eq!(idle.start_error.map(|error| error.error), Some(REFUSED));
+        assert!(stepped.keeper.shared.lock().failed.is_some());
+        stepped.no_more_answers();
+    }
+
+    #[test]
+    fn a_capture_other_error_with_no_no_is_a_failure() {
+        let other = StageError::capture(CaptureErrorKind::Other);
+        let stepped = Stepped::new(script(0, SteppedEnd::Fail(other)));
+        let idle = stepped.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+        assert_eq!(idle.start_error.map(|error| error.error), Some(other));
+        assert!(stepped.keeper.shared.lock().failed.is_some());
+    }
+
+    #[test]
+    fn a_start_that_panics_is_a_failure_whatever_the_question_said() {
+        let stepped = Stepped::new(script(1, SteppedEnd::Panic));
+        stepped.starting();
+        stepped.keeper.not_shown();
+        assert!(!stepped.ask(), "premise: hidden");
+        let idle = stepped.wait(|view| view.phase == Phase::Idle);
+        let error = idle.start_error.expect("a panic is a failure");
+        assert_eq!(error.error, KEEPER_FATAL);
+        assert!(!error.ended_by_itself);
+        assert_eq!(idle.generation, 0);
+    }
+
+    #[test]
+    fn a_given_up_start_stores_the_access_it_read() {
+        let mut with_access = script(1, SteppedEnd::Fail(REFUSED));
+        with_access.access = Some(Access::Refused);
+        let stepped = Stepped::new(with_access);
+        stepped.starting();
+        assert_eq!(stepped.keeper.view().access, None, "premise");
+        stepped.keeper.not_shown();
+        assert!(!stepped.ask(), "premise: hidden");
+        let idle = stepped.wait(|view| view.phase == Phase::Idle);
+        assert_eq!(idle.start_error, None);
+        assert_eq!(idle.access, Some(Access::Refused));
+    }
+
+    /// A leftover's cell, saying `Ending`.
+    fn ending_cell() -> Arc<Mutex<EndState>> {
+        Arc::new(Mutex::new(EndState::Ending))
+    }
+
+    fn tell(cell: &Mutex<EndState>, state: EndState) {
+        *cell.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+
+    #[test]
+    fn left_behind_is_not_asked_after_ok() {
+        let mut ok = script(0, SteppedEnd::Loop);
+        ok.leftover = Leftover::Panics;
+        let stepped = Stepped::new(ok);
+        stepped.wait(|view| view.phase == Phase::Running);
+        stepped.turns(2);
+        assert_eq!(stepped.left_asked(), 0);
+        assert_eq!(stepped.keeper.view().phase, Phase::Running);
+    }
+
+    #[test]
+    fn a_start_that_left_nothing_is_idle_at_once() {
+        let stepped = Stepped::new(script(0, SteppedEnd::Fail(REFUSED)));
+        let idle = stepped.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+        assert_eq!(idle.camera_end, CameraEnd::NotAwaited);
+        assert_eq!(stepped.left_asked(), 1, "asked once, after the start");
+        let seen = stepped.wait_seen(Phase::Idle);
+        let phases: Vec<Phase> = seen.iter().map(|seen| seen.phase).collect();
+        assert_eq!(phases, [Phase::Starting, Phase::Idle], "{seen:?}");
+    }
+
+    #[test]
+    fn what_a_given_up_start_left_behind_is_awaited_like_a_stopped_camera() {
+        let cell = ending_cell();
+        let mut left = script(1, SteppedEnd::Fail(REFUSED));
+        left.leftover = Leftover::Driven(Arc::clone(&cell));
+        let stepped = Stepped::new(left);
+        stepped.starting();
+        stepped.keeper.not_shown();
+        assert!(!stepped.ask(), "premise: hidden");
+        let stopping = stepped.wait(|view| view.phase == Phase::Stopping);
+        assert_eq!(stopping.camera_end, CameraEnd::Awaited);
+        assert_eq!(stopping.start_error, None, "given up, not failed");
+        stepped.show();
+        stepped.turns(2);
+        assert_eq!(stepped.starts(), 1, "no start while the leftover lives");
+        tell(&cell, EndState::NotEnded);
+        let overdue = stepped.wait(|view| view.camera_end == CameraEnd::Overdue);
+        assert_eq!(overdue.phase, Phase::Stopping);
+        assert_eq!(stepped.starts(), 1);
+        tell(&cell, EndState::Ended(How::Terminated));
+        stepped.wait(|_| stepped.starts() == 2);
+        assert_eq!(stepped.keeper.view().camera_end, CameraEnd::NotAwaited);
+    }
+
+    #[test]
+    fn what_a_failed_start_left_behind_is_awaited_too() {
+        let cell = ending_cell();
+        let mut left = script(0, SteppedEnd::Fail(REFUSED));
+        left.leftover = Leftover::Driven(Arc::clone(&cell));
+        let stepped = Stepped::new(left);
+        let stopping = stepped.wait(|view| view.phase == Phase::Stopping);
+        assert_eq!(stopping.camera_end, CameraEnd::Awaited);
+        assert_eq!(stopping.start_error.map(|error| error.error), Some(REFUSED));
+        stepped.turns(2);
+        assert_eq!(stepped.keeper.view().phase, Phase::Stopping);
+        tell(&cell, EndState::Ended(How::Terminated));
+        let idle = stepped.wait(|view| view.phase == Phase::Idle);
+        assert_eq!(idle.camera_end, CameraEnd::NotAwaited);
+        // A settle that re-armed the start would start it at the next turn.
+        stepped.turns(2);
+        assert_eq!(stepped.starts(), 1, "a failed start waits for its re-arm");
+    }
+
+    #[test]
+    fn a_failed_start_keeps_its_error_through_the_leftover_s_end() {
+        let chosen = CameraChoice::Chosen {
+            id: DeviceId("1".to_owned()),
+            name: "A".to_owned(),
+        };
+        let cell = ending_cell();
+        let mut left = script(0, SteppedEnd::Fail(REFUSED));
+        left.leftover = Leftover::Driven(Arc::clone(&cell));
+        left.camera = chosen.clone();
+        left.access = Some(Access::Granted);
+        let stepped = Stepped::new(left);
+        let error = Some(StartError {
+            error: REFUSED,
+            ended_by_itself: false,
+        });
+        let during = stepped.wait(|view| view.phase == Phase::Stopping);
+        assert_eq!(during.start_error, error, "during");
+        assert_eq!(during.camera_end, CameraEnd::Awaited, "during");
+        tell(&cell, EndState::Ended(How::Terminated));
+        let after = stepped.wait(|view| view.phase == Phase::Idle);
+        assert_eq!(after.start_error, error, "after");
+        assert_eq!(after.access, Some(Access::Granted), "after");
+        assert!(after.camera_chosen, "after");
+        let state = stepped.keeper.shared.lock();
+        assert_eq!(state.started_on, Some(chosen), "after");
+        assert!(state.failed.is_some(), "after: the record stands");
+    }
+
+    #[test]
+    fn no_announce_reads_idle_while_a_leftover_lives() {
+        let cell = ending_cell();
+        let mut left = script(0, SteppedEnd::Fail(REFUSED));
+        left.leftover = Leftover::Driven(Arc::clone(&cell));
+        let stepped = Stepped::new(left);
+        stepped.wait(|view| view.phase == Phase::Stopping);
+        stepped.turns(2);
+        tell(&cell, EndState::Ended(How::Terminated));
+        let seen = stepped.wait_seen(Phase::Idle);
+        assert!(
+            seen.iter().any(|seen| seen.phase == Phase::Stopping),
+            "premise: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|seen| seen.phase == Phase::Idle && seen.leftover == Some(EndState::Ending)),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn the_first_announcement_after_a_failed_start_with_a_leftover_is_not_resting() {
+        let cell = ending_cell();
+        let mut left = script(0, SteppedEnd::Fail(REFUSED));
+        left.leftover = Leftover::Driven(Arc::clone(&cell));
+        let stepped = Stepped::new(left);
+        let seen = stepped.wait_seen(Phase::Stopping);
+        let starting = seen
+            .iter()
+            .position(|seen| seen.phase == Phase::Starting)
+            .expect("premise: a start");
+        let first = seen.get(starting + 1).expect("an announcement after it");
+        assert_eq!(first.phase, Phase::Stopping, "{seen:?}");
+        assert_eq!(first.camera_end, CameraEnd::Awaited, "{seen:?}");
+        assert!(first.start_error.is_some(), "{seen:?}");
+    }
+
+    #[test]
+    fn a_panic_inside_left_behind_is_not_released() {
+        let mut left = script(0, SteppedEnd::Fail(REFUSED));
+        left.leftover = Leftover::Panics;
+        let stepped = Stepped::new(left);
+        let stopping = stepped.wait(|view| view.phase == Phase::Stopping);
+        assert_eq!(stopping.camera_end, CameraEnd::Overdue);
+        stepped.turns(2);
+        let still = stepped.keeper.view();
+        assert_eq!(still.phase, Phase::Stopping);
+        assert_eq!(still.camera_end, CameraEnd::Overdue);
+        assert_eq!(stepped.left_asked(), 1);
+        assert_eq!(stepped.starts(), 1);
     }
 
     /// Every field but the two gated ones comes out as it went in, under

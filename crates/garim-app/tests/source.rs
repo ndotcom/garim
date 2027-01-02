@@ -21,6 +21,7 @@
 #[path = "source/support.rs"]
 mod support;
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -30,7 +31,9 @@ use garim_app::keeper::{CameraChoice, Keeper, LoopSource, LoopView, Phase, Retry
 use garim_app::pipeline::{InferenceState, Limits};
 use garim_app::settings::UserSettings;
 use garim_capture::fake::{FakeAccess, FakeCapture};
-use garim_capture::{Access, CaptureRequest, Device, DeviceId, ReopenCause, WhenGone};
+use garim_capture::{
+    Access, Capture, CaptureRequest, Device, DeviceId, Ending, Ends, Haste, ReopenCause, WhenGone,
+};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::fake::FakeReaders;
 use garim_vcam::{ReaderCount, ReaderWatch, SessionState};
@@ -363,6 +366,176 @@ fn a_backend_that_returns_no_receiver_fails_and_closes_the_camera() {
     assert_eq!(error.recovery, Recovery::Fatal);
     assert!(matches!(error.stage, Stage::Capture(_)), "{error:?}");
     assert_eq!((record.opens(), record.closes()), (1, 1));
+}
+
+// --- a start its caller may stop wanting (`LoopSource::start_while`) and
+// what its starts left behind (`LoopSource::left_behind`) ------------------
+
+/// What every no of a start returns: an ordinary capture `Other`.
+const GIVEN_UP: StageError = StageError::capture(CaptureErrorKind::Other);
+
+/// A question that counts its asks in `asks` and says no from the
+/// `no_at`-th ask on, yes before it: the count says which step asked last.
+fn says_no_at(no_at: usize, asks: &Cell<usize>) -> impl Fn() -> bool + '_ {
+    move || {
+        asks.set(asks.get() + 1);
+        asks.get() < no_at
+    }
+}
+
+fn start_asking(
+    source: &mut impl LoopSource,
+    wanted: &dyn Fn() -> bool,
+) -> Result<Started, StageError> {
+    source.start_while(UserSettings::default().pipeline(false), wanted)
+}
+
+/// A source over the fake capture itself, whose own `open_while` (which
+/// counts the asks) and `left_behind` are what a row reads. No start of it
+/// that a row makes reaches the loop, so it needs no artwork.
+type FakeSource = garim_app::source::Source<
+    FakeCapture,
+    fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError>,
+>;
+
+fn source_over_the_fake(capture: FakeCapture) -> FakeSource {
+    let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
+        plain_transport_fn;
+    garim_app::source::Source::from_parts(
+        capture,
+        Ok(files_that_do_not_load()),
+        Err(DETECT_FATAL),
+        make,
+    )
+    .without_detector_check()
+}
+
+/// An ending that has ended, for a leftover a row only hands on.
+fn an_ending(now: Instant) -> Box<dyn Ending> {
+    Box::new(()).end(Haste::Ordinary, now)
+}
+
+#[test]
+fn source_passes_the_question_to_open_while() {
+    let capture = FakeCapture::new();
+    let mut source = source_over_the_fake(capture.clone());
+    let asks = Cell::new(0);
+    // The source's own three asks say yes; the capture's, the fourth, no.
+    let error = start_asking(&mut source, &says_no_at(4, &asks)).err();
+    assert_eq!(error, Some(GIVEN_UP));
+    assert_eq!((asks.get(), capture.questions()), (4, 1));
+}
+
+#[test]
+fn a_start_not_wanted_before_the_access_ask_asks_nothing() {
+    // Pending: an ask would be the system's prompt.
+    let (mut source, script, record) = source_with_access(Access::Pending);
+    let asks = Cell::new(0);
+    let error = start_asking(&mut source, &says_no_at(1, &asks)).err();
+    assert_eq!(error, Some(GIVEN_UP));
+    assert_eq!(asks.get(), 1);
+    assert_eq!(script.requests(), 0, "no access question");
+    assert_eq!(
+        (record.defaults(), record.lists(), record.opens()),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn a_start_not_wanted_before_the_listing_lists_nothing() {
+    let (mut source, script, record) = source_with_access(Access::Granted);
+    let asks = Cell::new(0);
+    let error = start_asking(&mut source, &says_no_at(2, &asks)).err();
+    assert_eq!(error, Some(GIVEN_UP));
+    assert_eq!((asks.get(), script.requests()), (2, 1));
+    assert_eq!(
+        (record.defaults(), record.lists(), record.opens()),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn the_source_hands_on_what_the_capture_left_behind() {
+    let made = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&made);
+    let capture = FakeCapture::new().leaving_behind(move |now| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Some(an_ending(now))
+    });
+    let mut source = source_over_the_fake(capture);
+    // An arbitrary origin; no assertion rests on the clock.
+    let now = Instant::now();
+    assert!(source.left_behind(now).is_some());
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+}
+
+/// The test's camera system, whose `left_behind` reports a capture process
+/// once a camera it opened was closed: what a dropped camera's child is.
+struct LeavesItsChild(TestCapture);
+
+impl Capture for LeavesItsChild {
+    type Camera = Held;
+
+    fn devices(&self) -> Result<Vec<Device>, StageError> {
+        self.0.devices()
+    }
+
+    fn formats(&self, device: &DeviceId) -> Result<Vec<garim_capture::DeviceFormat>, StageError> {
+        self.0.formats(device)
+    }
+
+    fn open(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+    ) -> Result<(Held, Vec<garim_capture::FrameReceiver>), StageError> {
+        self.0.open(device, request)
+    }
+
+    fn access_status(&self) -> Access {
+        self.0.access_status()
+    }
+
+    fn request_access(&self, on_answer: Box<dyn FnOnce(bool) + Send>) -> Access {
+        self.0.request_access(on_answer)
+    }
+
+    fn left_behind(&self, now: Instant) -> Option<Box<dyn Ending>> {
+        (self.0.record.closes() > 0).then(|| an_ending(now))
+    }
+}
+
+#[test]
+fn a_start_that_fails_after_its_open_leaves_its_camera_s_child_behind() {
+    let capture = TestCapture {
+        no_receiver: true,
+        ..capture()
+    };
+    let record = capture.record.clone();
+    let mut source = garim_app::source::Source::from_parts(
+        LeavesItsChild(capture),
+        Ok(files_that_do_not_load()),
+        Err(DETECT_FATAL),
+        plain_transport(),
+    )
+    .without_detector_check();
+    let asks = Cell::new(0);
+    let error = start_asking(&mut source, &says_no_at(usize::MAX, &asks))
+        .err()
+        .expect("a start without a receiver");
+    assert_eq!(error.recovery, Recovery::Fatal, "{error:?}");
+    assert_eq!(asks.get(), 3, "nothing is asked after the open returned");
+    assert_eq!(
+        (record.opens(), record.closes()),
+        (1, 1),
+        "the camera dropped"
+    );
+    // An arbitrary origin; no assertion rests on the clock.
+    let now = Instant::now();
+    assert!(
+        source.left_behind(now).is_some(),
+        "its child is left behind"
+    );
 }
 
 #[test]
@@ -1942,10 +2115,38 @@ impl Recording {
     }
 }
 
+/// What the recording source's `start_while` returns when its question
+/// says no: not [`MADE_SOURCE_FAILS`], so a row tells the two apart.
+const RECORDING_TOLD_NO: StageError = StageError {
+    stage: Stage::Capture(CaptureErrorKind::Busy),
+    recovery: Recovery::Restart,
+};
+
 impl LoopSource for Recording {
     fn start(&mut self, _: garim_app::pipeline::Settings) -> Result<Started, StageError> {
         self.note("start");
         Err(MADE_SOURCE_FAILS)
+    }
+
+    /// Notes "start", as `start` does, and asks `wanted` once:
+    /// [`MADE_SOURCE_FAILS`] on a yes, [`RECORDING_TOLD_NO`] on a no.
+    fn start_while(
+        &mut self,
+        _: garim_app::pipeline::Settings,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Started, StageError> {
+        self.note("start");
+        Err(if wanted() {
+            MADE_SOURCE_FAILS
+        } else {
+            RECORDING_TOLD_NO
+        })
+    }
+
+    /// Notes "left behind" and hands back an ending.
+    fn left_behind(&mut self, now: Instant) -> Option<Box<dyn Ending>> {
+        self.note("left behind");
+        Some(an_ending(now))
     }
 
     fn attach(&mut self, _: garim_app::keeper::RetryHandle) {
@@ -2122,6 +2323,34 @@ fn a_second_start_makes_nothing_again() {
         .count();
     assert_eq!(makes, 1);
     assert_eq!(gated.setup.waits(), 1, "a made source is not waited for");
+}
+
+#[test]
+fn gate_hands_the_question_to_the_made_source() {
+    let mut gated = gated(true, Access::Granted);
+    let asks = Cell::new(0);
+    let error = start_asking(&mut gated.gate, &says_no_at(1, &asks)).err();
+    assert_eq!(error, Some(RECORDING_TOLD_NO));
+    // One ask: the made source's; the gate asks nothing itself.
+    assert_eq!(asks.get(), 1);
+    assert!(calls(&gated).contains(&"start".to_owned()));
+}
+
+#[test]
+fn gate_hands_on_what_was_left_behind() {
+    let mut gated = gated(false, Access::Granted);
+    // An arbitrary origin; no assertion rests on the clock.
+    let now = Instant::now();
+    assert!(gated.gate.left_behind(now).is_none());
+    assert!(
+        calls(&gated).is_empty(),
+        "nothing made: {:?}",
+        calls(&gated)
+    );
+    open(&gated.setup);
+    let _ = start(&mut gated.gate);
+    assert!(gated.gate.left_behind(now).is_some());
+    assert!(calls(&gated).contains(&"left behind".to_owned()));
 }
 
 #[test]

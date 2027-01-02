@@ -2976,15 +2976,31 @@ Test-Case 'installed_means_the_install_step_completed' {
     $at = Get-OnlyIndex $step 'InstallDone := True;'
     Assert-Equal 'if CurStep = ssPostInstall then' $step[$at - 1] 'InstallDone after the install step'
     $start = Get-IssFunction $lines 'procedure StartGarimAfterUpdate;'
-    Assert-Equal 'if InstallDone then|Token := ''installed''|else if UpdateLastProbeHeld then|Token := ''in-use''|else|Token := ''failed'';' `
+    Assert-Equal ('if InstallDone then|Token := ''installed''|else if UpdateHeldByGarim then|Token := ''held-by-garim''|' +
+        'else if UpdateLastProbeHeld then|Token := ''in-use''|else|Token := ''failed'';') `
         (@($start | Where-Object { $_ -match "^(if InstallDone|else|Token := )" }) -join '|') 'the token'
     Assert-Equal 0 @($start | Where-Object { $_.Contains('CopyStarted') }).Count 'the token does not read CopyStarted'
-    # The last probe's refusal is remembered for the end, in the mode only.
+}
+
+Test-Case 'the_held_flags_are_set_only_at_the_last_probe_in_the_mode' {
+    # The last probe's refusal is remembered for the end, in the mode only,
+    # and whether its holder was Garim itself (ADR-0029's amendment).
+    $lines = Get-IssLines
     $refusal = Get-IssFunction $lines 'function Refusal(var Token: String; Quiet: Boolean): String;'
     $last = Get-OnlyIndex $refusal 'if AnyHeld(0) then begin'
     $held = Get-OnlyIndex $refusal 'UpdateLastProbeHeld := True;'
     Assert-True ($held -gt $last) 'UpdateLastProbeHeld is set in the last probe''s refusal'
-    Assert-Equal 'if UpdateMode then' $refusal[$held - 1] 'UpdateLastProbeHeld in the mode only'
+    Assert-Equal 'if UpdateMode then begin' $refusal[$held - 1] 'UpdateLastProbeHeld in the mode only'
+    $byGarim = 'UpdateHeldByGarim := Holders = HolderGarim;'
+    Assert-Equal 1 @($lines | Where-Object { $_.Trim() -ceq $byGarim }).Count 'UpdateHeldByGarim is set once in the script'
+    Assert-Equal $byGarim $refusal[$held + 1] 'UpdateHeldByGarim directly below UpdateLastProbeHeld'
+    # HolderGarim is the value HolderSentence gives for Garim: its literal
+    # is spelled once, in the constant's line ('Garim' is another text).
+    $constant = Get-OnlyIndex @($lines | ForEach-Object { $_.Trim() }) "HolderGarim = 'garim';"
+    $spelled = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].IndexOf("'garim'", [StringComparison]::Ordinal) -ge 0) { $i } })
+    Assert-Equal "$constant" ($spelled -join ',') 'the literal garim is spelled in the constant''s line only'
+    $sentence = Get-IssFunction $lines 'function HolderSentence(var LogValue: String): String;'
+    Assert-Equal 1 @($sentence | Where-Object { $_ -ceq 'LogValue := HolderGarim;' }).Count 'HolderSentence gives the constant for Garim'
 }
 
 Test-Case 'the_host_exit_bound_is_thirty_seconds_in_a_release_build' {

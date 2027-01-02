@@ -714,7 +714,8 @@ impl Pipeline {
     /// plan, the neutral frame, or one resend of the last sent frame), or,
     /// if the output thread has not reached its loop yet, the start's
     /// neutral frame. What the loop reads from the capture afterwards is
-    /// handed to nobody.
+    /// handed to nobody. It also gives up a pair waiting in the slot: its
+    /// frame is released and no later pair is held.
     pub fn request_stop(&self) {
         self.shared.request_stop();
     }
@@ -723,10 +724,12 @@ impl Pipeline {
     /// nothing is sent after this returns. Then waits up to twice the
     /// loop's wait for a frame (the capture timeout for a loop started
     /// through [`Pipeline::start`]) for the inference and matte threads,
-    /// one wait to one deadline; one still inside a hung `detect`, or a hung
-    /// segmenter build or run, is left detached (logged) and exits when the
-    /// run returns, without handing anything over. The matte store is
-    /// cleared last, so a matte thread left behind stores nothing.
+    /// one wait to one deadline; one still inside a step that has not
+    /// returned (a detection, a landmark run, a model's session being
+    /// built; or the segmenter's build or run) is left detached (logged)
+    /// and exits when the step returns, without handing anything over. The
+    /// matte store is cleared last, so a matte thread left behind stores
+    /// nothing.
     pub fn stop(mut self) {
         self.shut_down();
     }
@@ -754,7 +757,9 @@ impl Pipeline {
             drop(halt);
             if let Some(inference) = inference {
                 if !inference_done {
-                    tracing::warn!("inference thread left running inside a hung detection");
+                    tracing::warn!(
+                        "inference thread did not end within the stop's wait; left to end by itself"
+                    );
                 } else if inference.join().is_err() {
                     tracing::error!("inference thread ended by a panic");
                 }
@@ -762,7 +767,7 @@ impl Pipeline {
             if let Some(matte) = matte {
                 if !matte_done {
                     tracing::warn!(
-                        "matte thread left running inside a hung segmenter build or run"
+                        "matte thread did not end within the stop's wait; left to end by itself"
                     );
                 } else if matte.join().is_err() {
                     tracing::error!("matte thread ended by a panic");
@@ -771,7 +776,7 @@ impl Pipeline {
         }
         // Never waited for: the stop unparked it long before, so it has
         // usually ended; one inside a preparation ends by itself, finds the
-        // slot closed or not wanted, and drops its result. When the matte
+        // preparation's slot closed or not wanted, and drops its result. When the matte
         // thread hangs (so it never closed the slot) and the inference thread
         // has not ended by this stop's deadline, whether it hangs or is
         // merely late (so "wanted" is still set), its put is accepted and
@@ -799,9 +804,10 @@ impl Drop for Pipeline {
 /// Reads one loop's status and nothing else; made by
 /// [`Pipeline::status_handle`].
 ///
-/// It keeps the loop's shared part in memory while it lives, a frame that
-/// waited in the mailbox when the loop stopped included, so an owner drops
-/// it once the loop is stopped and its last status read.
+/// It keeps the loop's shared part in memory while it lives; once the loop
+/// has been asked to stop that part holds no waiting frame (until then it
+/// can), so an owner drops it once the loop is stopped and its last status
+/// read.
 #[derive(Clone)]
 pub struct StatusHandle {
     shared: Arc<Shared>,
@@ -820,8 +826,10 @@ impl StatusHandle {
 /// [`Pipeline::settings_handle`].
 ///
 /// As [`StatusHandle`], it keeps the loop's shared part in memory while it
-/// lives (the frame slot and the matte store, in memory only), so an owner
-/// drops it once the loop is stopped. A store into a loop that has stopped
+/// lives (the frame slot and the matte store, in memory only); once the
+/// loop has been asked to stop that part holds no waiting frame (until then
+/// it can), so an owner drops it once the loop is stopped. A store into a
+/// loop that has stopped
 /// has no effect: nothing reads it.
 #[derive(Clone)]
 pub struct SettingsHandle {
@@ -994,7 +1002,7 @@ impl Shared {
         self.stop.store(true, Ordering::Release);
         drop(lock(&self.halt));
         self.halt_changed.notify_all();
-        self.slot.wake();
+        self.slot.close();
         self.background.mailbox.stop();
         self.flags.stop();
     }
@@ -1635,9 +1643,10 @@ pub(crate) mod tests {
         handle.shared.settings()
     }
 
-    /// A matte thread left inside a hung segmenter build keeps nothing of
-    /// the loop alive: after the stop, the test holds the only reference to
-    /// the loop's shared state, while the build still blocks.
+    /// A matte thread left inside a segmenter build that has not returned
+    /// keeps nothing of the loop alive: after the stop, the test holds the
+    /// only reference to the loop's shared state, while the build still
+    /// blocks.
     #[test]
     fn a_left_matte_thread_keeps_nothing_of_the_loop_alive() {
         let size = FrameSize::new(64, 48).unwrap();
@@ -1749,5 +1758,152 @@ pub(crate) mod tests {
         pipeline.stop();
         let mut out = super::matte::mattes().unwrap();
         assert_eq!(link.store.copy_for(stamp, &mut out), None);
+    }
+
+    /// A stop lets go of the frame that waited in the slot: its pool slot
+    /// is free again for the capture, which a frame left there would hold
+    /// for as long as anything keeps the loop's shared part.
+    #[test]
+    fn a_stop_gives_up_the_pair_that_waited_in_the_slot() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let capture = garim_capture::fake::FakeCapture::new();
+        let (mut camera, mut receivers) =
+            garim_capture::fake::open_fake(&capture, size, std::num::NonZeroU8::MIN).unwrap();
+        let mut receiver = receivers.remove(0);
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
+        let shared = Shared::new(settings, slot).unwrap();
+        let picture =
+            garim_capture::fake::FakePicture::marker(garim_capture::fake::Layout::Bgra, size);
+        let time = garim_core::CaptureTime::from_duration(Duration::ZERO);
+        camera.deliver(&picture.picture(), time);
+        let a = receiver.next_frame(Duration::ZERO).unwrap();
+        shared.slot.put(super::handoff::Pair {
+            frame: Ok(a),
+            plan: CoverPlan::new(),
+            captured: time,
+            settings,
+            epoch: 0,
+            masks_unavailable: false,
+        });
+        camera.deliver(&picture.picture(), time);
+        let _b = receiver.next_frame(Duration::ZERO).unwrap();
+        // C waits in the mailbox; D finds every pool slot held.
+        camera.deliver(&picture.picture(), time);
+        camera.deliver(&picture.picture(), time);
+        assert_eq!(camera.dropped_frames(), 1, "premise: the pool is full");
+        shared.request_stop();
+        camera.deliver(&picture.picture(), time);
+        assert_eq!(camera.dropped_frames(), 1);
+        // Only now: a take before the count would itself free A.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        assert!(shared.slot.take(Duration::ZERO, &stop).is_none());
+    }
+
+    /// What a stop with a frame wait of zero logs when the inference
+    /// thread (`inference`) or the matte thread has not ended: the thread
+    /// waits on a channel the test releases after the stop, and then
+    /// says it ended (no join: the stop dropped its handle).
+    fn log_of_a_stop_that_leaves_a_thread(inference: bool) -> String {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
+        let shared = std::sync::Arc::new(Shared::new(settings, slot).unwrap());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = released.recv_timeout(Duration::from_secs(10));
+            let _ = ended.send(());
+        });
+        let (inference, matte) = if inference {
+            (Some(thread), None)
+        } else {
+            (None, Some(thread))
+        };
+        let pipeline = super::Pipeline {
+            shared,
+            output: None,
+            inference,
+            matte,
+            prepare: None,
+            frame_wait: Duration::ZERO,
+            preview: None,
+        };
+        let text = crate::test_log::captured(|| pipeline.stop());
+        release.send(()).unwrap();
+        assert!(end.recv_timeout(Duration::from_secs(10)).is_ok());
+        text
+    }
+
+    #[test]
+    fn a_stop_that_gives_up_on_the_inference_thread_says_it_was_left() {
+        let text = log_of_a_stop_that_leaves_a_thread(true);
+        assert!(
+            text.contains(
+                "inference thread did not end within the stop's wait; left to end by itself"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("hung"), "{text}");
+    }
+
+    #[test]
+    fn a_stop_that_gives_up_on_the_matte_thread_says_it_was_left() {
+        let text = log_of_a_stop_that_leaves_a_thread(false);
+        assert!(
+            text.contains("matte thread did not end within the stop's wait; left to end by itself"),
+            "{text}"
+        );
+        assert!(!text.contains("hung"), "{text}");
+    }
+
+    /// The stop wakes the output thread out of its wait for a pair: no
+    /// frame is delivered and the output limit is a minute, so between the
+    /// neutral frames of capture-timeout pairs the output thread sits in
+    /// `take`, and once the slot is closed no put wakes it. A neutral frame
+    /// is never held, so after one that `take` waits up to the output
+    /// limit, not the shorter refresh of a held frame. The stop comes
+    /// after the start frame and one more send, so the thread has been
+    /// through its loop. It can pass on a `close` that does not notify
+    /// only when the stop lands between that send and the thread's next
+    /// `take`.
+    #[test]
+    fn a_stop_wakes_the_output_thread_waiting_for_a_pair() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let capture = garim_capture::fake::FakeCapture::new();
+        let (camera, mut receivers) =
+            garim_capture::fake::open_fake(&capture, size, std::num::NonZeroU8::MIN).unwrap();
+        let limits = Limits {
+            capture_timeout: Duration::from_millis(50),
+            output_limit: Duration::from_secs(60),
+        };
+        let failed = super::START_FAILED;
+        let pipeline = super::Pipeline::start(
+            receivers.remove(0),
+            size,
+            move || garim_vcam::fake::FakeCamera::new(size).map_err(|_| failed),
+            || Ok(NoFaces),
+            move || Err::<garim_vision::Landmarker, _>(failed),
+            move || Err::<garim_vision::Segmenter, _>(failed),
+            Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
+            MaskReady::new(),
+            move |_| Err::<garim_render::FrameCover, _>(failed),
+            crate::settings::UserSettings::default().pipeline(false),
+            limits,
+            garim_core::PolicyConfig::default(),
+            std::sync::Arc::new(|| garim_core::CaptureTime::from_duration(Duration::ZERO)),
+            super::Preview::Off,
+        )
+        .unwrap();
+        // The start frame, then the neutral frame of a capture-timeout pair.
+        let through_the_loop =
+            pipeline.wait_for_status(|status| status.sent >= 2, Duration::from_secs(10), 1000);
+        assert!(through_the_loop.is_some(), "premise: the output loop ran");
+        let (done, stopped) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            pipeline.stop();
+            let _ = done.send(());
+        });
+        assert!(stopped.recv_timeout(Duration::from_secs(10)).is_ok());
+        drop(camera);
     }
 }

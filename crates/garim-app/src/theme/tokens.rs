@@ -122,7 +122,7 @@ pub fn palette(theme: egui::Theme) -> &'static Palette {
     }
 }
 
-/// A text style's weight; each maps to one bundled Pretendard face.
+/// A text style's weight; each maps to one bundled Pretendard JP face.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Weight {
     /// 400.

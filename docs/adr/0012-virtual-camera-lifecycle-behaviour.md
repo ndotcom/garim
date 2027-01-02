@@ -652,7 +652,9 @@ amendment does; on macOS nothing does yet):
   not-running picture until the unlock (where reader starts exist;
   elsewhere until Garim's window is shown, as today); Chromium does not start a
   camera while locked). A start already running finishes, and its loop
-  is kept only if a reader keeps it. A count that still stands at the
+  is kept only if a reader keeps it (except a window's start that is
+  given up, with no reader counted, as ADR-0032's amendment of
+  2026-12-31 says). A count that still stands at the
   unlock starts the loop then, where reader starts exist.
 - After the unlock the window counts again from the next drawn pass it
   reports after the unlock. Chromium resumes its capture at the unlock
@@ -1185,7 +1187,7 @@ The wording is to be reviewed by the maintainer.
   switch-on is noticed only by the system's push (seen for a replacement on macOS 26 on 2026-12-09: the driver logged the system's notice three times within 0.4 s of replacing the extension; not yet seen for a switch-on in System Settings or a first approval) or when the window is shown again;
   until then a reader gets no picture, and a reader's attempt to start
   Garim does not show the window. The window's 5 s `refresh()` runs while the window
-  runs passes, which macOS may slow for a covered window (not measured).
+  runs passes, which macOS stops for a fully covered window (measured 2026-12-04).
   The limit on a running step sees only the driver's own step. A copy switched off within
   the settle's length after an approval reads as in place for that long.
   A first approval on a clean machine is not yet measured: route (a) is
@@ -1548,3 +1550,11 @@ item is registered by default, put with the recommendation "yes": "전부
 권고대로 진행"):** the item is registered by default, in the shape above
 (piece E); no switch in Garim's Settings. A user who switches it off in
 Login Items & Extensions is left alone.
+
+## Amendment, 2026-12-29: rule 3 ends the camera, it does not drop it (ADR-0032)
+
+Rule 3 ("Release at once") closed the camera by dropping it, and the keeper took the drop's return for the close. With ADR-0032 the camera is ENDED (`Ends::end`), not dropped, before the loop's threads are joined, and a start waits for `Ended`: while an end is pending no start is made (ADR-0032, point 11). The times this record states for the close (the close beginning 0.5 to 2.1 s after the count reads zero) are unchanged; what changes is that the end's outcome is known and said. Built by the keeper's slice L2b; not built at this writing. (Entered by the coordinator; wording to be reviewed by the maintainer.)
+
+## Amendment, 2026-12-31: keeping a loop for a reader does not need the tray (issue #1125)
+
+Only a START for a reader needs reader starts to be allowed, which the app allows only while its tray is present. A loop that runs is kept for a counted reader after the window is hidden, with or without a tray, while it feeds or is within its start allowance (one that fed nothing for longer than that while the window is not shown is released): taking it away at the hide would cut an application's video in a call, which this record guards against. What is sent meanwhile is bounded as before (on Windows no bare face by a setting while the window is not shown or the tray's presence is lost). ADR-0032's amendment of 2026-12-31 follows this rule for a start under way: with a reader counted, a hide during the start does not give it up. Kept for 0.1.0 by the maintainer (2026-12-31: "전부 권고대로", to the recommendation of issue #1125). The open question, whether a Garim with no tray may start or keep a loop for a reader at all, is decided once, for starting and keeping together, when the tray's absence is next looked at on a device. (Entered by the coordinator; wording to be reviewed by the maintainer.)

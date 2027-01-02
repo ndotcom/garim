@@ -46,6 +46,10 @@ about-update-failed = 확인하지 못했어요
 about-update-cannot-read = 이 가림은 업데이트 정보를 읽기에는 너무 오래됐어요. 릴리스 페이지를 확인해 주세요.
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-releases = 릴리스 페이지
+# draft (ADR-0032): not yet confirmed by the maintainer
+about-log-folder-sentence = 가림은 무엇을 했는지 시간과 함께 기록해요. 사진은 들어가지 않아요. 문제를 알릴 때 이 폴더의 파일이 도움이 돼요.
+# draft (ADR-0032): not yet confirmed by the maintainer
+about-log-folder-open = 로그 폴더 열기
 
 # The install of a newer version (ADR-0029). The version stands after a
 # colon, never before a particle.
@@ -160,7 +164,7 @@ licences-onnx-runtime = ONNX Runtime
 # draft (licences screen): not yet confirmed by the maintainer
 licences-onnx-runtime-licence = MIT, 포함된 구성 요소의 고지와 함께
 # A name.
-licences-pretendard = Pretendard
+licences-pretendard = Pretendard JP
 # A name.
 licences-noto-emoji = Noto Emoji
 # A name.
