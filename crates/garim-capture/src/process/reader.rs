@@ -11,7 +11,8 @@
 //!
 //! Each reopen step looks at `closing` under the lock first and stops,
 //! starting nothing, once it is set. No lock is held across a wait, a
-//! start, a listing, a `put` or a terminate.
+//! start, a listing, a `put` or a terminate; a start's question takes the
+//! camera's lock for the length of one read.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,16 +80,18 @@ pub(crate) struct Begun<B: Backend> {
 /// ends it on any early way out or panic. Nothing is sent to it yet: its
 /// owner records it first, so a child started while the camera closes is
 /// never asked to open. Its `Live` has index 0; the caller numbers it.
+/// `still` is handed to the backend's start, which asks it where it waits.
 pub(crate) fn begin_child<B: Backend>(
     backend: &B,
     clock: &Clock,
     reservation: Reservation,
     id: u64,
     size: FrameSize,
+    still: &dyn Fn() -> bool,
 ) -> Result<Begun<B>, NotBegun> {
     let value = start_value(clock);
     let started = backend
-        .start(size, &|words| init(words, size, value))
+        .start(size, &|words| init(words, size, value), still)
         .map_err(|_| NotBegun)?;
     let Started {
         region,
@@ -828,7 +831,20 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ReaderThread<B, L> {
     /// closing seen at either look lets the guard end it.
     fn start_next(&mut self, reservation: Reservation, device: &DeviceId) -> bool {
         let size = self.asking.0;
-        let Ok(begun) = begin_child(&*self.backend, &self.clock, reservation, self.id, size) else {
+        // An end or a quit during the start is felt through this question
+        // (ADR-0032; issue #1135); a no is a failed start, which the
+        // closing camera's policy ignores.
+        let shared = &self.shared;
+        let still = || !shared.lock().closing;
+        let begun = begin_child(
+            &*self.backend,
+            &self.clock,
+            reservation,
+            self.id,
+            size,
+            &still,
+        );
+        let Ok(begun) = begun else {
             self.answer(Answer::StartFailed);
             return false;
         };

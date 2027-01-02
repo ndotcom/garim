@@ -1112,31 +1112,52 @@ fn a_poisoned_lock_does_not_stop_an_end() {
     rig.backend.join_children();
 }
 
-/// The end comes while a reopen's `start` is blocked: `Ending`, then
-/// `NotEnded` at the bound while it is still blocked; once it returns the
-/// new child is terminated before it is ever asked to open, and only then
-/// is it `Ended`.
-#[test]
-fn an_end_during_a_reopen_leaves_no_child() {
+/// Waits, by the counted spin, until the camera's reader thread has
+/// returned.
+fn spin_finished(shared: &Shared<FakeBackend>) {
+    let (finished, _) = &shared.finished;
+    spin_until("the reader thread to finish", || {
+        *finished.lock().unwrap_or_else(PoisonError::into_inner)
+    });
+}
+
+/// An end while a reopen's `start` waits: the start asks the reader's
+/// question (is the camera still open?) at its next look, the closing
+/// camera says no, and the start returns with no child, so the reader
+/// thread finishes and the end is `Ended` within its bound (ADR-0032;
+/// issue #1135). The poke is the fake's look. `Terminated` is the first
+/// child's: the reopen's step b gave it up by terminating it before the
+/// start.
+fn an_end_during_a_reopens_start(haste: Haste, bound: Duration) {
     let rig = Rig::new();
     let (camera, _receivers) = rig.open();
+    let shared = Arc::clone(&camera.shared);
     rig.backend.hold_starts();
     rig.reopener(&camera).ask.as_ref()(ReopenCause::User);
     rig.backend.wait_starts(2);
     let start = Instant::now();
-    let mut ending = Box::new(camera).end(Haste::Ordinary, start);
-    assert_eq!(ending.state(start), EndState::Ending);
-    assert_eq!(ending.state(start + END_FINAL_BOUND), EndState::NotEnded);
+    let mut ending = Box::new(camera).end(haste, start);
+    rig.backend.poke_starts();
+    spin_finished(&shared);
+    let just_before = start + bound - Duration::from_nanos(1);
+    assert_eq!(
+        settled(&mut *ending, just_before),
+        EndState::Ended(How::Terminated)
+    );
+    assert!(rig.capture.left_behind(start).is_none());
+    assert_eq!(rig.backend.children().len(), 1);
     rig.backend.open_starts();
-    let late = start + END_FINAL_BOUND;
-    assert!(matches!(
-        settled_ended(&mut *ending, late),
-        EndState::Ended(_)
-    ));
-    let second = rig.backend.child(1);
-    assert!(second.process.has_exited());
-    assert_eq!(second.system.opens(), 0);
     rig.backend.join_children();
+}
+
+#[test]
+fn an_end_during_a_reopen_leaves_no_child() {
+    an_end_during_a_reopens_start(Haste::Ordinary, END_FINAL_BOUND);
+}
+
+#[test]
+fn a_quit_during_a_reopens_start_is_ended_within_its_bound() {
+    an_end_during_a_reopens_start(Haste::Leaving, LEAVING_FINAL_BOUND);
 }
 
 /// Polls past `NotEnded` until `Ended`.
@@ -1198,6 +1219,12 @@ fn an_end_at_each_step_of_a_reopen_starts_nothing_after() {
             .sum();
         let expected = if step == 'g' { 2 } else { 1 };
         assert_eq!(opened, expected, "step {step}");
+        if step == 'f' {
+            // Nobody poked the held start, so it never asked: it went on
+            // once opened and made its child, which the record's look at
+            // `closing` ended (the path of step f, not the start's question).
+            assert_eq!(rig.backend.children().len(), 2, "step {step}");
+        }
         assert!(shared.lock().closing, "step {step}");
         wait_finished(&shared);
         rig.backend.join_children();
@@ -2688,6 +2715,81 @@ fn an_open_given_up_after_its_reservation_starts_no_child() {
     // The reservation was given back: the next open starts.
     let (camera, _receivers) = rig.open();
     rig.finish(camera);
+}
+
+/// The open's question is asked inside the backend's start too (ADR-0032;
+/// issue #1135): a no there gives the open up with `Other`, as `open_while`
+/// says, not `ProcessNotStarted`. The no is said only once the start was
+/// entered, so it is the start's ask that hears it, not the one before.
+/// The return is taken by the counted spin; on a spin that runs out the
+/// starts are opened so that the scope can join.
+#[test]
+fn an_open_given_up_during_its_start_is_other() {
+    let rig = Rig::new();
+    rig.backend.hold_starts();
+    let question = Question::yes_for(u64::MAX);
+    let (rig, question) = (&rig, &question);
+    let error = thread::scope(|scope| {
+        let (sent, returned) = std::sync::mpsc::channel();
+        let opening = scope.spawn(move || {
+            let _ = sent.send(rig.open_while(question).map(|_| ()));
+        });
+        rig.backend.wait_starts(1);
+        question.say_no();
+        rig.backend.poke_starts();
+        let mut result = None;
+        let spun = catch_unwind(AssertUnwindSafe(|| {
+            spin_until("the open to return at the start's ask", || {
+                result = returned.try_recv().ok();
+                result.is_some()
+            });
+        }));
+        if spun.is_err() {
+            rig.backend.open_starts();
+            rig.clock.advance(READY);
+            let _ = opening.join();
+            panic!("the open did not return at the start's ask");
+        }
+        opening.join().unwrap();
+        result.unwrap().unwrap_err()
+    });
+    assert_eq!(kind(error), CaptureErrorKind::Other);
+    assert!(rig.backend.children().is_empty());
+    // The gate was given back: the next open starts.
+    rig.backend.open_starts();
+    let (camera, _receivers) = rig.open();
+    rig.finish(camera);
+}
+
+/// The fake's own row: a poke makes a held start ask, and a yes keeps it
+/// held (it asks again at the next poke and makes no child), so only a no
+/// or `open_starts` ends the hold.
+#[test]
+fn a_held_start_that_is_not_asked_to_stop_stays_held() {
+    let rig = Rig::new();
+    rig.backend.hold_starts();
+    let question = Question::yes_for(u64::MAX);
+    thread::scope(|scope| {
+        let opening = scope.spawn(|| rig.open_while(&question));
+        rig.backend.wait_starts(1);
+        let before = question.asks();
+        // Opened whatever the looks found, so that the scope can join.
+        let looked = catch_unwind(AssertUnwindSafe(|| {
+            for poke in 1..=2 {
+                rig.backend.poke_starts();
+                spin_until("the held start to ask", || question.asks() >= before + poke);
+            }
+            assert_eq!(question.asks(), before + 2);
+            assert!(rig.backend.children().is_empty());
+            assert_eq!(rig.backend.starts(), 1);
+        }));
+        rig.backend.open_starts();
+        if let Err(panic) = looked {
+            std::panic::resume_unwind(panic);
+        }
+        let (camera, _receivers) = opening.join().unwrap().unwrap();
+        rig.finish(camera);
+    });
 }
 
 #[test]

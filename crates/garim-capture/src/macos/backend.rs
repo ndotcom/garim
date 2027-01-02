@@ -258,6 +258,8 @@ impl Backend for MacBackend {
         &self,
         size: FrameSize,
         init: &dyn Fn(&[AtomicU64]),
+        // Asked by the meeting in the next commit.
+        _still: &dyn Fn() -> bool,
     ) -> Result<Started<Self>, StartError> {
         let exe = (self.exe)().ok_or(StartError)?;
         let (region, entry) = MacBackend::region(size, init)?;

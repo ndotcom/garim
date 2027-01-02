@@ -930,7 +930,7 @@ fn start_and_hold(backend: &MacBackend, ask: bool, out: &mut dyn Write) -> Resul
     const START_VALUE: u64 = 1;
     let size = frame_size()?;
     let mut started = backend
-        .start(size, &|words| init(words, size, START_VALUE))
+        .start(size, &|words| init(words, size, START_VALUE), &|| true)
         .map_err(|_| Failed)?;
     if ask {
         let asking = (size, NonZeroU32::MIN);

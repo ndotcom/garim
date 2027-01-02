@@ -116,7 +116,8 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> Capture for ProcessCapture<
 
     /// As `open`, asking `wanted` before anything, after the gate's
     /// reservation and before the child is started, and at every look
-    /// while it waits for the child's `Opened` (every [`TURN`] at most);
+    /// while it waits for the child's `Opened` (every [`TURN`] at most),
+    /// and at every look of the backend's own start, where it has one;
     /// never after `Opened`. A no gives the open up with `Other`; a child
     /// already started is terminated and not waited for: its end is
     /// [`Capture::left_behind`]'s. The gate's own wait for a terminated
@@ -265,8 +266,23 @@ impl<B: Backend, L: Capture + Send + Sync + 'static> ProcessCapture<B, L> {
         if !still() {
             return Err(capture_error(CaptureErrorKind::Other));
         }
-        let begun = begin_child(&*self.backend, &self.clock, reservation, id, asking.0)
-            .map_err(|_| not_started())?;
+        // A no inside the start is the caller's own, so `Other`; a start
+        // that failed by itself is `ProcessNotStarted` (ADR-0032).
+        let begun = begin_child(
+            &*self.backend,
+            &self.clock,
+            reservation,
+            id,
+            asking.0,
+            &still,
+        )
+        .map_err(|_| {
+            if gave_up.get() {
+                capture_error(CaptureErrorKind::Other)
+            } else {
+                not_started()
+            }
+        })?;
         let Begun {
             mut live,
             mut sender,

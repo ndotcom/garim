@@ -146,7 +146,10 @@ fn the_products_backend_reads_the_executable_at_every_start() {
         // Asked at every start. Where this binary can make its own
         // identity and the endpoint, the start goes on to the spawn, which
         // fails: no file, no child.
-        assert!(matches!(backend.start(size(), &|_| {}), Err(StartError)));
+        assert!(matches!(
+            backend.start(size(), &|_| {}, &|| true),
+            Err(StartError)
+        ));
     }
     assert_eq!(asked.load(Ordering::SeqCst), 2);
 }
@@ -156,9 +159,13 @@ fn a_start_whose_executable_cannot_be_read_is_not_started() {
     let (source, asked) = counting(None);
     let backend = backend_over(source);
     let initialised = AtomicU64::new(0);
-    let result = backend.start(size(), &|_| {
-        initialised.fetch_add(1, Ordering::SeqCst);
-    });
+    let result = backend.start(
+        size(),
+        &|_| {
+            initialised.fetch_add(1, Ordering::SeqCst);
+        },
+        &|| true,
+    );
     assert!(matches!(result, Err(StartError)));
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     // No region was made: its header is written before anything else.

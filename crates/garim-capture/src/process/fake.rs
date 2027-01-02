@@ -1019,8 +1019,18 @@ impl FakeChild {
 /// reopen's reservation and its child's recording.
 #[derive(Default)]
 struct StartGate {
-    state: Mutex<(bool, u64)>,
+    state: Mutex<GateState>,
     changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// Starts block while it is set.
+    held: bool,
+    /// Calls of `start`, the blocked ones included.
+    entered: u64,
+    /// Pokes so far: each makes a held start ask its question once.
+    pokes: u64,
 }
 
 /// A backend whose children are threads running the child's own loop
@@ -1147,17 +1157,25 @@ impl FakeBackend {
 
     /// Calls of `start` so far, the blocked ones included.
     pub(crate) fn starts(&self) -> u64 {
-        lock(&self.0.gate.state).1
+        lock(&self.0.gate.state).entered
     }
 
-    /// From now on `start` blocks until [`FakeBackend::open_starts`].
+    /// From now on `start` blocks until [`FakeBackend::open_starts`], or
+    /// a poke while its `still` says no.
     pub(crate) fn hold_starts(&self) {
-        lock(&self.0.gate.state).0 = true;
+        lock(&self.0.gate.state).held = true;
     }
 
     /// Lets blocked and later starts go on.
     pub(crate) fn open_starts(&self) {
-        lock(&self.0.gate.state).0 = false;
+        lock(&self.0.gate.state).held = false;
+        self.0.gate.changed.notify_all();
+    }
+
+    /// A look of every held start: each asks its `still` once; a no ends
+    /// that start with an error, a yes keeps it held. The hold is kept.
+    pub(crate) fn poke_starts(&self) {
+        lock(&self.0.gate.state).pokes += 1;
         self.0.gate.changed.notify_all();
     }
 
@@ -1168,7 +1186,7 @@ impl FakeBackend {
             .0
             .gate
             .changed
-            .wait_while(gate, |(_, entered)| *entered < count)
+            .wait_while(gate, |state| state.entered < count)
             .unwrap_or_else(PoisonError::into_inner);
     }
 
@@ -1181,16 +1199,32 @@ impl FakeBackend {
         }
     }
 
-    fn enter_start(&self) {
+    /// Counts the start and waits while starts are held; false when a
+    /// poke's ask of `still` said no. A held start asks only when poked,
+    /// so one nobody pokes goes on only at `open_starts`, as a start with
+    /// no question would. `still` is asked with the gate's mutex released;
+    /// a poke during the ask is not lost (`pokes` moved past `seen`).
+    fn enter_start(&self, still: &dyn Fn() -> bool) -> bool {
         let gate = &self.0.gate;
         let mut state = lock(&gate.state);
-        state.1 += 1;
+        state.entered += 1;
         gate.changed.notify_all();
-        drop(
-            gate.changed
-                .wait_while(state, |(held, _)| *held)
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let mut seen = state.pokes;
+        loop {
+            state = gate
+                .changed
+                .wait_while(state, |s| s.held && s.pokes == seen)
+                .unwrap_or_else(PoisonError::into_inner);
+            if !state.held {
+                return true;
+            }
+            seen = state.pokes;
+            drop(state);
+            if !still() {
+                return false;
+            }
+            state = lock(&gate.state);
+        }
     }
 
     fn spawn_child(&self, script: &Script, region: &Arc<FakeRegion>) -> Started<FakeBackend> {
@@ -1291,8 +1325,13 @@ impl Backend for FakeBackend {
         &self,
         size: FrameSize,
         init: &dyn Fn(&[AtomicU64]),
+        still: &dyn Fn() -> bool,
     ) -> Result<Started<FakeBackend>, StartError> {
-        self.enter_start();
+        // Before the script is popped: a start given up makes no child
+        // and spends no script.
+        if !self.enter_start(still) {
+            return Err(StartError);
+        }
         let script = lock(&self.0.scripts).pop_front().unwrap_or(Script::Opens);
         if matches!(script, Script::FailsStart) {
             return Err(StartError);

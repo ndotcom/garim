@@ -68,10 +68,14 @@ fn the_policy_opens_the_device_asked_for() {
 fn the_start_initialises_the_ring_and_puts_the_child_in_our_job() {
     let initialised = AtomicU64::new(0);
     let started = WindowsBackend::new()
-        .start(size(), &|words| {
-            initialised.store(words.len() as u64, Ordering::SeqCst);
-            words[0].store(0xA5, Ordering::SeqCst);
-        })
+        .start(
+            size(),
+            &|words| {
+                initialised.store(words.len() as u64, Ordering::SeqCst);
+                words[0].store(0xA5, Ordering::SeqCst);
+            },
+            &|| true,
+        )
         .unwrap();
     assert_eq!(
         initialised.load(Ordering::SeqCst),
@@ -87,7 +91,9 @@ fn the_start_initialises_the_ring_and_puts_the_child_in_our_job() {
 
 #[test]
 fn no_handle_is_inheritable() {
-    let started = WindowsBackend::new().start(size(), &|_| {}).unwrap();
+    let started = WindowsBackend::new()
+        .start(size(), &|_| {}, &|| true)
+        .unwrap();
     let job = job(&Hooks::NONE).unwrap();
     let mut handles = vec![
         &*job,
@@ -114,7 +120,10 @@ fn a_child_found_outside_the_job_is_a_start_error() {
         ..Hooks::NONE
     };
     let backend = WindowsBackend::with(Vec::new(), hooks);
-    assert!(matches!(backend.start(size(), &|_| {}), Err(StartError)));
+    assert!(matches!(
+        backend.start(size(), &|_| {}, &|| true),
+        Err(StartError)
+    ));
 }
 
 #[test]
@@ -122,9 +131,13 @@ fn a_size_no_ring_holds_is_a_start_error() {
     // A row of 4 * 3 bytes is not a multiple of eight.
     let odd = FrameSize::new(3, 2).unwrap();
     let called = AtomicU64::new(0);
-    let result = WindowsBackend::new().start(odd, &|_| {
-        called.fetch_add(1, Ordering::SeqCst);
-    });
+    let result = WindowsBackend::new().start(
+        odd,
+        &|_| {
+            called.fetch_add(1, Ordering::SeqCst);
+        },
+        &|| true,
+    );
     assert!(matches!(result, Err(StartError)));
     assert_eq!(called.load(Ordering::SeqCst), 0);
 }
