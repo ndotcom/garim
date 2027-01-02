@@ -1967,12 +1967,13 @@ mod tests {
     /// translator gave it, with its draft mark on the line directly above.
     /// It is held to the letter because Setup's box shows twenty lines and
     /// this page fills them: a longer sentence here puts the privacy
-    /// statement's address under the box's edge. It still says that
-    /// automatic updates start switched on, which ADR-0027 asks of the page.
-    /// What this test cannot see: the line count itself, where the address
-    /// falls, and the page's other four paragraphs (a longer one of those
-    /// tips the page as well); all of that is held only by a count in Setup
-    /// itself. Read by lines from text with either line ending.
+    /// statement's address under the box's edge. It says that automatic
+    /// updates start switched on, which ADR-0027 asks of the page. What this
+    /// test cannot see: the line count itself, where the address falls, and
+    /// the page's other four paragraphs (a longer one of those tips the page
+    /// as well); no test counts lines: all of that is seen only by counting
+    /// the lines of Setup's page by hand, at 100 % and 150 % scaling. Read by
+    /// lines from text with either line ending.
     #[test]
     fn the_russian_setup_page_update_paragraph_is_the_draft_given() {
         const ID: &str = "installer-does-update";
