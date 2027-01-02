@@ -1,4 +1,133 @@
-# 가림 (Garim)
+<div align="center">
+
+<img src="assets/icon/garim-256.png" width="128" alt="Garim">
+
+# Garim
+
+A free webcam filter for macOS and Windows that covers faces with a mask, a
+mosaic or an emoji, and can replace the background. Meeting apps and
+browsers see its output as a camera named **Garim Camera**.
+
+Garim covers faces for appearance. It is not an anonymity tool.
+
+English | [한국어](README.ko.md)
+
+[![Latest release](https://img.shields.io/github/v/release/ndotcom/garim)](https://github.com/ndotcom/garim/releases/latest)
+[![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)](LICENSE)
+[![Platforms: macOS, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows-lightgrey)](#download)
+
+<a href="https://github.com/ndotcom/garim/releases/latest"><img src="docs/images/main-mask-en.png" width="420" alt="Garim's window showing a person on a video call whose nose and mouth are covered by a drawn mask"></a>
+
+</div>
+
+## Download
+
+| System | File | Where |
+| --- | --- | --- |
+| macOS 14 or later, Apple silicon | `Garim-<version>-macos-arm64.dmg` | [Latest release](https://github.com/ndotcom/garim/releases/latest) |
+| Windows 10 (21H2) or later, x64 | `garim-<version>-windows-x64-setup.exe` | [Latest release](https://github.com/ndotcom/garim/releases/latest) |
+
+Each file has a `.sha256` checksum file beside it. Linux is not released.
+<!-- pending: 0.1.0 published -->
+
+<details>
+<summary>Install on macOS</summary>
+
+1. Download `Garim-0.1.0-macos-arm64.dmg` and its checksum file
+   `Garim-0.1.0-macos-arm64.dmg.sha256` from the
+   [releases page](https://github.com/ndotcom/garim/releases); in their folder
+   `shasum -a 256 -c Garim-0.1.0-macos-arm64.dmg.sha256` prints `OK`.
+   <!-- pending: 0.1.0 published -->
+2. Open the disk image and drag Garim into Applications, with the Finder.
+   Garim Camera can only be installed from `/Applications`, and a Garim that
+   runs from anywhere else (the disk image, Downloads, a copy made another
+   way) cannot update itself; it says so in its window.
+3. Open Garim. It lives in the menu bar and has no Dock icon. The setup guide
+   first asks you to turn on Garim Camera in System Settings (General > Login
+   Items & Extensions > Camera Extensions on macOS 15 and later; Privacy &
+   Security > Security on macOS 14). A "blocked" alert at this step is
+   expected. Then it asks for camera access.
+4. In your meeting app or browser, choose **Garim Camera** as the camera.
+
+</details>
+
+The Windows Setup is not signed in this release.
+
+<details>
+<summary>Install on Windows (an unsigned Setup takes four deliberate steps)</summary>
+
+1. Download `garim-0.1.0-windows-x64-setup.exe` and its checksum file
+   `garim-0.1.0-windows-x64-setup.exe.sha256` from the
+   [releases page](https://github.com/ndotcom/garim/releases). In PowerShell,
+   `Get-FileHash garim-0.1.0-windows-x64-setup.exe` prints the SHA-256 the
+   checksum file holds (upper or lower case makes no difference).
+   <!-- pending: 0.1.0 published -->
+2. Run Setup. It is **not signed** in this release. Where Smart App Control
+   is on, Windows blocks an unsigned program it does not know, and Garim
+   cannot be installed. Elsewhere it takes four deliberate steps, as seen
+   with an earlier rehearsal's Setup in Microsoft Edge on Windows 11: in
+   Edge's download list, the "…" menu and **Keep**, then the arrow beside
+   Delete and **Keep anyway**; when the file is opened, "Windows protected
+   your PC": **More info**, then **Run anyway**; then **Yes** to Windows'
+   question about an unknown publisher.
+   <!-- pending: restated for the published 0.1.0 file; Smart App Control's block not seen -->
+   Setup asks for administrator rights, installs Garim for the whole computer
+   in `C:\Program Files\Garim`, and registers Garim Camera. If the Microsoft
+   Visual C++ runtime is missing or too old, Setup offers to download it from
+   Microsoft and install it; nothing is downloaded until you press the
+   button.
+3. Open Garim from the Start menu. If camera access for desktop apps is off
+   in Windows Settings, Garim's window says "Camera access is off" with
+   **Open camera settings**; the picture comes by itself when you return
+   to Garim after switching it on.
+4. In your meeting app or browser, choose **Garim Camera** as the camera.
+
+</details>
+
+## What it does
+
+<img src="docs/images/main-mask-en.png" width="270" alt="Garim's window: the Mask style">
+<img src="docs/images/main-mosaic-en.png" width="270" alt="Garim's window: the Mosaic style">
+<img src="docs/images/main-emoji-en.png" width="270" alt="Garim's window: the Emoji style">
+
+**Cover styles.** **Mask**: a 3D mask drawn over the lower half of your
+face, in one of two shapes (**First**, **Second**) and six colours.
+**Mosaic**: the face pixelated; fine, medium or coarse. **Emoji**: the face
+covered by one of six emoji, or by **My picture**, a PNG or JPEG you choose.
+
+<img src="docs/images/main-background-en.png" width="420" alt="Garim's window with the background behind the person replaced by a picture">
+
+**Background**: as is, blurred, or replaced by a picture (24 come with
+Garim).
+
+<img src="assets/not-running/not-running.png" width="360" alt="Garim's icon and a crossed-out camera, the picture an app sees while Garim is not running">
+
+Start-up, a camera change and any error send a plain grey picture, never the
+raw camera picture. While Garim is not running, an app reading Garim
+Camera sees a plain grey picture for up to ten seconds and then a picture
+without words: Garim's icon and a crossed-out camera. On macOS an app that
+opens Garim Camera starts Garim when it is not running, once you have opened
+Garim's window yourself with Garim Camera switched on.
+
+Settings has what happens when no face is found, the cover size (roomy,
+snug, very roomy), the camera, the language and automatic updates. When no
+face is found:
+
+- **Blur the whole picture** (the default).
+- **Turn the video off**: a black picture.
+- **Freeze on the last scene** in which faces were covered, for at most a
+  minute; then the video is off.
+- **Show as is**. Garim asks before switching to it, and its window says so
+  while it happens.
+
+**Languages.** Garim's window follows your system language, and Settings
+can fix another. English and Korean are written by the maintainer. The
+other ten (German, French, Spanish, Brazilian Portuguese, Polish, Turkish,
+Indonesian, Russian, Ukrainian and Japanese) are machine-made translations
+that no native speaker has read: corrections are welcome as
+[issues](https://github.com/ndotcom/garim/issues) or pull requests. The
+Windows Setup speaks the same languages except Indonesian, where it uses
+English.
 
 ## 가림을 만든 이야기
 
@@ -16,38 +145,64 @@ I kept wondering what I could do to help. Since writing code is pretty much the 
 
 Knowing there are probably others dealing with the same problem, I decided to make it free for everyone. Instead of paying a fee, if this tool helps you out even a little, please take a moment to wish us luck. Enjoy!
 
-**Status: in development; no release yet.** Garim builds and runs from source on macOS (Apple silicon), and signed test builds have been rehearsed there. The first release, 0.1.0, is for macOS. Windows follows it: its code and checks are in this repository. Linux work is paused; its code stays and keeps building.
+## What Garim does not do
 
-## What it does today
+- **No face recognition.** Garim finds where faces are. It never works out
+  who someone is, and it has no "only my face" mode.
+- **No network**, except checking for and downloading updates
+  ([Updates](docs/updates.md)). There is no telemetry.
+- **No camera picture is recorded, saved or sent.** What Garim writes
+  besides its settings and the updates it downloads is listed in
+  [Privacy](docs/privacy.md).
+- **It is not an anonymity tool.** Garim covers faces for how you look in a
+  call; under Mask the eyes stay visible, and your voice and name are
+  untouched.
 
-- Finds the faces in the camera picture and covers each of them (with two exceptions), in one of three styles: a health mask (the eyes stay visible), a mosaic, or an emoji. With the health mask, faces are blurred until Garim places its first mask; after that a face it cannot mask (a third person, someone who has just come into the picture, a face turned far aside) shows without one, and nothing is blurred in its place. Faces in view when Garim starts are covered at once, and so is any face that appears before Garim has seen one steadily, also after the camera has stalled for a moment. A face that appears later, such as someone sitting down beside you, is covered once Garim has seen it steadily for about a third of a second; until then it may show, and a face Garim sees only now and then may not be covered at all (under the health mask a frame that shows it may stand for up to 11 seconds). This keeps covers off hands and things that look like a face for a moment. There is no "only my face" mode.
-- Keeps the cover on when a face is partly hidden, turned away or briefly lost (with the health mask, after its first mask, a face whose mask cannot be placed may be shown on a stopped picture for up to 11 seconds, or 1 second when other faces are masked, and then shows unless its mask fits again; a face that comes back after more than half a second out of view shows until its mask is placed). When a person is there but no face can be found (or only a face Garim has not yet seen steadily), the user's setting decides what is sent: a strong blur (the default), a black frame, the last covered frame held still, or the picture as is. An error never shows the uncovered picture.
-- Publishes the result as a virtual camera, Garim Camera, that Zoom, Meet, Teams and browsers can select.
-- Sits in the menu bar, works only while an app reads the camera or its own window is open, and sleeps afterwards.
-- No face recognition, no telemetry, nothing stored: it finds where a face is, never whose it is, and frames never leave the machine.
+## Good to know
 
-Garim covers faces for how its user looks in front of others. It is not an anonymity tool.
+- The eyes are not covered by the mask.
+- After the start, Garim covers a face once it has found it steadily (about
+  a third of a second), so a face that appears later may not be covered for
+  a moment.
+- Under Mask, after the first mask, Garim draws no blur box: a face that has
+  no mask at that moment is sent as the camera sees it.
+- Garim updates itself, and this is on by default.
+- The Windows Setup is not signed in this release.
+- The project has not run Garim on an x64 PC or on Windows 10.
+  <!-- pending: restated when an x64 PC has run the released files -->
 
-## Being built for 0.1.0
+More: [All known limits](docs/known-limits.md) ·
+[How covering works](docs/how-covering-works.md) ·
+[Windows: what to know](docs/windows.md) · [Updates](docs/updates.md)
 
-- A background effect: blur, or a picture behind the person.
-- A second mask shape.
-- Updates on macOS: Garim checks GitHub Releases, verifies the signed release data and the new app's code signature, and installs by itself. This is the only time it uses the network, and it can be switched off.
+## Build from source
 
-## How it is made
+Garim is a Rust workspace (stable toolchain, edition 2024):
 
-A Rust host (capture, detection with ONNX Runtime through `ort`, tracking, the cover policy, rendering, the menu-bar app) with native virtual-camera drivers: a Swift Core Media I/O camera extension on macOS and a C++ DirectShow filter on Windows.
+```sh
+cargo build --workspace
+cargo nextest run --workspace --all-features   # or: cargo test --workspace
+cargo lint                                      # clippy, all targets, -D warnings
+```
 
-| Path | What it is |
-| --- | --- |
-| `crates/` | The Rust workspace |
-| `platform/` | The macOS camera extension and release scripts, the Windows filter and installer, the Linux helper |
-| `models/` | Bundled model files, each with its licence and model card |
-| `docs/adr/` | Architecture Decision Records |
-| `docs/roadmap.md` | What was done and what is next |
-| `reports/`, `research_notes/` | The research behind the decisions |
-| `CLAUDE.md`, `.claude/` | Instructions and rules for the coding agents that build Garim |
+The macOS app bundle and the Garim Camera extension are built, signed and
+installed as `platform/macos/README.md` describes; the extension only runs
+from a signed app in `/Applications`. The Windows filter and Setup are built
+as `platform/windows/installer/README.md` describes.
 
-## License
+## Reporting a problem
 
-GPL-3.0-or-later. See `LICENSE`. Bundled model weights carry their own licenses under `models/`; copied third-party code is listed in `THIRD_PARTY.md`.
+Open an issue at <https://github.com/ndotcom/garim/issues>. Please do not
+attach pictures or recordings of real people; the repository is public.
+
+## Licence and notices
+
+Garim is licensed under GPL-3.0-or-later (`LICENSE`). Copied or ported code
+and assets are listed in `THIRD_PARTY.md`; the bundled models and their
+licences are in `models/` and `models/MANIFEST.toml`. Garim shows these
+licences under Settings > Open-source licences. The pictures under
+`docs/images/` are made from a stock photograph and are not under
+GPL-3.0-or-later; their terms are in
+[`docs/images/SOURCES.md`](docs/images/SOURCES.md).
+
+가림 (Garim) is Korean for "covering".
