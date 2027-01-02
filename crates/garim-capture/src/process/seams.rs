@@ -154,11 +154,23 @@ pub trait Backend: Send + Sync + 'static {
     /// Starts one child. The backend makes a fresh zero-filled region for
     /// `size` and calls `init` on its words BEFORE the child can run (the
     /// host writes the ring's header through it). Returns within a bound
-    /// the backend states. An error is `ProcessNotStarted`.
+    /// the backend states.
+    ///
+    /// `still` is the caller's question: is this start still wanted (the
+    /// open not given up, the camera not closing; ADR-0032, issue #1135).
+    /// A backend whose start waits for something it can leave asks it at
+    /// each look of that wait (on the calling thread only, holding no lock
+    /// of its own) and on a no returns an error as soon as it can leave
+    /// the wait; a child it had made is terminated, not waited for, and was
+    /// never handed out. A backend whose start waits on nothing need not
+    /// ask. An error is `ProcessNotStarted` unless the caller knows its own
+    /// question said no. The gate is marked as starting for as long as this
+    /// runs: an end or a quit of the camera is felt only through `still`.
     fn start(
         &self,
         size: FrameSize,
         init: &dyn Fn(&[AtomicU64]),
+        still: &dyn Fn() -> bool,
     ) -> Result<Started<Self>, StartError>;
 
     /// The reopen policy for one camera, made by the host's `open` with

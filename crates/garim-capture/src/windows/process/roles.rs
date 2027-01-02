@@ -383,7 +383,7 @@ pub fn child_torn(args: &[String], _out: &mut dyn Write) -> ExitCode {
 
 fn started(backend: &WindowsBackend, size: FrameSize) -> Result<Started<WindowsBackend>, Failed> {
     backend
-        .start(size, &|words| init(words, size, START))
+        .start(size, &|words| init(words, size, START), &|| true)
         .map_err(|_| Failed)
 }
 

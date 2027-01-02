@@ -9,7 +9,8 @@
 //! spent count or a zero-wait poll of an empty queue.
 
 use std::ffi::CStr;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -325,7 +326,7 @@ fn host_and_child_threads_meet_and_share_memory() {
     let memory = MemoryEntry::new(SMALL).unwrap();
     let joining = child(endpoint.name(), &value);
     endpoint
-        .admit(&own(), &value, &memory, patience(1))
+        .admit(&own(), &value, &memory, patience(1), &|| true)
         .unwrap();
     let theirs = joining.join().unwrap().unwrap();
     assert_eq!(theirs.len(), memory.len());
@@ -340,7 +341,7 @@ fn a_request_without_the_spawn_value_is_never_answered() {
     let endpoint = Endpoint::open().unwrap();
     let memory = MemoryEntry::new(SMALL).unwrap();
     let joining = child(endpoint.name(), &fresh_value());
-    let host = endpoint.admit(&own(), &fresh_value(), &memory, patience(1));
+    let host = endpoint.admit(&own(), &fresh_value(), &memory, patience(1), &|| true);
     assert_eq!(host.err(), Some(RendezvousError::NobodyCame));
     // The kernel's send-once notice, not an answer, ended the child's wait.
     assert_eq!(
@@ -363,7 +364,7 @@ fn an_oversized_message_is_dropped_and_the_wait_goes_on() {
     let memory = MemoryEntry::new(SMALL).unwrap();
     let joining = child(endpoint.name(), &value);
     endpoint
-        .admit(&own(), &value, &memory, patience(2))
+        .admit(&own(), &value, &memory, patience(2), &|| true)
         .unwrap();
     assert!(joining.join().unwrap().is_ok());
 }
@@ -387,7 +388,7 @@ fn a_message_of_another_id_or_size_is_dropped_and_the_wait_goes_on() {
     let memory = MemoryEntry::new(SMALL).unwrap();
     let joining = child(endpoint.name(), &value);
     endpoint
-        .admit(&own(), &value, &memory, patience(3))
+        .admit(&own(), &value, &memory, patience(3), &|| true)
         .unwrap();
     assert!(joining.join().unwrap().is_ok());
     // Neither stranger was answered: each got only the kernel's notice.
@@ -420,7 +421,7 @@ fn a_message_carrying_a_port_where_none_belongs_is_destroyed() {
     });
     assert_eq!(sent, 0);
     let memory = MemoryEntry::new(SMALL).unwrap();
-    let host = endpoint.admit(&own(), &value, &memory, patience(1));
+    let host = endpoint.admit(&own(), &value, &memory, patience(1), &|| true);
     assert_eq!(host.err(), Some(RendezvousError::NobodyCame));
     assert_eq!(mach::receive(&watch, LONG).unwrap().id, NOTIFY_NO_SENDERS);
     assert_eq!(
@@ -437,7 +438,7 @@ fn a_second_request_is_not_accepted() {
     let memory = MemoryEntry::new(SMALL).unwrap();
     let joining = child(&name, &value);
     endpoint
-        .admit(&own(), &value, &memory, patience(1))
+        .admit(&own(), &value, &memory, patience(1), &|| true)
         .unwrap();
     assert!(joining.join().unwrap().is_ok());
     // Whichever the system does, no second request is taken: the name no
@@ -492,16 +493,69 @@ fn the_child_refuses_an_answer_with_no_port_or_a_bad_length() {
     assert_eq!(other_id.err(), Some(RendezvousError::Unexpected));
 }
 
+/// A question that answers `answers` in turn, then no, and counts its asks.
+fn question(answers: &[bool]) -> (impl Fn() -> bool, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let answers = answers.to_vec();
+    let ask = move || {
+        let n = counted.fetch_add(1, Ordering::SeqCst);
+        answers.get(n).copied().unwrap_or(false)
+    };
+    (ask, asked)
+}
+
+/// Zero-wait receives: each look is a poll of an empty queue.
+fn polls(messages: u32) -> Patience {
+    Patience {
+        each: Duration::ZERO,
+        messages,
+    }
+}
+
 #[test]
-fn nobody_came_after_the_patience_is_spent() {
+fn a_meeting_nobody_comes_to_spends_its_whole_patience() {
     let endpoint = Endpoint::open().unwrap();
     let memory = MemoryEntry::new(SMALL).unwrap();
-    let polls = Patience {
-        each: Duration::ZERO,
-        messages: 3,
-    };
-    let host = endpoint.admit(&own(), &fresh_value(), &memory, polls);
+    let (ask, asked) = question(&[true; 3]);
+    let host = endpoint.admit(&own(), &fresh_value(), &memory, polls(3), &ask);
     assert_eq!(host.err(), Some(RendezvousError::NobodyCame));
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
+/// THE request is queued before the meeting begins, and the question says
+/// no at its first ask: asked before the first receive, it ends the
+/// meeting with the request never taken. The request dies queued with the
+/// endpoint, so its reply port gets only the kernel's send-once notice. A
+/// meeting that asked only after a receive would take and answer it.
+#[test]
+fn a_queued_request_is_not_admitted_after_a_no() {
+    let endpoint = Endpoint::open().unwrap();
+    let to = send_right_to(&endpoint);
+    let value = fresh_value();
+    let reply_on = mach::reply_port().unwrap();
+    mach::send(&to, REQUEST_ID, value.bytes(), Some(&reply_on), LONG).unwrap();
+    let memory = MemoryEntry::new(SMALL).unwrap();
+    let (ask, asked) = question(&[]);
+    let host = endpoint.admit(&own(), &value, &memory, polls(100), &ask);
+    assert_eq!(host.err(), Some(RendezvousError::GivenUp));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mach::receive(&reply_on, LONG).unwrap().id,
+        mach::NOTIFY_SEND_ONCE
+    );
+}
+
+/// Yes three times, then no: the fourth ask, before the fourth receive,
+/// ends the meeting, with most of the patience left.
+#[test]
+fn a_meeting_asks_before_every_receive_and_ends_at_a_no() {
+    let endpoint = Endpoint::open().unwrap();
+    let memory = MemoryEntry::new(SMALL).unwrap();
+    let (ask, asked) = question(&[true; 3]);
+    let host = endpoint.admit(&own(), &fresh_value(), &memory, polls(100), &ask);
+    assert_eq!(host.err(), Some(RendezvousError::GivenUp));
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
 }
 
 #[test]
@@ -589,7 +643,7 @@ fn strangers_spend_the_patience() {
     let reply_on = mach::reply_port().unwrap();
     mach::send(&to, REQUEST_ID, value.bytes(), Some(&reply_on), LONG).unwrap();
     let memory = MemoryEntry::new(SMALL).unwrap();
-    let host = endpoint.admit(&own(), &value, &memory, patience(2));
+    let host = endpoint.admit(&own(), &value, &memory, patience(2), &|| true);
     assert_eq!(host.err(), Some(RendezvousError::NobodyCame));
     assert_eq!(
         mach::receive(&reply_on, LONG).unwrap().id,

@@ -101,6 +101,8 @@ impl Backend for WindowsBackend {
         &self,
         size: FrameSize,
         init: &dyn Fn(&[AtomicU64]),
+        // The start waits on nothing, so it asks nothing.
+        _still: &dyn Fn() -> bool,
     ) -> Result<Started<WindowsBackend>, StartError> {
         // Read at every start, so no constructor can fail on it.
         let exe = started(std::env::current_exe())?;

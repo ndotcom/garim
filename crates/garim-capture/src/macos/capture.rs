@@ -86,8 +86,10 @@ pub(super) fn open_through<B: Backend, L: Capture + Send + Sync + 'static>(
 /// with 2; after the bundle was replaced, either the host's own identity
 /// cannot be made, a file overwritten in place or removed, or a child of
 /// the new file is started, with no camera grant of the application's (it
-/// is judged by its own code), and refused at the meeting, up to 10 s later,
-/// and until Garim is started again every start does the same); the
+/// is judged by its own code), and refused at the meeting: within one look
+/// (100 ms) of its exit when it exits, after up to 10 s when it stays
+/// alive and silent; until Garim is started again every start does the
+/// same); the
 /// child's own kind when its open failed (`Permission`, `Busy`,
 /// `NotFound`, `FormatNotOffered`, `Other`); `Timeout` when the child has
 /// not said it opened within 10 s of the ask, after which it is terminated
@@ -97,17 +99,18 @@ pub(super) fn open_through<B: Backend, L: Capture + Send + Sync + 'static>(
 /// when the caller's question said no while the open waited: no child is
 /// started when it said no before the start; a started child is
 /// terminated and its end is reported by `left_behind`. The question cuts
-/// only the wait for the child's `Opened`: not the wait for an earlier
-/// child's exit (up to 5 s) and not the meeting inside the start (up to
-/// 10 s), and nothing is asked once the child said it opened.
+/// the meeting inside the start within one look (100 ms), the start's child
+/// killed, and the wait for the child's `Opened`; it does not cut the wait
+/// for an earlier child's exit (up to 5 s), and nothing is asked once the
+/// child said it opened.
 ///
 /// A limit: a reopen's start is made on the camera's reader thread and
-/// waits in the meeting for up to 10 s (`START_BOUND`). While it does, the
-/// gate is marked as starting, so an open of a camera answers
-/// `ProcessNotStarted` at once, and an ordinary ending of the camera can
-/// report that it has not ended after
-/// [`END_FINAL_BOUND`](crate::END_FINAL_BOUND). This happens only when a
-/// child is slow to come up or never does.
+/// waits in the meeting for up to 10 s (`START_BOUND`) for a child that is
+/// alive and silent. While it does, the gate is marked as starting, so an
+/// open of a camera answers `ProcessNotStarted` at once. An end or a quit
+/// of the camera cuts that start within one look; what nothing cuts is the
+/// gate's wait for an earlier child's exit. This happens only when a child
+/// is slow to come up or never does.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MacCapture;
 

@@ -3,11 +3,13 @@
 //! argument of the prefix directly followed by the endpoint's name, read
 //! back by the capture start's own parser; and the child's camera system,
 //! whose report reaches the host's end of the pipe. Then the product's
-//! backend: where a start reads the executable from, and the bounds. A
-//! start here reaches the spawn only with a path that names no file, so
-//! no child is ever made.
+//! backend: where a start reads the executable from, and the bounds. The
+//! product's backend reaches the spawn here only with a path that names no
+//! file, so it makes no child; the start's question and the child's exit
+//! are shown with children of `/bin/sh -c …`, as the spawn tests' are.
 
 use std::ffi::{CStr, CString, OsStr};
+use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,13 +21,16 @@ use crate::capture::{DeviceId, WhenGone};
 use crate::capture_process::{ARGUMENT, requested};
 use crate::macos::ChildAvFoundation;
 use crate::macos::backend::{
-    ExeSource, MacBackend, OPEN_BOUND, PolicyMaker, READY_BOUND, START_PATIENCE, child_arguments,
+    ExeSource, MacBackend, OPEN_BOUND, PolicyMaker, READY_BOUND, START_BOUND, START_PATIENCE,
+    child_arguments,
 };
 use crate::macos::pipe::{self, FrameNotify};
 use crate::macos::policy::MacPolicy;
-use crate::macos::rendezvous::endpoint_name_of;
+use crate::macos::rendezvous::{Patience, endpoint_name_of};
+use crate::macos::spawn::{spawned_count, wait_spawned, wait_status_of};
 use crate::process::child::{ChildSide, Ender, Exit};
 use crate::process::fake::FakeRegion;
+use crate::process::host::TURN;
 use crate::process::policy::ReopenPolicy;
 use crate::process::records::{ChildState, Decoded, Decoder, Record};
 use crate::process::seams::{Backend, Receiver, StartError};
@@ -146,7 +151,10 @@ fn the_products_backend_reads_the_executable_at_every_start() {
         // Asked at every start. Where this binary can make its own
         // identity and the endpoint, the start goes on to the spawn, which
         // fails: no file, no child.
-        assert!(matches!(backend.start(size(), &|_| {}), Err(StartError)));
+        assert!(matches!(
+            backend.start(size(), &|_| {}, &|| true),
+            Err(StartError)
+        ));
     }
     assert_eq!(asked.load(Ordering::SeqCst), 2);
 }
@@ -156,9 +164,13 @@ fn a_start_whose_executable_cannot_be_read_is_not_started() {
     let (source, asked) = counting(None);
     let backend = backend_over(source);
     let initialised = AtomicU64::new(0);
-    let result = backend.start(size(), &|_| {
-        initialised.fetch_add(1, Ordering::SeqCst);
-    });
+    let result = backend.start(
+        size(),
+        &|_| {
+            initialised.fetch_add(1, Ordering::SeqCst);
+        },
+        &|| true,
+    );
     assert!(matches!(result, Err(StartError)));
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     // No region was made: its header is written before anything else.
@@ -173,6 +185,80 @@ fn the_products_backend_passes_the_capture_argument_and_no_leading_word() {
     let patience = backend.patience();
     assert_eq!(patience.each, START_PATIENCE.each);
     assert_eq!(patience.messages, START_PATIENCE.messages);
+}
+
+#[test]
+fn the_products_patience_is_a_hundred_looks_of_a_tenth_of_a_second() {
+    assert_eq!(START_PATIENCE.each, Duration::from_millis(100));
+    assert_eq!(START_PATIENCE.each, TURN);
+    assert_eq!(START_PATIENCE.messages, 100);
+    assert_eq!(START_PATIENCE.each * START_PATIENCE.messages, START_BOUND);
+    assert_eq!(START_BOUND, Duration::from_secs(10));
+}
+
+/// A wait that only a broken implementation reaches the end of.
+const LONG: Duration = Duration::from_secs(30);
+
+/// 60 s of looks: a start that reaches its end has not felt what it asks.
+const MANY_LOOKS: Patience = Patience {
+    each: Duration::from_millis(100),
+    messages: 600,
+};
+
+/// A backend whose child is `/bin/sh -c script`, met with [`MANY_LOOKS`].
+fn shell_backend(script: &str) -> MacBackend {
+    let leading = vec![c"-c".to_owned(), CString::new(script).unwrap()];
+    MacBackend::new(c"/bin/sh".to_owned(), leading, "", mac_policy(), MANY_LOOKS)
+}
+
+/// A question that answers `yes` and counts its asks.
+fn counted_question(yes: bool) -> (impl Fn() -> bool, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let ask = move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        yes
+    };
+    (ask, asked)
+}
+
+/// The child takes the whole spawn value (so the host's `put` is done and
+/// the start reaches the meeting) and exits. The start is still wanted, so
+/// only the child's exit, asked at each look, ends it before its patience.
+/// The child is the spawn this call recorded, which rests on one test per
+/// process (nextest's).
+#[test]
+fn a_child_that_exits_ends_the_start_within_the_patience() {
+    let backend = shell_backend("head -c 16 <&3 >/dev/null; exit 0");
+    let (still, asked) = counted_question(true);
+    let before = spawned_count();
+    let result = backend.start(size(), &|_| {}, &still);
+    assert!(matches!(result, Err(StartError)));
+    assert_eq!(spawned_count(), before + 1);
+    let asks = asked.load(Ordering::SeqCst);
+    assert!(
+        (1..MANY_LOOKS.messages as usize).contains(&asks),
+        "{asks} asks"
+    );
+    let pid = wait_spawned(before, LONG).unwrap();
+    let status = wait_status_of(pid, LONG).expect("the child's status");
+    assert_eq!(status.code(), Some(0), "{status:?}");
+}
+
+/// The child would stay until its pipe closes; the question says no at
+/// its first ask, so the start ends and kills it. The child is the spawn
+/// this call recorded, which rests on one test per process (nextest's).
+#[test]
+fn a_start_that_is_no_longer_wanted_terminates_its_child() {
+    let backend = shell_backend("head -c 16 <&3 >/dev/null; cat <&3 >/dev/null");
+    let (still, asked) = counted_question(false);
+    let before = spawned_count();
+    let result = backend.start(size(), &|_| {}, &still);
+    assert!(matches!(result, Err(StartError)));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let pid = wait_spawned(before, LONG).unwrap();
+    let status = wait_status_of(pid, LONG).expect("the child's status");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
 }
 
 #[test]
