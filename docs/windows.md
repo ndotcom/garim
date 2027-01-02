@@ -19,9 +19,15 @@ What to know when Garim runs on Windows. Installing it is described in the
   window you cannot see). If the window stays empty with a current driver,
   please tell us the graphics hardware and the driver's version in an
   issue.
+- **Setup's buttons can be off the screen.** On a screen 768 pixels high
+  (1366x768, for example) with the display scaling at 150 %, Setup's window
+  is taller than the screen and its buttons lie under the taskbar: press
+  Enter to install or Esc to cancel. At 125 % and 100 % the buttons show.
 - **Closing Garim's window hides it to the notification area.** Garim keeps
   running there, and an app that opens Garim Camera gets Garim's picture
-  (nothing is started for an app while the screen is locked). An app left
+  (nothing is started for an app while the screen is locked). With no app
+  reading, the camera is released when the window is hidden, and when the
+  screen is locked. An app left
   reading Garim Camera keeps your camera on for as long as it reads; the
   tray icon shows it. For the first seconds after Garim starts, until
   Windows has confirmed the tray icon, closing the window quits Garim
@@ -38,7 +44,9 @@ What to know when Garim runs on Windows. Installing it is described in the
   tested on GitHub's Windows machines and looked at in a Windows 11
   virtual machine on ARM64 (the x64 program under emulation, on the virtual
   machine's own graphics). There Edge, Firefox and Zoom listed Garim Camera
-  and showed its picture, with nobody in view. The project has not run
+  and showed its picture, with nobody in view; hiding the window and
+  locking the screen released the camera within about a second; and Setup's
+  first page was opened in each of its eleven languages. The project has not run
   Garim on an x64 PC or on Windows 10, so no graphics driver of Intel, AMD
   or NVIDIA has been seen to draw Garim's window; nor with a standard
   (non-administrator) account, with Teams, or with a covered face seen in

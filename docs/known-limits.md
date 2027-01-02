@@ -21,6 +21,27 @@ The limits of Garim 0.1.0 that are known. Back to the [README](../README.md).
 - If masks cannot be used at all, faces stay blurred and only Garim's window
   says why. Choosing another style and then Mask again makes Garim try again.
 
+## The camera
+
+- Garim opens your camera in a second process of its own, which it ends
+  when nobody needs the picture: Activity Monitor or Task Manager shows two
+  entries for Garim while the camera is on. After Garim's window is hidden
+  and no app reads Garim Camera, the camera is released within a few
+  seconds at most (about half a second in the project's own tests).
+- If that second process stops answering, the other side sees Garim's grey
+  picture, never your camera's, and after some seconds the window shows the
+  camera row with **Try again**. Garim does not start it again by itself.
+- macOS: while another app's window covers Garim's window completely, Garim
+  treats its window as hidden: the camera stops unless an app is reading
+  Garim Camera, and starts again when the window is uncovered. On Windows a
+  covered window counts as shown.
+- macOS: starting that second process uses a system function that Apple
+  does not document. If a later macOS removes it, the camera will not start
+  until Garim is updated; Garim itself still opens and can update. It was
+  tried on macOS 26 only.
+- Waking the computer from sleep with Garim running was not tried on a
+  device by the project.
+
 ## Setup and use
 
 - macOS: if you turn Garim Camera off and on in System Settings while Garim
