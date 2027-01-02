@@ -86,6 +86,8 @@ mod pipe;
 mod policy;
 mod rendezvous;
 mod reopen;
+#[cfg(feature = "helper")]
+mod responsible;
 mod session;
 mod spawn;
 #[cfg(test)]

@@ -7,10 +7,26 @@
 //! actions make: `/dev/null` on 0, 1 and 2, the read end of the host's
 //! pipe at [`CHILD_READS`] and the write end of its own at
 //! [`CHILD_WRITES`] (Apple's `posix_spawnattr_setflags(3)`: a descriptor a
-//! file action makes stays open). It is not disclaimed, so it runs under
-//! the host's camera grant, and it stays in the host's process group and
-//! session. Chromium starts its children the same way
-//! (`base/process/launch_mac.cc`).
+//! file action makes stays open). It stays in the host's process group and
+//! session. Chromium starts its children under the same close-on-exec
+//! default (it calls `posix_spawnp`) and keeps them in the launcher's
+//! process group and session by default (`new_process_group` off;
+//! `base/process/launch_mac.cc`).
+//!
+//! Every child is also disclaimed, so it is its own responsible process
+//! and the system judges its use of the camera by its own code, not by the
+//! host's grant: a file put at the executable's path after the bundle was
+//! replaced is then judged by its own code and has no grant of Garim's
+//! (ADR-0032's amendment of 2027-01-02), while Garim's own executable,
+//! whose code is the application's, keeps the application's grant. This
+//! is as Chromium does for a child that must be judged by its own code
+//! (`LaunchOptions::disclaim_responsibility`, off by default). Chromium
+//! sets it for its native messaging hosts, for Remote Desktop's permission
+//! process, for ChromeDriver's browser in builds that set it, and for the
+//! CDM utility (behind a feature) and the GPU process only when Chromium
+//! itself is not its own responsible process. The disclaim call is looked
+//! up at run time; when it is missing or refuses, the spawn fails before
+//! any process is made, never by a plain spawn.
 //!
 //! One [`ChildProcess`] owns the pid: it alone signals and reaps it, under
 //! one lock, so a pid that was reaped (and may now name another process)
@@ -518,9 +534,25 @@ impl Drop for FileActions {
 /// The spawn's attributes, destroyed when dropped.
 struct Attributes(libc::posix_spawnattr_t);
 
+/// The system's disclaim call, as looked up: the attributes and whether
+/// their child is disclaimed, returning an error number.
+pub(crate) type Disclaim =
+    unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int;
+
 impl Attributes {
-    /// Attributes whose only flag is `POSIX_SPAWN_CLOEXEC_DEFAULT`.
-    fn closing_the_rest() -> io::Result<Attributes> {
+    /// Attributes whose only flag is `POSIX_SPAWN_CLOEXEC_DEFAULT` and
+    /// whose child is its own responsible process, so that the system
+    /// judges what it may use (the camera) by the child's own code and not
+    /// by this process's grant. Fails with `ErrorKind::Unsupported` when
+    /// `disclaim` is `None`, and with its error number when it refuses;
+    /// each failure is logged once, in fixed words.
+    fn closing_the_rest_disclaimed(disclaim: Option<Disclaim>) -> io::Result<Attributes> {
+        // A failed start's error carries no cause to its caller; these two
+        // lines tell this failure from every other one in a user's log.
+        let Some(disclaim) = disclaim else {
+            tracing::warn!("the spawn's disclaim call is missing");
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        };
         let mut attributes = std::ptr::null_mut();
         // SAFETY: a valid out-pointer for the attributes object.
         checked(unsafe { libc::posix_spawnattr_init(&mut attributes) })?;
@@ -528,8 +560,45 @@ impl Attributes {
         let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT as libc::c_short;
         // SAFETY: `attributes.0` was initialised.
         checked(unsafe { libc::posix_spawnattr_setflags(&mut attributes.0, flags) })?;
+        // SAFETY: `attributes.0` was initialised by `posix_spawnattr_init`;
+        // the second parameter is `int` in Chromium and Firefox and `bool`
+        // in LLDB, and 1 is valid for both.
+        let refused = checked(unsafe { disclaim(&mut attributes.0, 1) });
+        if refused.is_err() {
+            tracing::warn!("the spawn's disclaim call refused");
+        }
+        refused?;
         Ok(attributes)
     }
+}
+
+/// The function `name` exported by an image already loaded in this
+/// process; `None` when none exports it.
+pub(super) fn system_function(name: &CStr) -> Option<*mut libc::c_void> {
+    // SAFETY: `name` is NUL-terminated; `RTLD_DEFAULT` searches the images
+    // already loaded and loads nothing.
+    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    (!symbol.is_null()).then_some(symbol)
+}
+
+/// The system call that makes a spawn's child its own responsible process
+/// (`libquarantine`, re-exported by libSystem).
+const DISCLAIM: &CStr = c"responsibility_spawnattrs_setdisclaim";
+
+/// The disclaim call of this system; `None` when no loaded image exports
+/// it. The call is exported by the system's libraries and declared in no
+/// SDK header, so it is looked up at run time.
+fn disclaim_call() -> Option<Disclaim> {
+    let symbol = system_function(DISCLAIM)?;
+    // SAFETY: the symbol of this name has this signature: a pointer to the
+    // attributes and an int, returning an error number, as Chromium's
+    // `base/process/launch_mac.cc`, Firefox's `process_util_mac.mm` and
+    // LLDB's `PosixSpawnResponsible.h` call it (Chromium and Firefox
+    // declare the first parameter as `posix_spawnattr_t` and pass its
+    // address; LLDB declares a pointer); it is not null (checked by the
+    // lookup), and a data pointer from `dlsym` and a function pointer have
+    // the same size here.
+    Some(unsafe { std::mem::transmute::<*mut libc::c_void, Disclaim>(symbol) })
 }
 
 impl Drop for Attributes {
@@ -546,7 +615,8 @@ impl Drop for Attributes {
 /// caller closes the originals once this returns: a copy left open would
 /// keep the host from ever seeing the child's end of file. The child gets
 /// the host's environment. Fails with the system's error when anything
-/// cannot be set up or the spawn itself fails.
+/// cannot be set up or the spawn itself fails, and, before any process is
+/// made, when the system's disclaim call is missing or refuses.
 pub(crate) fn spawn(plan: &SpawnPlan<'_>) -> io::Result<ChildProcess> {
     let reads = above_targets(plan.to_child)?;
     let writes = above_targets(plan.from_child)?;
@@ -557,9 +627,34 @@ pub(crate) fn spawn(plan: &SpawnPlan<'_>) -> io::Result<ChildProcess> {
 }
 
 /// `exe` with `args` under `actions`, the host's environment and the
-/// attributes that close every other descriptor.
+/// attributes that close every other descriptor and disclaim the child,
+/// with the system's disclaim call.
 fn spawn_with(exe: &CStr, args: &[&CStr], actions: &FileActions) -> io::Result<ChildProcess> {
-    let attributes = Attributes::closing_the_rest()?;
+    spawn_disclaimed_by(disclaim_call(), exe, args, actions)
+}
+
+/// As [`spawn_disclaimed_by`], with `/dev/null` on 0, 1 and 2 and nothing
+/// else: for the tests, which hand in a stand-in for the disclaim call.
+#[cfg(test)]
+pub(crate) fn spawn_disclaimed_by_for_tests(
+    disclaim: Option<Disclaim>,
+    exe: &CStr,
+    args: &[&CStr],
+) -> io::Result<ChildProcess> {
+    spawn_disclaimed_by(disclaim, exe, args, &FileActions::with_null_streams()?)
+}
+
+/// The spawn itself, with `disclaim` as the disclaim call (the system's
+/// in the product, a stand-in in the tests). The attributes are made
+/// first, so a disclaim call that is missing or refuses fails this before
+/// any process is made.
+fn spawn_disclaimed_by(
+    disclaim: Option<Disclaim>,
+    exe: &CStr,
+    args: &[&CStr],
+    actions: &FileActions,
+) -> io::Result<ChildProcess> {
+    let attributes = Attributes::closing_the_rest_disclaimed(disclaim)?;
     let mut argv: Vec<*mut c_char> = Vec::with_capacity(args.len() + 2);
     argv.push(exe.as_ptr().cast_mut());
     argv.extend(args.iter().map(|arg| arg.as_ptr().cast_mut()));
@@ -616,6 +711,8 @@ fn record_spawn(_pid: pid_t) {}
 #[cfg(not(any(test, feature = "helper")))]
 fn record_reap(_pid: pid_t, _status: Option<i32>) {}
 
+#[cfg(test)]
+pub(crate) use watch::spawned_count;
 #[cfg(any(test, feature = "helper"))]
 pub(crate) use watch::{
     inheritable_null, open_descriptors, record_reap, record_spawn, still_there, wait_gone,
@@ -648,6 +745,12 @@ mod watch {
         reaped: Vec::new(),
     });
     static CHANGED: Condvar = Condvar::new();
+
+    /// How many spawns this process has made.
+    #[cfg(test)]
+    pub(crate) fn spawned_count() -> usize {
+        lock(&SEEN).spawned.len()
+    }
 
     pub(crate) fn record_spawn(pid: pid_t) {
         lock(&SEEN).spawned.push(pid);

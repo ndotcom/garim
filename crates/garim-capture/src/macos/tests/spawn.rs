@@ -6,10 +6,11 @@
 //! sleeps: a child ends because the test closes its pipe or kills it, and
 //! every wait that must end does so on that event.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, c_int};
+use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,6 +20,8 @@ use crate::macos::spawn::{
     self, ChildProcess, Event, Probe, ProcessOps, Registered, SpawnPlan, spawn, wait_status_of,
 };
 use crate::process::seams::{Exited, PeerGone, Put, Receiver, Sender, Wake};
+
+use super::log_count::count_warnings;
 
 /// A wait that only a broken implementation reaches the end of.
 const LONG: Duration = Duration::from_secs(30);
@@ -483,4 +486,65 @@ fn a_wait_registers_for_the_exit_before_it_lets_go_of_the_state() {
         *ops.event.steps.lock().unwrap(),
         [("register", true), ("wait", false)]
     );
+}
+
+/// The stand-in's record: how often it was called and its last second
+/// argument.
+static DISCLAIM_CALLS: AtomicU64 = AtomicU64::new(0);
+static DISCLAIM_SECOND: AtomicI32 = AtomicI32::new(-1);
+
+/// A disclaim call that refuses, as a system that forbids it would.
+extern "C" fn refusing(_attributes: *mut libc::posix_spawnattr_t, _disclaim: c_int) -> c_int {
+    libc::EPERM
+}
+
+/// A disclaim call that records its second argument and succeeds.
+extern "C" fn recording(_attributes: *mut libc::posix_spawnattr_t, disclaim: c_int) -> c_int {
+    DISCLAIM_CALLS.fetch_add(1, Ordering::SeqCst);
+    DISCLAIM_SECOND.store(disclaim, Ordering::SeqCst);
+    0
+}
+
+/// `/bin/sh -c "exit 0"`, spawned with `disclaim` as the disclaim call.
+fn spawn_exiting(disclaim: Option<spawn::Disclaim>) -> io::Result<ChildProcess> {
+    spawn::spawn_disclaimed_by_for_tests(disclaim, c"/bin/sh", &[c"-c", c"exit 0"])
+}
+
+/// With no disclaim call the spawn fails before any process is made, and
+/// says so once. The count of spawns is this process's: it rests on one
+/// test per process (nextest); under `cargo test` another test's spawn
+/// between the two reads fails it falsely, never passes it falsely.
+#[test]
+fn a_missing_disclaim_call_starts_no_process() {
+    let before = spawn::spawned_count();
+    let (spawned, warnings) = count_warnings(|| spawn_exiting(None));
+    assert_eq!(spawn::spawned_count(), before, "a process was spawned");
+    let error = spawned.err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(warnings, 1);
+}
+
+/// A disclaim call that refuses fails the spawn with its error before any
+/// process is made, and says so once. One test per process, as above.
+#[test]
+fn a_refused_disclaim_starts_no_process() {
+    let before = spawn::spawned_count();
+    let (spawned, warnings) = count_warnings(|| spawn_exiting(Some(refusing)));
+    assert_eq!(spawn::spawned_count(), before, "a process was spawned");
+    let error = spawned.err().unwrap();
+    assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+    assert_eq!(warnings, 1);
+}
+
+/// The disclaim call is made once, with 1 as its second argument. It pins
+/// that argument only; that the attributes handed to the spawn are the
+/// disclaimed ones is shown by the helper's rows in `tests/macos_helper.rs`.
+#[test]
+fn the_disclaim_call_is_made_once_with_one() {
+    let child = spawn_exiting(Some(recording)).unwrap();
+    let pid = child.pid();
+    assert!(child.wait(LONG));
+    assert_eq!(wait_status_of(pid, LONG).and_then(|s| s.code()), Some(0));
+    assert_eq!(DISCLAIM_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(DISCLAIM_SECOND.load(Ordering::SeqCst), 1);
 }

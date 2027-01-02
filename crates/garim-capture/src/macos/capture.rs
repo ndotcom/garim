@@ -64,9 +64,11 @@ pub(super) fn open_through<B: Backend, L: Capture + Send + Sync + 'static>(
 ///
 /// Only for a program whose `main` enters the capture process for
 /// `--capture-process=` (`capture_process::enter`): the child is the
-/// current executable, read again at every start. The child is not
-/// disclaimed, so the camera grant is this process's: the child raises no
-/// prompt of its own.
+/// current executable, read again at every start. The child is its own
+/// responsible process, judged by its own code, which for this program's
+/// own executable is the application's: the camera grant is the
+/// application's either way and the child raises no prompt of its own;
+/// this process's access question is unchanged.
 ///
 /// `open` fails, before any child is started, with `NotFound` for a
 /// device not listed or an id longer than 448 bytes, `Other` for a size
@@ -83,7 +85,8 @@ pub(super) fn open_through<B: Backend, L: Capture + Send + Sync + 'static>(
 /// or one of its validations failed within its 10 s (a child that refuses
 /// with 2; after the bundle was replaced, either the host's own identity
 /// cannot be made, a file overwritten in place or removed, or a child of
-/// the new file is started and refused at the meeting, up to 10 s later,
+/// the new file is started, with no camera grant of the application's (it
+/// is judged by its own code), and refused at the meeting, up to 10 s later,
 /// and until Garim is started again every start does the same); the
 /// child's own kind when its open failed (`Permission`, `Busy`,
 /// `NotFound`, `FormatNotOffered`, `Other`); `Timeout` when the child has

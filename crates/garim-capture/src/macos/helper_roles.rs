@@ -39,6 +39,7 @@ use crate::macos::rendezvous::{
     Endpoint, NAME_PREFIX, Patience, REQUEST_ID, RendezvousError, SpawnValue, answer_with_memory,
     join,
 };
+use crate::macos::responsible;
 use crate::macos::spawn::{self, ChildProcess, SpawnPlan};
 use crate::process::child::{EXIT_CHANNEL_ENDED, EXIT_REFUSED, StateSink};
 use crate::process::fake::{FakeBackend, FakeClock, FakeSystem};
@@ -441,6 +442,23 @@ pub const VALUE_TAKEN: &str = "bare: the pipe does not hold the 16 bytes";
 pub const READ_END_BLOCKING: &str = "bare: the child's reading end is still blocking";
 /// The child's reading end was made non-blocking: it took its ends.
 pub const READ_END_NOT_BLOCKING: &str = "bare: the child's reading end is not blocking";
+/// The system holds the child responsible for itself: it was disclaimed.
+pub const RESPONSIBLE_ITSELF: &str = "responsible: itself";
+/// The system holds another process responsible for the child.
+pub const RESPONSIBLE_ANOTHER: &str = "responsible: another process";
+/// The system's query of the responsible process answered no process.
+pub const RESPONSIBLE_FAILED: &str = "responsible: the query failed";
+/// No loaded image exports the query of the responsible process.
+pub const RESPONSIBLE_MISSING: &str = "responsible: no such call";
+/// The exit codes by which `macos-responsible-status` says each of the
+/// four lines above: above every code the capture child and this helper
+/// use (0 to 4, 9, 64 for an unknown role, and 1 for a role's failure).
+const RESPONSIBLE_EXITS: [(u8, &str); 4] = [
+    (40, RESPONSIBLE_ITSELF),
+    (41, RESPONSIBLE_ANOTHER),
+    (42, RESPONSIBLE_FAILED),
+    (43, RESPONSIBLE_MISSING),
+];
 
 /// The capture child role's own failure before the entry: a code no path
 /// of the capture mode uses.
@@ -1143,6 +1161,63 @@ pub fn inherit_twice(_args: &[String], out: &mut dyn Write) -> ExitCode {
                 .ok_or(Failed)
         },
     );
+    ended(out, outcome)
+}
+
+/// `macos-responsible`: takes its inherited ends and writes to its pipe
+/// which process the system holds responsible for it.
+pub fn responsible(_args: &[String], out: &mut dyn Write) -> ExitCode {
+    let outcome = pipe::inherited_for_helper().map_err(Failed::from).and_then(
+        |(mut sender, _receiver, _wake)| {
+            let line = responsible_line();
+            (sender.put(line.as_bytes()) == Put::Done)
+                .then_some(())
+                .ok_or(Failed)
+        },
+    );
+    ended(out, outcome)
+}
+
+/// The line for which process the system holds responsible for this one.
+fn responsible_line() -> &'static str {
+    match responsible::responsible_of_this_process() {
+        responsible::Responsible::Itself => RESPONSIBLE_ITSELF,
+        responsible::Responsible::Another => RESPONSIBLE_ANOTHER,
+        responsible::Responsible::Failed => RESPONSIBLE_FAILED,
+        responsible::Responsible::Missing => RESPONSIBLE_MISSING,
+    }
+}
+
+/// `macos-responsible-status`: takes no ends and exits with the code of
+/// [`RESPONSIBLE_EXITS`] for which process the system holds responsible
+/// for it.
+pub fn responsible_status(_args: &[String], _out: &mut dyn Write) -> ExitCode {
+    let line = responsible_line();
+    let code = RESPONSIBLE_EXITS.iter().find(|(_, l)| *l == line);
+    code.map_or(ExitCode::FAILURE, |(code, _)| ExitCode::from(*code))
+}
+
+/// `macos-bare-responsible <exe>`: spawns `exe` as
+/// `macos-responsible-status`, with nothing at descriptors 3 and 4, and
+/// prints the line its exit code stands for ([`RESPONSIBLE_EXITS`]), or
+/// its status line for any other status.
+pub fn bare_responsible(args: &[String], out: &mut dyn Write) -> ExitCode {
+    let outcome = (|| {
+        let exe = CString::new(arg(args, 0)?)?;
+        let role = c"--role=macos-responsible-status";
+        let child = Held(spawn::spawn_without_ends(&exe, &[role])?);
+        if !child.0.wait(LONG) {
+            return Err(Failed);
+        }
+        let status = spawn::wait_status_of(child.0.pid(), LONG);
+        let code = status.and_then(|s| s.code());
+        let line = RESPONSIBLE_EXITS
+            .iter()
+            .find(|(exit, _)| code == Some(i32::from(*exit)))
+            .map_or_else(|| status_line(status), |(_, line)| line);
+        say(out, line);
+        Ok(())
+    })();
     ended(out, outcome)
 }
 
