@@ -12,7 +12,8 @@
 //! exactly 16 bytes, so no byte of the first record is taken with them.
 //!
 //! Bounds: the host's start waits only in the rendezvous, at most
-//! [`START_BOUND`]; the child's phase before the neutral loop waits at
+//! [`START_BOUND`], and ends within one look when it is no longer wanted
+//! or its child has exited; the child's phase before the neutral loop waits at
 //! most [`VALUE_BOUND`] for the value and two [`JOIN_PATIENCE`] waits in
 //! its `join`, and ends at once, in the ordinary cases, when its host is
 //! gone (end of file on the pipe; the kernel's send-once notice). The
@@ -52,10 +53,14 @@ use crate::process::seams::{
 pub(crate) const START_BOUND: Duration = Duration::from_secs(10);
 
 /// The product's patience of the host's rendezvous: [`START_BOUND`] in
-/// all.
+/// all, as 100 looks of 100 ms (the host's `TURN`, the look of the open's
+/// own wait). Before each look the start asks whether it is still wanted
+/// and whether its child has exited, so either ends it within one look. A
+/// stranger's message still costs one look: 100 of them spend the
+/// patience.
 pub(crate) const START_PATIENCE: Patience = Patience {
-    each: Duration::from_millis(2500),
-    messages: 4,
+    each: Duration::from_millis(100),
+    messages: 100,
 };
 
 // The patience is the bound the start states: checked when compiled.
@@ -252,14 +257,17 @@ impl Backend for MacBackend {
 
     /// Waits at most [`START_BOUND`] (the patience given), in the
     /// rendezvous only. The executable is asked first: when it cannot be
-    /// read nothing is made. Any failure after the spawn terminates the
-    /// child; dropping it reaps it.
+    /// read nothing is made. `still` is asked before every look of the
+    /// meeting, then whether the child has exited: a start no longer
+    /// wanted, or whose child is gone, ends within one look (the
+    /// patience's `each`). Any failure after the spawn terminates the
+    /// child, which is then reaped by a thread of its own when dropped, or
+    /// was already reaped by the look that found it gone.
     fn start(
         &self,
         size: FrameSize,
         init: &dyn Fn(&[AtomicU64]),
-        // Asked by the meeting in the next commit.
-        _still: &dyn Fn() -> bool,
+        still: &dyn Fn() -> bool,
     ) -> Result<Started<Self>, StartError> {
         let exe = (self.exe)().ok_or(StartError)?;
         let (region, entry) = MacBackend::region(size, init)?;
@@ -287,8 +295,19 @@ impl Backend for MacBackend {
         // The host must not hold the child's ends: it would never see the
         // child's end of file.
         drop((child_read, child_write));
+        // Asked before every receive of the meeting: the start is still
+        // wanted and the child has not exited (a child that is gone will
+        // never ask). As Chromium's capture launcher fails a launch at once
+        // when the service's connection is lost while it waits
+        // (`service_video_capture_device_launcher.cc`,
+        // `OnConnectionLostWhileWaitingForCallback`, chromium/src 65f1ec4b),
+        // and systemd fails a notify service at once when its main process
+        // exits before it is ready (`src/core/service.c`, systemd d8a261f8).
+        let go_on = || still() && !child.has_exited();
         let met = sender.put(value.bytes()) == Put::Done
-            && endpoint.admit(&own, &value, &entry, self.patience).is_ok();
+            && endpoint
+                .admit(&own, &value, &entry, self.patience, &go_on)
+                .is_ok();
         if !met {
             child.terminate();
             return Err(StartError);

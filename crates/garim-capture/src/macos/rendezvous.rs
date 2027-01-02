@@ -23,7 +23,9 @@
 //! The binding to one spawn is the value over the inherited pipe (Crashpad's
 //! shared secret); the identity is the audit token (no process id decides
 //! anything). Neither half retries; every bound is a count of receives and
-//! the kernel's per-call timeout, so no clock is read. Nothing is logged.
+//! the kernel's per-call timeout, so no clock is read: the host's meeting
+//! also ends when the question its caller hands it, asked before every
+//! receive, says no. Nothing is logged.
 
 use std::ffi::{CStr, CString};
 use std::time::Duration;
@@ -50,6 +52,9 @@ pub(crate) enum RendezvousError {
     /// The system gave no random bytes.
     #[error("no randomness")]
     Entropy,
+    /// The host's question said no before a receive.
+    #[error("given up")]
+    GivenUp,
     /// A Mach call failed.
     #[error(transparent)]
     Mach(MachError),
@@ -134,16 +139,22 @@ impl Endpoint {
         &self.name
     }
 
-    /// Waits for THE child's request and answers it with `memory`. The
-    /// endpoint is consumed: its name is gone whatever the outcome.
+    /// Waits for THE child's request and answers it with `memory`, asking
+    /// `go_on` before every receive: on a no it returns
+    /// [`RendezvousError::GivenUp`] without receiving again. The endpoint
+    /// is consumed: its name is gone whatever the outcome.
     pub(crate) fn admit(
         self,
         own: &OwnIdentity,
         value: &SpawnValue,
         memory: &MemoryEntry,
         patience: Patience,
+        go_on: &dyn Fn() -> bool,
     ) -> Result<(), RendezvousError> {
         for _ in 0..patience.messages {
+            if !go_on() {
+                return Err(RendezvousError::GivenUp);
+            }
             let received = match mach::receive(&self.port, patience.each) {
                 Ok(received) => received,
                 Err(MachError::TooLarge | MachError::TimedOut) => continue,

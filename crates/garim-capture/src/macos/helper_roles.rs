@@ -9,6 +9,7 @@
 //! exit before it returns, so the child's outcome is its own and not the
 //! effect of its host vanishing. Every receive has one long, finite wait.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{BufRead, BufReader, Lines, Read, Write};
 use std::num::{NonZeroU8, NonZeroU32};
@@ -197,7 +198,7 @@ fn host_meeting(args: &[String], out: &mut dyn Write) -> Result<(), Failed> {
     let memory = MemoryEntry::new(1)?;
     let name = endpoint.name().to_str()?.to_owned();
     let mut child = Started::new(arg(args, 0)?, "macos-meet-child", &[&name], &value)?;
-    let admitted = endpoint.admit(&own, &value, &memory, one_request());
+    let admitted = endpoint.admit(&own, &value, &memory, one_request(), &|| true);
     say(out, host_line(admitted));
     let mapping = admitted.ok().map(|()| memory.map()).transpose()?;
     child.stdin = None;
@@ -810,6 +811,7 @@ struct HostArgs {
     prefix: &'static str,
     stop_after_start: bool,
     ask_after_start: bool,
+    leave_in_the_meeting: bool,
     hold: bool,
     step: bool,
     impatient: bool,
@@ -846,6 +848,7 @@ fn host_args(args: &[String]) -> Result<HostArgs, Failed> {
         },
         stop_after_start: has("host:stop-after-start"),
         ask_after_start: has("host:ask-after-start"),
+        leave_in_the_meeting: has("host:leave-in-the-meeting"),
         hold: has("host:hold"),
         step: has("host:step"),
         impatient: has("host:impatient"),
@@ -855,8 +858,9 @@ fn host_args(args: &[String]) -> Result<HostArgs, Failed> {
 }
 
 /// `macos-process-host <child exe> [host:step | host:impatient |
-/// host:hold | host:stop-after-start | host:ask-after-start | host:joined
-/// | host:interrupted] <child role> [child word…]`: a
+/// host:hold | host:stop-after-start | host:ask-after-start |
+/// host:leave-in-the-meeting | host:joined | host:interrupted] <child
+/// role> [child word…]`: a
 /// `ProcessCapture` over the real backend, on a fake clock that moves 1 ms
 /// on every read (and [`LARGE_STEP`] more under `host:step`). By default
 /// it opens, takes the frames, ends the camera and prints its ending's
@@ -864,6 +868,8 @@ fn host_args(args: &[String]) -> Result<HostArgs, Failed> {
 /// bound. `host:hold` opens on a thread and waits for its input to close;
 /// `host:stop-after-start` calls the backend's start alone and waits the
 /// same; `host:ask-after-start` also sends the request to open.
+/// `host:leave-in-the-meeting` calls the backend's start with a question
+/// that, at its first ask, prints the child's pid and ends this process.
 /// `host:impatient` meets with no patience. `host:joined` passes the
 /// endpoint's name as the product does, in one argument after
 /// `capture_process::ARGUMENT`, and gives the child the word `joined`.
@@ -899,6 +905,9 @@ fn host_process(args: &[String], out: &mut dyn Write) -> Result<(), Failed> {
         START_PATIENCE
     };
     let backend = MacBackend::new(asked.exe, asked.leading, asked.prefix, policy, patience);
+    if asked.leave_in_the_meeting {
+        return start_and_leave(&backend, out);
+    }
     if asked.stop_after_start || asked.ask_after_start {
         return start_and_hold(&backend, asked.ask_after_start, out);
     }
@@ -952,6 +961,25 @@ fn start_and_hold(backend: &MacBackend, ask: bool, out: &mut dyn Write) -> Resul
     wait_input_closed()?;
     drop(started);
     Ok(())
+}
+
+/// The backend's start with a question whose first ask, made after the
+/// spawn and before the meeting's first receive, prints the child's pid
+/// and ends this process by `exit_now` (0; [`ROLE_BROKE`] when the pid
+/// could not be said): the child is left in its meeting with no host. A
+/// start that returns without asking fails the role.
+fn start_and_leave(backend: &MacBackend, out: &mut dyn Write) -> Result<(), Failed> {
+    const START_VALUE: u64 = 1;
+    let size = frame_size()?;
+    let out = RefCell::new(out);
+    let leave = || -> bool {
+        match say_pid(&mut **out.borrow_mut()) {
+            Ok(_) => spawn::exit_now(0),
+            Err(Failed) => spawn::exit_now(ROLE_BROKE),
+        }
+    };
+    let _ = backend.start(size, &|words| init(words, size, START_VALUE), &leave);
+    Err(Failed)
 }
 
 /// Takes frames until the last picture's; whether each was the fake's
